@@ -322,11 +322,30 @@ class VoiceReceiver:
         audio_48k = np.concatenate(audio_collected)
         audio_16k = self._resample(audio_48k, self.DISCORD_SAMPLE_RATE, self.whisper_sample_rate)
 
-        audio_path = os.path.join(self.temp_dir, f"user_{user_id}_temp.wav")
-        save_audio_to_file(audio_16k, sample_rate=self.whisper_sample_rate, file_path=audio_path)
+        tmp_file = tempfile.NamedTemporaryFile(
+            prefix=f"user_{user_id}_",
+            suffix=".wav",
+            dir=self.temp_dir,
+            delete=False,
+        )
+        audio_path = tmp_file.name
+        tmp_file.close()
 
-        logger.info(f"Audio guardado en: {audio_path} "
-                    f"({len(audio_16k)/self.whisper_sample_rate:.1f}s, 16kHz mono)")
+        try:
+            save_audio_to_file(audio_16k, sample_rate=self.whisper_sample_rate, file_path=audio_path)
+        except BaseException:
+            if os.path.exists(audio_path):
+                try:
+                    os.unlink(audio_path)
+                except OSError:
+                    pass
+            raise
+
+        logger.info(
+            "Audio temporal guardado (%s muestras, %.1fs, 16kHz mono)",
+            len(audio_16k),
+            len(audio_16k) / self.whisper_sample_rate,
+        )
         return audio_path
 
     # ── Utilidades internas ────────────────────────────────────

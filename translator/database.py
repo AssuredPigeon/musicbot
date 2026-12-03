@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS translator_settings (
     source_lang   TEXT    NOT NULL DEFAULT 'auto',
     voice_name    TEXT,
     active        INTEGER NOT NULL DEFAULT 0,
+    save_history  INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT,
     updated_at    TEXT
 )
@@ -61,9 +62,15 @@ CREATE TABLE IF NOT EXISTS translator_history (
 """
 
 async def init_db():
-    """Crea las tablas si no existen."""
+    """Crea las tablas si no existen y migra columnas opcionales sin perder datos."""
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(CREATE_SETTINGS)
+        async with db.execute("PRAGMA table_info(translator_settings)") as cursor:
+            cols = {row[1] for row in await cursor.fetchall()}
+        if "save_history" not in cols:
+            await db.execute(
+                "ALTER TABLE translator_settings ADD COLUMN save_history INTEGER NOT NULL DEFAULT 0"
+            )
         await db.execute(CREATE_GLOSSARY)
         await db.execute(CREATE_HISTORY)
         await db.commit()
@@ -82,14 +89,17 @@ async def get_user_settings(user_id: int) -> dict:
         ) as cursor:
             row = await cursor.fetchone()
             if row:
-                return dict(row)
-            # Defaults
+                data = dict(row)
+                data.setdefault("save_history", 0)
+                return data
+            # Defaults (save_history desactivado por defecto por privacidad)
             return {
                 "user_id": user_id,
                 "target_lang": "es",
                 "source_lang": "auto",
                 "voice_name": None,
                 "active": 0,
+                "save_history": 0,
             }
 
 
@@ -102,13 +112,14 @@ async def save_user_settings(user_id: int, **kwargs):
         await db.execute(
             """
             INSERT INTO translator_settings
-                (user_id, target_lang, source_lang, voice_name, active, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (user_id, target_lang, source_lang, voice_name, active, save_history, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 target_lang  = excluded.target_lang,
                 source_lang  = excluded.source_lang,
                 voice_name   = excluded.voice_name,
                 active       = excluded.active,
+                save_history = excluded.save_history,
                 updated_at   = excluded.updated_at
             """,
             (
@@ -117,6 +128,7 @@ async def save_user_settings(user_id: int, **kwargs):
                 merged.get("source_lang", "auto"),
                 merged.get("voice_name"),
                 merged.get("active", 0),
+                1 if bool(merged.get("save_history", 0)) else 0,
                 merged.get("created_at", now),
                 merged.get("updated_at", now),
             ),

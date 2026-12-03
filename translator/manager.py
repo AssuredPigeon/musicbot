@@ -147,20 +147,32 @@ class TranslatorSession:
             self._session_token = None
 
         self._revoked = False
+        self._listening_active = False
+        self.sink = None
         loop = asyncio.get_running_loop()
-        self.sink = TranslatorAudioSink(
+        candidate_sink = TranslatorAudioSink(
             on_speech=self._on_speech,
             active_users=set(self._active_users),
             loop=loop,
         )
+        try:
+            token = await self._vsm.acquire_sink(
+                guild_id=self.guild_id,
+                voice_client=self.voice_client,
+                owner_mode="translator",
+                sink=candidate_sink,
+                on_revoked=self._handle_sink_revoked,
+            )
+        except Exception:
+            self._listening_active = False
+            self._session_token = None
+            self.sink = None
+            candidate_sink.cleanup()
+            raise
+
+        self.sink = candidate_sink
+        self._session_token = token
         self._listening_active = True
-        self._session_token = await self._vsm.acquire_sink(
-            guild_id=self.guild_id,
-            voice_client=self.voice_client,
-            owner_mode="translator",
-            sink=self.sink,
-            on_revoked=self._handle_sink_revoked,
-        )
 
         if self._tts_task is None or self._tts_task.done():
             self._tts_task = asyncio.create_task(self._tts_player_loop())
@@ -243,7 +255,13 @@ class TranslatorSession:
     @property
     def is_active(self) -> bool:
         vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
-        return self._listening_active and vc is not None and bool(vc.is_connected())
+        return (
+            self._listening_active
+            and self._session_token is not None
+            and self.sink is not None
+            and vc is not None
+            and bool(vc.is_connected())
+        )
 
     # ── Validación centralizada y Pipeline STT -> TR -> TTS ──
 
@@ -282,10 +300,11 @@ class TranslatorSession:
             if not self._is_current(user_id, job_token):
                 return
             target_lang = settings.get("target_lang", "es")
+            save_history_enabled = bool(settings.get("save_history", 0))
 
-            # 1. STT en cola compartida con prompt adaptativo
+            # 1. STT en cola compartida (prompt adaptativo solo si el usuario activó save_history)
             audio_array = stt.preprocess_audio(pcm_bytes)
-            whisper_prompt = await build_whisper_prompt(user_id)
+            whisper_prompt = await build_whisper_prompt(user_id) if save_history_enabled else ""
             if not self._is_current(user_id, job_token):
                 return
 
@@ -356,8 +375,8 @@ class TranslatorSession:
             if audio_path:
                 self._enqueue_tts(audio_path, user_id, job_token)
 
-            # 5. Revalidar justo antes de iniciar save_translation() en SQLite
-            if not self._is_current(user_id, job_token):
+            # 5. Revalidar justo antes de persistir en SQLite únicamente con opt-in explícito
+            if not save_history_enabled or not self._is_current(user_id, job_token):
                 return
 
             await save_translation(

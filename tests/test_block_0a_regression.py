@@ -42,7 +42,9 @@ def _probe_or_stub_deps():
         import struct
 
         class _FakeNDArray(list):
-            def astype(self, _dtype):
+            def astype(self, dtype):
+                if dtype is int:
+                    return _FakeNDArray(int(x) for x in self)
                 return _FakeNDArray(float(x) for x in self)
 
             def __truediv__(self, other):
@@ -51,15 +53,47 @@ def _probe_or_stub_deps():
             def __pow__(self, power):
                 return _FakeNDArray(x ** power for x in self)
 
+            def reshape(self, _rows, cols):
+                return _FakeNDArray(self[i : i + cols] for i in range(0, len(self), cols))
+
+            def mean(self, axis=None):
+                if axis == 1:
+                    return _FakeNDArray((sum(row) / len(row)) if row else 0.0 for row in self)
+                return (sum(self) / len(self)) if len(self) else 0.0
+
         def _fake_frombuffer(b, dtype=None):
             cnt = len(b) // 2
             return _FakeNDArray(struct.unpack(f"<{cnt}h", b[: cnt * 2]))
+
+        def _fake_concatenate(arrays):
+            out = _FakeNDArray()
+            for a in arrays:
+                out.extend(a)
+            return out
+
+        def _fake_linspace(start, stop, num):
+            if num <= 1:
+                return _FakeNDArray([float(start)] if num == 1 else [])
+            step = (stop - start) / (num - 1)
+            return _FakeNDArray(start + i * step for i in range(num))
+
+        def _fake_arange(n):
+            return _FakeNDArray(range(n))
+
+        def _fake_interp(x_new, _xp, fp):
+            if not fp:
+                return _FakeNDArray()
+            return _FakeNDArray(fp[min(len(fp) - 1, max(0, int(round(x))))] for x in x_new)
 
         np_stub = types.ModuleType("numpy")
         np_stub.ndarray = _FakeNDArray
         np_stub.int16 = int
         np_stub.float32 = float
         np_stub.frombuffer = _fake_frombuffer
+        np_stub.concatenate = _fake_concatenate
+        np_stub.linspace = _fake_linspace
+        np_stub.arange = _fake_arange
+        np_stub.interp = _fake_interp
         np_stub.mean = lambda arr: (sum(arr) / len(arr)) if len(arr) else 0.0
         sys.modules["numpy"] = np_stub
         STUBBED_MODULES.append("numpy")
@@ -1289,7 +1323,9 @@ class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
                 sess._session_token = 11
                 return {"translated": "hello world"}
 
-            with patch.object(tr_manager, "get_user_settings", return_value={"target_lang": "en"}), patch.object(
+            with patch.object(
+                tr_manager, "get_user_settings", return_value={"target_lang": "en", "save_history": 1}
+            ), patch.object(
                 tr_manager.stt, "preprocess_audio", return_value=[0.0] * 1600
             ), patch.object(tr_manager, "build_whisper_prompt", return_value=""), patch.object(
                 tr_manager.stt,
@@ -1313,7 +1349,9 @@ class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
                 sess2._handle_sink_revoked()
                 return late_tts_path
 
-            with patch.object(tr_manager, "get_user_settings", return_value={"target_lang": "en"}), patch.object(
+            with patch.object(
+                tr_manager, "get_user_settings", return_value={"target_lang": "en", "save_history": 1}
+            ), patch.object(
                 tr_manager.stt, "preprocess_audio", return_value=[0.0] * 1600
             ), patch.object(tr_manager, "build_whisper_prompt", return_value=""), patch.object(
                 tr_manager.stt,
@@ -2248,7 +2286,7 @@ class TestGate0AConcurrencyAndLifecycle(unittest.IsolatedAsyncioTestCase):
             sess._session_token = 51
 
         with patch.object(sess, "_send_to_text_channel", side_effect=revoke_in_send), patch.object(
-            tr_manager, "get_user_settings", return_value={"target_lang": "en"}
+            tr_manager, "get_user_settings", return_value={"target_lang": "en", "save_history": 1}
         ), patch.object(tr_manager.stt, "preprocess_audio", return_value=[0.0] * 1600), patch.object(
             tr_manager, "build_whisper_prompt", return_value=""
         ), patch.object(
@@ -2986,6 +3024,183 @@ class TestGate0AReviewRegressions(unittest.IsolatedAsyncioTestCase):
             tr_manager._sessions.clear()
             if not stask.done():
                 stask.cancel()
+
+    async def test_R12_translator_history_opt_in_default_off_and_explicit_on(self):
+        from translator import database as tr_db
+        from translator import manager as tr_manager
+        from translator import profile as tr_profile
+
+        self.assertIn("save_history", tr_db.CREATE_SETTINGS)
+        self.assertIn("DEFAULT 0", tr_db.CREATE_SETTINGS)
+
+        gid = 2012
+        vsm = VoiceSessionManager()
+        guild = FakeGuild(gid)
+        sent_embeds = []
+
+        async def _send_stub(user_id, original, translated, src_lang, tgt_lang, deferred_tts=False):
+            sent_embeds.append((user_id, src_lang, tgt_lang))
+
+        bot = types.SimpleNamespace(get_guild=lambda _gid: guild, loop=asyncio.get_running_loop())
+        sess = TranslatorSession(gid, bot, session_manager=vsm)
+        sess._session_token = 88
+        sess._listening_active = True
+        sess._revoked = False
+        sess.add_user(42)
+
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf1, tempfile.NamedTemporaryFile(
+            suffix=".mp3", delete=False
+        ) as tf2:
+            tts_p1 = tf1.name
+            tts_p2 = tf2.name
+
+        try:
+            # 1. Por defecto (sin opt-in): traduce y responde, pero NO consulta ni persiste historial
+            with patch.object(sess, "_send_to_text_channel", side_effect=_send_stub), patch.object(
+                tr_manager, "get_user_settings", return_value={"target_lang": "en", "save_history": 0}
+            ), patch.object(
+                tr_profile, "get_user_settings", return_value={"target_lang": "en", "save_history": 0}
+            ), patch.object(
+                tr_profile, "get_recent_phrases", side_effect=AssertionError("No debe leer historial sin opt-in")
+            ), patch.object(tr_manager.stt, "preprocess_audio", return_value=[0.0] * 1600), patch.object(
+                tr_manager.stt,
+                "transcribe",
+                return_value={"text": "hola mundo", "language": "es", "confidence": 0.95},
+            ), patch.object(
+                tr_manager.tr, "translate_text", return_value={"translated": "hello world"}
+            ), patch.object(
+                tr_manager.tts, "synthesize", return_value=tts_p1
+            ), patch.object(
+                tr_manager, "save_translation"
+            ) as mock_save_off:
+                self.assertEqual(await tr_profile.build_whisper_prompt(42), "")
+                await sess._on_speech(42, b"\x01\x02" * 800)
+                self.assertEqual(len(sent_embeds), 1)
+                mock_save_off.assert_not_called()
+
+            # 2. Con opt-in explícito (save_history=1): sí usa prompt adaptativo y sí guarda historial
+            with patch.object(sess, "_send_to_text_channel", side_effect=_send_stub), patch.object(
+                tr_manager, "get_user_settings", return_value={"target_lang": "en", "save_history": 1}
+            ), patch.object(
+                tr_profile, "get_user_settings", return_value={"target_lang": "en", "save_history": 1}
+            ), patch.object(
+                tr_profile, "get_recent_phrases", return_value=["buenos dias"]
+            ) as mock_recent, patch.object(
+                tr_manager.stt, "preprocess_audio", return_value=[0.0] * 1600
+            ), patch.object(
+                tr_manager.stt,
+                "transcribe",
+                return_value={"text": "hola mundo", "language": "es", "confidence": 0.95},
+            ), patch.object(
+                tr_manager.tr, "translate_text", return_value={"translated": "hello world"}
+            ), patch.object(
+                tr_manager.tts, "synthesize", return_value=tts_p2
+            ), patch.object(
+                tr_manager, "save_translation"
+            ) as mock_save_on:
+                await sess._on_speech(42, b"\x01\x02" * 800)
+                mock_recent.assert_called_once()
+                mock_save_on.assert_awaited_once()
+        finally:
+            await vsm.aclose()
+            for p in (tts_p1, tts_p2):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
+    async def test_R13_translator_session_start_rollback_on_acquire_sink_failure(self):
+        vsm = VoiceSessionManager()
+        gid = 2013
+        guild = FakeGuild(gid)
+        ch = FakeVoiceChannel(guild, 1, "R13")
+        vc = await vsm.ensure_voice_client(ch, require_receive=True)
+
+        def _failing_listen(_sink):
+            raise RuntimeError("boom in listen inside TranslatorSession.start")
+
+        vc.listen = _failing_listen
+        bot = types.SimpleNamespace(get_guild=lambda _gid: guild, loop=asyncio.get_running_loop())
+        sess = TranslatorSession(gid, bot, session_manager=vsm)
+        created_sinks = []
+        orig_cleanup = TranslatorAudioSink.cleanup
+
+        def _tracked_cleanup(self_sink):
+            created_sinks.append(self_sink)
+            return orig_cleanup(self_sink)
+
+        try:
+            with patch.object(TranslatorAudioSink, "cleanup", _tracked_cleanup):
+                with self.assertRaises(RuntimeError):
+                    await sess.start(ch, text_channel_id=1)
+
+            self.assertFalse(sess._listening_active)
+            self.assertIsNone(sess._session_token)
+            self.assertIsNone(sess.sink)
+            self.assertFalse(sess.is_active)
+            self.assertIsNone(sess._tts_task)
+            self.assertEqual(len({id(s) for s in created_sinks}), 1)
+            self.assertTrue(created_sinks[0]._cleaned_up)
+            self.assertIsNone(vsm.get_active_token(gid))
+            self.assertIsNone(vsm.get_active_owner(gid))
+        finally:
+            await vsm.aclose()
+
+    async def test_R14_voice_receiver_unique_temp_wav_and_cleanup_on_write_failure(self):
+        from modules import voice_receiver as vr_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vc = FakeVoiceRecvClient(FakeVoiceChannel(FakeGuild(2014), 1, "R14"))
+            vsm = VoiceSessionManager()
+            vsm.voice_clients[2014] = vc
+            vr = vr_mod.VoiceReceiver(voice_client=vc, guild_id=2014, session_manager=vsm)
+            vr.temp_dir = tmpdir
+            await vr.setup_receiver()
+            vr.authorize_user(42)
+
+            voice_pcm = b"\x00\x20" * 1920  # frames estéreo válidos
+            created_paths: list[str] = []
+
+            def _fake_save(audio, sample_rate=16000, file_path=""):
+                Path(file_path).write_bytes(b"RIFFmock")
+
+            try:
+                with patch.object(vr_mod, "detect_voice_activity", return_value=True), patch.object(
+                    vr_mod, "save_audio_to_file", side_effect=_fake_save
+                ):
+                    vr._sink.write(types.SimpleNamespace(id=42), types.SimpleNamespace(pcm=voice_pcm))
+                    p1 = await vr.smart_record_audio(42, max_record_time=0.05, chunk_seconds=0.01)
+                    vr._sink.write(types.SimpleNamespace(id=42), types.SimpleNamespace(pcm=voice_pcm))
+                    p2 = await vr.smart_record_audio(42, max_record_time=0.05, chunk_seconds=0.01)
+
+                self.assertIsNotNone(p1)
+                self.assertIsNotNone(p2)
+                self.assertNotEqual(p1, p2)
+                self.assertNotEqual(os.path.basename(p1), "user_42_temp.wav")
+                self.assertTrue(os.path.exists(p1))
+                self.assertTrue(os.path.exists(p2))
+                created_paths.extend([p1, p2])
+
+                # Fallo al guardar -> propaga error y elimina archivo temporal creado
+                before_files = set(os.listdir(tmpdir))
+                with patch.object(vr_mod, "detect_voice_activity", return_value=True), patch.object(
+                    vr_mod, "save_audio_to_file", side_effect=OSError("disk full")
+                ):
+                    vr._sink.write(types.SimpleNamespace(id=42), types.SimpleNamespace(pcm=voice_pcm))
+                    with self.assertRaises(OSError):
+                        await vr.smart_record_audio(42, max_record_time=0.05, chunk_seconds=0.01)
+
+                self.assertEqual(set(os.listdir(tmpdir)), before_files)
+            finally:
+                for p in created_paths:
+                    if p and os.path.exists(p):
+                        try:
+                            os.unlink(p)
+                        except OSError:
+                            pass
+                await vr.cleanup()
+                await vsm.aclose()
 
 
 if __name__ == "__main__":
