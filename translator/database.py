@@ -107,6 +107,7 @@ async def save_user_settings(user_id: int, **kwargs):
     now = datetime.utcnow().isoformat()
     existing = await get_user_settings(user_id)
     merged = {**existing, **kwargs, "updated_at": now}
+    save_history_val = 1 if bool(merged.get("save_history", 0)) else 0
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
@@ -128,11 +129,17 @@ async def save_user_settings(user_id: int, **kwargs):
                 merged.get("source_lang", "auto"),
                 merged.get("voice_name"),
                 merged.get("active", 0),
-                1 if bool(merged.get("save_history", 0)) else 0,
+                save_history_val,
                 merged.get("created_at", now),
                 merged.get("updated_at", now),
             ),
         )
+        # Al revocar explícitamente el consentimiento, purgar el historial en la misma transacción
+        if "save_history" in kwargs and save_history_val == 0:
+            await db.execute(
+                "DELETE FROM translator_history WHERE user_id = ?",
+                (user_id,),
+            )
         await db.commit()
 
 
@@ -203,6 +210,17 @@ async def remove_glossary_entry(user_id: int, original: str, tgt_lang: str):
 # Historial de traducciones
 # ──────────────────────────────────────────────────────────────
 
+async def delete_translation_history(user_id: int) -> int:
+    """Elimina todo el historial de traducciones almacenado para un usuario."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "DELETE FROM translator_history WHERE user_id = ?",
+            (user_id,),
+        )
+        await db.commit()
+        return int(cursor.rowcount or 0)
+
+
 async def save_translation(
     user_id: int,
     guild_id: int,
@@ -210,25 +228,41 @@ async def save_translation(
     detected_lang: str,
     translated: str,
     target_lang: str,
-):
+) -> bool:
+    """Persiste una traducción únicamente si el usuario mantiene save_history=1 en DB."""
     now = datetime.utcnow().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
+        cursor = await db.execute(
             """
             INSERT INTO translator_history
                 (user_id, guild_id, original, detected_lang, translated, target_lang, corrected, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            SELECT ?, ?, ?, ?, ?, ?, 0, ?
+            WHERE EXISTS (
+                SELECT 1 FROM translator_settings
+                WHERE user_id = ? AND save_history = 1
+            )
             """,
-            (user_id, guild_id, original, detected_lang, translated, target_lang, now),
+            (user_id, guild_id, original, detected_lang, translated, target_lang, now, user_id),
         )
         await db.commit()
+        return bool(cursor.rowcount and cursor.rowcount > 0)
 
 
 async def get_recent_phrases(user_id: int, limit: int = 5) -> list[str]:
-    """Devuelve las ultimas frases del usuario (para contexto de Whisper)."""
+    """Devuelve las ultimas frases del usuario únicamente si save_history=1 sigue activo."""
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
-            "SELECT original FROM translator_history WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+            """
+            SELECT h.original
+            FROM translator_history h
+            WHERE h.user_id = ?
+              AND EXISTS (
+                  SELECT 1 FROM translator_settings s
+                  WHERE s.user_id = h.user_id AND s.save_history = 1
+              )
+            ORDER BY h.created_at DESC
+            LIMIT ?
+            """,
             (user_id, limit),
         ) as cursor:
             rows = await cursor.fetchall()
@@ -236,14 +270,19 @@ async def get_recent_phrases(user_id: int, limit: int = 5) -> list[str]:
 
 
 async def get_translation_history(user_id: int, limit: int = 10) -> list[dict]:
+    """Devuelve el historial únicamente si save_history=1 sigue activo en DB."""
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             """
-            SELECT original, detected_lang, translated, target_lang, created_at
-            FROM translator_history
-            WHERE user_id = ?
-            ORDER BY created_at DESC
+            SELECT h.original, h.detected_lang, h.translated, h.target_lang, h.created_at
+            FROM translator_history h
+            WHERE h.user_id = ?
+              AND EXISTS (
+                  SELECT 1 FROM translator_settings s
+                  WHERE s.user_id = h.user_id AND s.save_history = 1
+              )
+            ORDER BY h.created_at DESC
             LIMIT ?
             """,
             (user_id, limit),

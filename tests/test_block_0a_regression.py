@@ -347,7 +347,7 @@ def _probe_or_stub_deps():
         STUBBED_MODULES.extend(["discord", "discord.ext.voice_recv"])
 
     # 5. Resto de módulos opcionales solo si faltan (ej. noisereduce, soundfile, yt_dlp, spotipy, tortoise, aiosqlite)
-    for mod_name in ("soundfile", "noisereduce", "yt_dlp", "spotipy", "aiosqlite", "requests"):
+    for mod_name in ("soundfile", "noisereduce", "yt_dlp", "spotipy", "requests"):
         try:
             importlib.import_module(mod_name)
             REAL_MODULES.append(mod_name)
@@ -361,6 +361,93 @@ def _probe_or_stub_deps():
                 m.YoutubeDL = object
             sys.modules[mod_name] = m
             STUBBED_MODULES.append(mod_name)
+
+    try:
+        import aiosqlite  # noqa: F401
+        REAL_MODULES.append("aiosqlite")
+    except ImportError:
+        import sqlite3
+
+        class _AioCursor:
+            def __init__(self, cur):
+                self._cur = cur
+
+            @property
+            def rowcount(self):
+                return self._cur.rowcount
+
+            async def fetchone(self):
+                return self._cur.fetchone()
+
+            async def fetchall(self):
+                return self._cur.fetchall()
+
+            async def close(self):
+                self._cur.close()
+
+        class _ExecuteOp:
+            def __init__(self, conn, sql, params=()):
+                self._conn = conn
+                self._sql = sql
+                self._params = params
+                self._cur = None
+
+            def _run(self):
+                if self._cur is None:
+                    self._cur = _AioCursor(self._conn.execute(self._sql, self._params))
+                return self._cur
+
+            def __await__(self):
+                async def _coro():
+                    return self._run()
+
+                return _coro().__await__()
+
+            async def __aenter__(self):
+                return self._run()
+
+            async def __aexit__(self, *args):
+                if self._cur is not None:
+                    self._cur._cur.close()
+
+        class _AioConnection:
+            def __init__(self, db_path):
+                self._conn = sqlite3.connect(db_path)
+
+            @property
+            def row_factory(self):
+                return self._conn.row_factory
+
+            @row_factory.setter
+            def row_factory(self, val):
+                self._conn.row_factory = val
+
+            def execute(self, sql, params=()):
+                return _ExecuteOp(self._conn, sql, params)
+
+            async def commit(self):
+                self._conn.commit()
+
+            async def close(self):
+                self._conn.close()
+
+            def __await__(self):
+                async def _coro():
+                    return self
+
+                return _coro().__await__()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                self._conn.close()
+
+        aio_mod = types.ModuleType("aiosqlite")
+        aio_mod.Row = sqlite3.Row
+        aio_mod.connect = lambda db_path, **kw: _AioConnection(db_path)
+        sys.modules["aiosqlite"] = aio_mod
+        STUBBED_MODULES.append("aiosqlite(sqlite3-backed)")
 
     try:
         import tortoise  # noqa: F401
@@ -3201,6 +3288,249 @@ class TestGate0AReviewRegressions(unittest.IsolatedAsyncioTestCase):
                             pass
                 await vr.cleanup()
                 await vsm.aclose()
+
+    async def test_R15_sqlite_legacy_migration_defaults_and_settings_preservation(self):
+        import sqlite3
+        from translator import database as tr_db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "legacy_translator.db")
+            # Crear esquema antiguo SIN columna save_history y con historial heredado
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE translator_settings (
+                    user_id     INTEGER PRIMARY KEY,
+                    target_lang TEXT    NOT NULL DEFAULT 'es',
+                    source_lang TEXT    NOT NULL DEFAULT 'auto',
+                    voice_name  TEXT,
+                    active      INTEGER NOT NULL DEFAULT 0,
+                    created_at  TEXT,
+                    updated_at  TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE translator_history (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id       INTEGER NOT NULL,
+                    guild_id      INTEGER NOT NULL,
+                    original      TEXT    NOT NULL,
+                    detected_lang TEXT,
+                    translated    TEXT,
+                    target_lang   TEXT,
+                    corrected     INTEGER NOT NULL DEFAULT 0,
+                    created_at    TEXT
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO translator_settings (user_id, target_lang, source_lang, voice_name, active) VALUES (7, 'fr', 'es', 'fr-FR-HenriNeural', 1)"
+            )
+            conn.execute(
+                "INSERT INTO translator_history (user_id, guild_id, original, detected_lang, translated, target_lang) VALUES (7, 1, 'hola previo', 'es', 'bonjour previo', 'fr')"
+            )
+            conn.commit()
+            conn.close()
+
+            with patch.object(tr_db, "DB_PATH", db_path):
+                await tr_db.init_db()
+
+                # Verificar columna añadida, default 0 y preservación de preferencias
+                s7 = await tr_db.get_user_settings(7)
+                self.assertEqual(s7["target_lang"], "fr")
+                self.assertEqual(s7["voice_name"], "fr-FR-HenriNeural")
+                self.assertEqual(s7["save_history"], 0)
+
+                await tr_db.save_user_settings(7, target_lang="de")
+                s7_after = await tr_db.get_user_settings(7)
+                self.assertEqual(s7_after["target_lang"], "de")
+                self.assertEqual(s7_after["voice_name"], "fr-FR-HenriNeural")
+                self.assertEqual(s7_after["save_history"], 0)
+
+                # Con save_history=0, ni lee ni persiste nuevas traducciones en SQLite
+                self.assertEqual(await tr_db.get_translation_history(7), [])
+                self.assertEqual(await tr_db.get_recent_phrases(7), [])
+                saved_blocked = await tr_db.save_translation(7, 1, "nueva", "es", "neu", "de")
+                self.assertFalse(saved_blocked)
+
+                # Otro usuario (8) con opt-in sí persiste y conserva su historial cuando usuario 7 revoca
+                await tr_db.save_user_settings(8, target_lang="en", save_history=1)
+                self.assertTrue(await tr_db.save_translation(8, 1, "u8", "es", "u8_en", "en"))
+
+                # Opt-in en usuario 7 -> persiste; al revocar -> purga sus filas en SQLite sin tocar usuario 8
+                await tr_db.save_user_settings(7, save_history=1)
+                self.assertTrue(await tr_db.save_translation(7, 1, "permitida", "es", "erlaubt", "de"))
+                hist_7 = await tr_db.get_translation_history(7)
+                self.assertTrue(any(r["original"] == "permitida" for r in hist_7))
+
+                await tr_db.save_user_settings(7, save_history=0)
+                self.assertEqual(await tr_db.get_translation_history(7), [])
+                self.assertEqual(await tr_db.get_recent_phrases(7), [])
+
+                check_conn = sqlite3.connect(db_path)
+                count_7 = check_conn.execute(
+                    "SELECT COUNT(*) FROM translator_history WHERE user_id = 7"
+                ).fetchone()[0]
+                count_8 = check_conn.execute(
+                    "SELECT COUNT(*) FROM translator_history WHERE user_id = 8"
+                ).fetchone()[0]
+                check_conn.close()
+                self.assertEqual(count_7, 0)
+                self.assertEqual(count_8, 1)
+
+    async def test_R16_inflight_consent_revocation_blocks_sqlite_write(self):
+        import sqlite3
+        from translator import database as tr_db
+        from translator import manager as tr_manager
+        from translator import profile as tr_profile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "inflight_revoke.db")
+            with patch.object(tr_db, "DB_PATH", db_path):
+                await tr_db.init_db()
+                await tr_db.save_user_settings(42, target_lang="en", save_history=1)
+
+                vsm = VoiceSessionManager()
+                gid = 2016
+                guild = FakeGuild(gid)
+                bot = types.SimpleNamespace(get_guild=lambda _gid: guild, loop=asyncio.get_running_loop())
+                sess = TranslatorSession(gid, bot, session_manager=vsm)
+                sess._session_token = 99
+                sess._listening_active = True
+                sess._revoked = False
+                sess.add_user(42)
+
+                with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf_tts:
+                    tts_path = tf_tts.name
+
+                async def _revoke_mid_flight(text, voice=None):
+                    # Simular /translate history_optin enabled:False mientras la traducción sigue en curso
+                    await tr_db.save_user_settings(42, save_history=0)
+                    return tts_path
+
+                try:
+                    with patch.object(sess, "_send_to_text_channel", return_value=None), patch.object(
+                        tr_manager, "get_user_settings", tr_db.get_user_settings
+                    ), patch.object(
+                        tr_profile, "get_user_settings", tr_db.get_user_settings
+                    ), patch.object(
+                        tr_profile, "get_recent_phrases", tr_db.get_recent_phrases
+                    ), patch.object(
+                        tr_manager, "save_translation", tr_db.save_translation
+                    ), patch.object(
+                        tr_manager.stt, "preprocess_audio", return_value=[0.0] * 1600
+                    ), patch.object(
+                        tr_manager.stt,
+                        "transcribe",
+                        return_value={"text": "frase sensible", "language": "es", "confidence": 0.95},
+                    ), patch.object(
+                        tr_manager.tr, "translate_text", return_value={"translated": "sensitive phrase"}
+                    ), patch.object(
+                        tr_manager.tts, "synthesize", side_effect=_revoke_mid_flight
+                    ):
+                        await sess._on_speech(42, b"\x01\x02" * 800)
+
+                    # No debe existir ninguna fila guardada en SQLite real tras revocación en vuelo
+                    check_conn = sqlite3.connect(db_path)
+                    rows = check_conn.execute(
+                        "SELECT * FROM translator_history WHERE user_id = 42"
+                    ).fetchall()
+                    check_conn.close()
+                    self.assertEqual(rows, [])
+
+                    # Incluso una llamada directa tardía a save_translation() es rechazada por SQLite
+                    self.assertFalse(
+                        await tr_db.save_translation(42, gid, "tardia", "es", "late", "en")
+                    )
+                finally:
+                    await vsm.aclose()
+                    if os.path.exists(tts_path):
+                        try:
+                            os.remove(tts_path)
+                        except OSError:
+                            pass
+
+    async def test_R17_translate_history_command_checks_consent_before_query(self):
+        import sqlite3
+        from translator import commands as tr_cmds
+        from translator import database as tr_db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "cmd_history.db")
+            with patch.object(tr_db, "DB_PATH", db_path):
+                await tr_db.init_db()
+                # Fila residual manual mientras el usuario NO tiene save_history=1
+                conn = sqlite3.connect(db_path)
+                conn.execute(
+                    "INSERT INTO translator_history (user_id, guild_id, original, detected_lang, translated, target_lang) VALUES (55, 1, 'secreto', 'es', 'secret', 'en')"
+                )
+                conn.commit()
+                conn.close()
+
+                cog = tr_cmds.TranslatorCog(types.SimpleNamespace())
+
+                def _make_interaction(uid):
+                    sent_responses = []
+                    sent_followups = []
+
+                    async def _defer(**kw):
+                        pass
+
+                    async def _resp_send(content=None, **kw):
+                        sent_responses.append((content, kw))
+
+                    async def _followup_send(content=None, **kw):
+                        sent_followups.append((content, kw))
+
+                    return types.SimpleNamespace(
+                        user=types.SimpleNamespace(id=uid),
+                        guild_id=1,
+                        channel_id=1,
+                        response=types.SimpleNamespace(defer=_defer, send_message=_resp_send),
+                        followup=types.SimpleNamespace(send=_followup_send),
+                        _responses=sent_responses,
+                        _followups=sent_followups,
+                    )
+
+                async def _invoke(cmd, *args):
+                    cb = getattr(cmd, "callback", None)
+                    if cb is not None:
+                        return await cb(cog, *args)
+                    return await cmd(*args)
+
+                # 1. Sin consentimiento -> NO consulta get_translation_history y responde que está desactivado
+                inter_off = _make_interaction(55)
+                with patch.object(
+                    tr_cmds, "get_translation_history", wraps=tr_db.get_translation_history
+                ) as spy_hist:
+                    await _invoke(cog.translate_history, inter_off)
+                    spy_hist.assert_not_called()
+                self.assertEqual(len(inter_off._followups), 1)
+                self.assertIn("desactivado por defecto", inter_off._followups[0][0])
+
+                # 2. Activar opt-in -> guarda traducción -> /translate history sí muestra embed
+                inter_opt_on = _make_interaction(55)
+                await _invoke(cog.translate_history_optin, inter_opt_on, True)
+                self.assertTrue(await tr_db.save_translation(55, 1, "hola", "es", "hello", "en"))
+
+                inter_on = _make_interaction(55)
+                await _invoke(cog.translate_history, inter_on)
+                self.assertEqual(len(inter_on._followups), 1)
+                self.assertIn("embed", inter_on._followups[0][1])
+
+                # 3. Revocar opt-in -> purga SQLite y vuelve a bloquear consultas
+                inter_opt_off = _make_interaction(55)
+                await _invoke(cog.translate_history_optin, inter_opt_off, False)
+                self.assertIn("eliminado", inter_opt_off._responses[0][0])
+
+                check_conn = sqlite3.connect(db_path)
+                rem = check_conn.execute(
+                    "SELECT COUNT(*) FROM translator_history WHERE user_id = 55"
+                ).fetchone()[0]
+                check_conn.close()
+                self.assertEqual(rem, 0)
 
 
 if __name__ == "__main__":

@@ -375,8 +375,12 @@ class TranslatorSession:
             if audio_path:
                 self._enqueue_tts(audio_path, user_id, job_token)
 
-            # 5. Revalidar justo antes de persistir en SQLite únicamente con opt-in explícito
+            # 5. Revalidar vigencia de sesión Y consentimiento actualizado justo antes de persistir
             if not save_history_enabled or not self._is_current(user_id, job_token):
+                return
+
+            latest_settings = await get_user_settings(user_id)
+            if not bool(latest_settings.get("save_history", 0)) or not self._is_current(user_id, job_token):
                 return
 
             await save_translation(

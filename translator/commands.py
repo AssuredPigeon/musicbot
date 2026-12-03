@@ -191,18 +191,18 @@ class TranslatorCog(commands.Cog, name="Translator"):
     @translate_group.command(name="history", description="Ver tus ultimas traducciones")
     async def translate_history(self, interaction: discord.Interaction):
         await interaction.response.defer(thinking=True, ephemeral=True)
-        history = await get_translation_history(interaction.user.id, limit=8)
+        settings = await get_user_settings(interaction.user.id)
+        if not bool(settings.get("save_history", 0)):
+            await interaction.followup.send(
+                "El guardado del historial de traducciones está desactivado por defecto.\n"
+                "Si deseas conservarlo, actívalo explícitamente con `/translate history_optin enabled:True`.",
+                ephemeral=True,
+            )
+            return
 
+        history = await get_translation_history(interaction.user.id, limit=8)
         if not history:
-            settings = await get_user_settings(interaction.user.id)
-            if not bool(settings.get("save_history", 0)):
-                await interaction.followup.send(
-                    "El guardado del historial de traducciones está desactivado por defecto.\n"
-                    "Si deseas conservarlo, actívalo explícitamente con `/translate history_optin enabled:True`.",
-                    ephemeral=True,
-                )
-            else:
-                await interaction.followup.send("No tienes historial de traducciones.", ephemeral=True)
+            await interaction.followup.send("No tienes historial de traducciones.", ephemeral=True)
             return
 
         embed = discord.Embed(title="Tus ultimas traducciones", color=discord.Color.blurple())
@@ -221,11 +221,11 @@ class TranslatorCog(commands.Cog, name="Translator"):
     @app_commands.describe(enabled="True para permitir guardar tu historial; False para desactivarlo")
     async def translate_history_optin(self, interaction: discord.Interaction, enabled: bool):
         await save_user_settings(interaction.user.id, save_history=1 if enabled else 0)
-        estado = "activado" if enabled else "desactivado"
-        await interaction.response.send_message(
-            f"Guardado de historial de traducciones **{estado}**.",
-            ephemeral=True,
-        )
+        if enabled:
+            msg = "Guardado de historial de traducciones **activado**."
+        else:
+            msg = "Guardado de historial de traducciones **desactivado** y tu historial previo ha sido eliminado."
+        await interaction.response.send_message(msg, ephemeral=True)
 
     # ── /translate glossary add ───────────────────────────────
 
