@@ -62,17 +62,19 @@ CREATE TABLE IF NOT EXISTS translator_history (
 """
 
 async def init_db():
-    """Crea las tablas si no existen y migra columnas opcionales sin perder datos."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    """Crea las tablas si no existen y purga historial heredado al migrar esquemas previos sin opt-in."""
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
         await db.execute(CREATE_SETTINGS)
+        await db.execute(CREATE_GLOSSARY)
+        await db.execute(CREATE_HISTORY)
         async with db.execute("PRAGMA table_info(translator_settings)") as cursor:
             cols = {row[1] for row in await cursor.fetchall()}
         if "save_history" not in cols:
             await db.execute(
                 "ALTER TABLE translator_settings ADD COLUMN save_history INTEGER NOT NULL DEFAULT 0"
             )
-        await db.execute(CREATE_GLOSSARY)
-        await db.execute(CREATE_HISTORY)
+            # Purgar datos pre-consentimiento en la misma transacción para evitar su reaparición al activar opt-in
+            await db.execute("DELETE FROM translator_history")
         await db.commit()
     logger.info("Translator DB inicializada.")
 
@@ -81,8 +83,11 @@ async def init_db():
 # Settings de usuario
 # ──────────────────────────────────────────────────────────────
 
+_UPDATABLE_SETTING_COLS = ("target_lang", "source_lang", "voice_name", "active", "save_history")
+
+
 async def get_user_settings(user_id: int) -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM translator_settings WHERE user_id = ?", (user_id,)
@@ -104,38 +109,41 @@ async def get_user_settings(user_id: int) -> dict:
 
 
 async def save_user_settings(user_id: int, **kwargs):
+    """
+    Actualiza únicamente las columnas proporcionadas dentro de una transacción atómica,
+    sin lectura previa ni reconstrucción completa del registro.
+    """
     now = datetime.utcnow().isoformat()
-    existing = await get_user_settings(user_id)
-    merged = {**existing, **kwargs, "updated_at": now}
-    save_history_val = 1 if bool(merged.get("save_history", 0)) else 0
+    set_clauses: list[str] = []
+    params: list = []
 
-    async with aiosqlite.connect(DB_PATH) as db:
+    for col in _UPDATABLE_SETTING_COLS:
+        if col in kwargs:
+            raw_val = kwargs[col]
+            val = (1 if bool(raw_val) else 0) if col in ("save_history", "active") else raw_val
+            set_clauses.append(f"{col} = ?")
+            params.append(val)
+
+    set_clauses.append("updated_at = ?")
+    params.append(now)
+    params.append(user_id)
+
+    revoking_history = "save_history" in kwargs and not bool(kwargs["save_history"])
+
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
         await db.execute(
             """
-            INSERT INTO translator_settings
+            INSERT OR IGNORE INTO translator_settings
                 (user_id, target_lang, source_lang, voice_name, active, save_history, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                target_lang  = excluded.target_lang,
-                source_lang  = excluded.source_lang,
-                voice_name   = excluded.voice_name,
-                active       = excluded.active,
-                save_history = excluded.save_history,
-                updated_at   = excluded.updated_at
+            VALUES (?, 'es', 'auto', NULL, 0, 0, ?, ?)
             """,
-            (
-                user_id,
-                merged.get("target_lang", "es"),
-                merged.get("source_lang", "auto"),
-                merged.get("voice_name"),
-                merged.get("active", 0),
-                save_history_val,
-                merged.get("created_at", now),
-                merged.get("updated_at", now),
-            ),
+            (user_id, now, now),
         )
-        # Al revocar explícitamente el consentimiento, purgar el historial en la misma transacción
-        if "save_history" in kwargs and save_history_val == 0:
+        await db.execute(
+            f"UPDATE translator_settings SET {', '.join(set_clauses)} WHERE user_id = ?",
+            tuple(params),
+        )
+        if revoking_history:
             await db.execute(
                 "DELETE FROM translator_history WHERE user_id = ?",
                 (user_id,),
@@ -212,7 +220,7 @@ async def remove_glossary_entry(user_id: int, original: str, tgt_lang: str):
 
 async def delete_translation_history(user_id: int) -> int:
     """Elimina todo el historial de traducciones almacenado para un usuario."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
         cursor = await db.execute(
             "DELETE FROM translator_history WHERE user_id = ?",
             (user_id,),
@@ -231,7 +239,7 @@ async def save_translation(
 ) -> bool:
     """Persiste una traducción únicamente si el usuario mantiene save_history=1 en DB."""
     now = datetime.utcnow().isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
         cursor = await db.execute(
             """
             INSERT INTO translator_history
@@ -250,7 +258,7 @@ async def save_translation(
 
 async def get_recent_phrases(user_id: int, limit: int = 5) -> list[str]:
     """Devuelve las ultimas frases del usuario únicamente si save_history=1 sigue activo."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
         async with db.execute(
             """
             SELECT h.original
@@ -271,7 +279,7 @@ async def get_recent_phrases(user_id: int, limit: int = 5) -> list[str]:
 
 async def get_translation_history(user_id: int, limit: int = 10) -> list[dict]:
     """Devuelve el historial únicamente si save_history=1 sigue activo en DB."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             """

@@ -411,8 +411,8 @@ def _probe_or_stub_deps():
                     self._cur._cur.close()
 
         class _AioConnection:
-            def __init__(self, db_path):
-                self._conn = sqlite3.connect(db_path)
+            def __init__(self, db_path, *, timeout: float = 5.0):
+                self._conn = sqlite3.connect(db_path, timeout=timeout)
 
             @property
             def row_factory(self):
@@ -445,7 +445,7 @@ def _probe_or_stub_deps():
 
         aio_mod = types.ModuleType("aiosqlite")
         aio_mod.Row = sqlite3.Row
-        aio_mod.connect = lambda db_path, **kw: _AioConnection(db_path)
+        aio_mod.connect = lambda db_path, **kw: _AioConnection(db_path, timeout=kw.get("timeout", 5.0))
         sys.modules["aiosqlite"] = aio_mod
         STUBBED_MODULES.append("aiosqlite(sqlite3-backed)")
 
@@ -3359,11 +3359,12 @@ class TestGate0AReviewRegressions(unittest.IsolatedAsyncioTestCase):
                 await tr_db.save_user_settings(8, target_lang="en", save_history=1)
                 self.assertTrue(await tr_db.save_translation(8, 1, "u8", "es", "u8_en", "en"))
 
-                # Opt-in en usuario 7 -> persiste; al revocar -> purga sus filas en SQLite sin tocar usuario 8
+                # Opt-in en usuario 7 -> historial legado ya purgado no reaparece; solo persiste nueva fila post-opt-in
                 await tr_db.save_user_settings(7, save_history=1)
+                self.assertEqual(await tr_db.get_translation_history(7), [])
                 self.assertTrue(await tr_db.save_translation(7, 1, "permitida", "es", "erlaubt", "de"))
                 hist_7 = await tr_db.get_translation_history(7)
-                self.assertTrue(any(r["original"] == "permitida" for r in hist_7))
+                self.assertEqual([r["original"] for r in hist_7], ["permitida"])
 
                 await tr_db.save_user_settings(7, save_history=0)
                 self.assertEqual(await tr_db.get_translation_history(7), [])
@@ -3531,6 +3532,158 @@ class TestGate0AReviewRegressions(unittest.IsolatedAsyncioTestCase):
                 ).fetchone()[0]
                 check_conn.close()
                 self.assertEqual(rem, 0)
+
+    async def test_R18_legacy_history_purged_on_migration_never_reappears_after_opt_in(self):
+        import sqlite3
+        from translator import database as tr_db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "legacy_purge_on_migrate.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE translator_settings (
+                    user_id     INTEGER PRIMARY KEY,
+                    target_lang TEXT    NOT NULL DEFAULT 'es',
+                    source_lang TEXT    NOT NULL DEFAULT 'auto',
+                    voice_name  TEXT,
+                    active      INTEGER NOT NULL DEFAULT 0,
+                    created_at  TEXT,
+                    updated_at  TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE translator_history (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id       INTEGER NOT NULL,
+                    guild_id      INTEGER NOT NULL,
+                    original      TEXT    NOT NULL,
+                    detected_lang TEXT,
+                    translated    TEXT,
+                    target_lang   TEXT,
+                    corrected     INTEGER NOT NULL DEFAULT 0,
+                    created_at    TEXT
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO translator_settings (user_id, target_lang, voice_name) VALUES (7, 'fr', 'fr-FR-HenriNeural')"
+            )
+            conn.execute(
+                "INSERT INTO translator_history (user_id, guild_id, original, detected_lang, translated, target_lang) VALUES (7, 1, 'heredado u7', 'es', 'legacy u7', 'fr')"
+            )
+            conn.execute(
+                "INSERT INTO translator_history (user_id, guild_id, original, detected_lang, translated, target_lang) VALUES (8, 1, 'heredado u8', 'es', 'legacy u8', 'en')"
+            )
+            conn.commit()
+            conn.close()
+
+            with patch.object(tr_db, "DB_PATH", db_path):
+                await tr_db.init_db()
+
+                # La migración debe purgar inmediatamente todo historial heredado previo al consentimiento
+                check_conn = sqlite3.connect(db_path)
+                total_after_migrate = check_conn.execute(
+                    "SELECT COUNT(*) FROM translator_history"
+                ).fetchone()[0]
+                check_conn.close()
+                self.assertEqual(total_after_migrate, 0)
+
+                # Incluso tras activar opt-in, las filas anteriores jamás reaparecen
+                await tr_db.save_user_settings(7, save_history=1)
+                self.assertEqual(await tr_db.get_translation_history(7), [])
+                self.assertEqual(await tr_db.get_recent_phrases(7), [])
+
+                # Guardar una traducción post-opt-in y re-ejecutar init_db() no borra datos con consentimiento
+                self.assertTrue(await tr_db.save_translation(7, 1, "nueva post opt-in", "es", "nouvelle", "fr"))
+                await tr_db.init_db()
+                hist = await tr_db.get_translation_history(7)
+                self.assertEqual([h["original"] for h in hist], ["nueva post opt-in"])
+
+    async def test_R19_concurrent_settings_update_never_reactivates_revoked_consent(self):
+        import sqlite3
+        from translator import database as tr_db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "concurrent_settings.db")
+            with patch.object(tr_db, "DB_PATH", db_path):
+                await tr_db.init_db()
+                await tr_db.save_user_settings(
+                    7,
+                    target_lang="es",
+                    voice_name="es-ES-AlvaroNeural",
+                    save_history=1,
+                )
+                self.assertTrue(await tr_db.save_translation(7, 1, "uno", "es", "one", "en"))
+
+                # 1. Concurrencia real via asyncio.gather()
+                await asyncio.gather(
+                    tr_db.save_user_settings(7, target_lang="fr", voice_name="fr-FR-HenriNeural"),
+                    tr_db.save_user_settings(7, save_history=0),
+                )
+                s_after = await tr_db.get_user_settings(7)
+                self.assertEqual(s_after["target_lang"], "fr")
+                self.assertEqual(s_after["voice_name"], "fr-FR-HenriNeural")
+                self.assertEqual(s_after["save_history"], 0)
+                self.assertFalse(await tr_db.save_translation(7, 1, "bloqueada", "es", "blocked", "fr"))
+
+                # 2. Entrelazado determinista peor-caso: cambio de idioma suspende antes de abrir SQLite mientras revocación confirma primero
+                await tr_db.save_user_settings(7, save_history=1)
+                self.assertTrue(await tr_db.save_translation(7, 1, "dos", "es", "two", "fr"))
+
+                orig_connect = tr_db.aiosqlite.connect
+                lang_entered = asyncio.Event()
+                release_lang = asyncio.Event()
+                gated_once = False
+
+                class _GatedConnectCtx:
+                    def __init__(self, path, **kw):
+                        self._path = path
+                        self._kw = kw
+                        self._inner = None
+
+                    async def __aenter__(self):
+                        await release_lang.wait()
+                        self._inner = orig_connect(self._path, **self._kw)
+                        return await self._inner.__aenter__()
+
+                    async def __aexit__(self, *args):
+                        return await self._inner.__aexit__(*args)
+
+                def _gated_connect(path, **kw):
+                    nonlocal gated_once
+                    if not gated_once:
+                        gated_once = True
+                        lang_entered.set()
+                        return _GatedConnectCtx(path, **kw)
+                    return orig_connect(path, **kw)
+
+                with patch.object(tr_db.aiosqlite, "connect", side_effect=_gated_connect):
+                    lang_task = asyncio.create_task(
+                        tr_db.save_user_settings(7, target_lang="de", voice_name="de-DE-ConradNeural")
+                    )
+                    await asyncio.wait_for(lang_entered.wait(), timeout=1.0)
+                    # Revocar consentimiento primero mientras lang_task sigue pendiente
+                    await tr_db.save_user_settings(7, save_history=0)
+                    release_lang.set()
+                    await lang_task
+
+                s_final = await tr_db.get_user_settings(7)
+                self.assertEqual(s_final["target_lang"], "de")
+                self.assertEqual(s_final["voice_name"], "de-DE-ConradNeural")
+                self.assertEqual(
+                    s_final["save_history"],
+                    0,
+                    "Actualizar idioma/voz jamás debe reactivar un consentimiento revocado",
+                )
+                check_conn = sqlite3.connect(db_path)
+                rem_rows = check_conn.execute(
+                    "SELECT COUNT(*) FROM translator_history WHERE user_id = 7"
+                ).fetchone()[0]
+                check_conn.close()
+                self.assertEqual(rem_rows, 0)
 
 
 if __name__ == "__main__":
