@@ -930,7 +930,7 @@ class TestSTTQueueManager(unittest.IsolatedAsyncioTestCase):
 
 class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
     async def test_sinks_super_init_and_data_pcm_and_idempotent_cleanup(self):
-        d_sink = DiscordAudioSink()
+        d_sink = DiscordAudioSink(allowed_users={42})
         t_sink = TranslatorAudioSink(on_speech=lambda uid, pcm: asyncio.sleep(0))
         self.assertTrue(hasattr(d_sink, "_child"))
         self.assertTrue(hasattr(t_sink, "_child"))
@@ -1067,6 +1067,7 @@ class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
         sess._session_token = 1
         sess._listening_active = True
         sess._revoked = False
+        sess.add_user(1)
 
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf1:
             tf1.write(b"ID3test")
@@ -1206,6 +1207,7 @@ class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
         sess._session_token = 1
         sess._listening_active = True
         sess._revoked = False
+        sess.add_user(1)
 
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf_tts:
             tf_tts.write(b"ID3tts")
@@ -1277,6 +1279,7 @@ class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
             sess._listening_active = True
             sess._revoked = False
             sess._session_token = 10
+            sess.add_user(99)
 
             async def fake_tr_revoke(**kw):
                 sess._handle_sink_revoked()
@@ -1304,6 +1307,7 @@ class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
             sess2._listening_active = True
             sess2._revoked = False
             sess2._session_token = 20
+            sess2.add_user(99)
 
             async def fake_synth_revoke(text, voice=None):
                 sess2._handle_sink_revoked()
@@ -2236,6 +2240,7 @@ class TestGate0AConcurrencyAndLifecycle(unittest.IsolatedAsyncioTestCase):
         sess._listening_active = True
         sess._revoked = False
         sess._text_channel_id = 1
+        sess.add_user(1)
 
         async def revoke_in_send(*a, **kw):
             sent.append(True)
@@ -2529,6 +2534,458 @@ class TestGate0AConcurrencyAndLifecycle(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(vsm._finalizer_errors, [])
         finally:
             await vsm.aclose()
+
+
+class TestGate0AReviewRegressions(unittest.IsolatedAsyncioTestCase):
+    async def test_R01_aclose_drains_running_deferred_disconnect(self):
+        vsm = VoiceSessionManager()
+        gid = 2001
+        guild = FakeGuild(gid)
+        ch = FakeVoiceChannel(guild, 1, "R1")
+        vc = await vsm.ensure_voice_client(ch, require_receive=True)
+        vc.disconnect_gate = asyncio.Event()
+        cb_done = asyncio.Event()
+        cb_calls = []
+
+        async def _on_disc(c):
+            cb_calls.append(c)
+            cb_done.set()
+
+        await vsm.request_deferred_disconnect(gid, vc, on_disconnected_cb=_on_disc)
+        await asyncio.sleep(0.02)
+        rec = vsm._deferred_disconnect_tasks[gid]
+        self.assertEqual(rec.state, "RUNNING")
+
+        aclose_task = asyncio.create_task(vsm.aclose(timeout=2.0))
+        await asyncio.sleep(0.03)
+        self.assertFalse(aclose_task.done(), "aclose() debe esperar a disconnect RUNNING")
+
+        vc.disconnect_gate.set()
+        await asyncio.wait_for(aclose_task, timeout=2.0)
+
+        self.assertTrue(cb_done.is_set())
+        self.assertEqual(cb_calls, [vc])
+        self.assertFalse(vc.is_connected())
+        self.assertIsNone(vsm.voice_clients.get(gid))
+        self.assertEqual(vsm._deferred_disconnect_task_set, set())
+        self.assertEqual(vsm._finalizer_tasks, set())
+        self.assertEqual(vsm._lifecycle_tasks, set())
+
+    async def test_R02_aclose_drains_finalizer_spawned_during_shutdown(self):
+        vsm = VoiceSessionManager()
+        gid = 2002
+        guild = FakeGuild(gid)
+        ch = FakeVoiceChannel(guild, 1, "R2")
+        vc = await vsm.ensure_voice_client(ch, require_receive=True)
+        vc.disconnect_gate = asyncio.Event()
+        fin_cb_started = asyncio.Event()
+        fin_cb_gate = asyncio.Event()
+        fin_cb_finished = asyncio.Event()
+
+        async def _slow_finalizer_cb(_vc):
+            fin_cb_started.set()
+            await fin_cb_gate.wait()
+            fin_cb_finished.set()
+
+        await vsm.request_deferred_disconnect(gid, vc, on_disconnected_cb=_slow_finalizer_cb)
+        await asyncio.sleep(0.02)
+
+        aclose_task = asyncio.create_task(vsm.aclose(timeout=2.0))
+        await asyncio.sleep(0.02)
+        self.assertFalse(aclose_task.done())
+
+        # Terminar disconnect() durante aclose() -> recién nace fin_task con _slow_finalizer_cb
+        vc.disconnect_gate.set()
+        await asyncio.wait_for(fin_cb_started.wait(), timeout=1.0)
+        await asyncio.sleep(0.02)
+        self.assertFalse(aclose_task.done(), "aclose() debe drenar el finalizador nacido durante el cierre")
+
+        fin_cb_gate.set()
+        await asyncio.wait_for(aclose_task, timeout=2.0)
+        self.assertTrue(fin_cb_finished.is_set())
+        self.assertEqual(vsm._finalizer_tasks, set())
+        self.assertEqual(vsm._deferred_disconnect_task_set, set())
+
+    async def test_R03_audio_sink_only_captures_authorized_user(self):
+        # 1. DiscordAudioSink por defecto no captura a nadie
+        default_sink = DiscordAudioSink()
+        user_a = types.SimpleNamespace(id=101)
+        user_b = types.SimpleNamespace(id=202)
+        default_sink.write(user_b, types.SimpleNamespace(pcm=b"\x01\x02\x03\x04" * 10))
+        self.assertEqual(default_sink.get_buffer_size(202), 0)
+        self.assertIsNone(await default_sink.get_audio(202))
+        default_sink.cleanup()
+
+        # 2. A autorizado, B no autorizado -> B no acumula buffer ni bytes
+        sink = DiscordAudioSink(allowed_users={101})
+        sink.write(user_a, types.SimpleNamespace(pcm=b"\x10\x20\x30\x40" * 4))
+        sink.write(user_b, types.SimpleNamespace(pcm=b"\x50\x60\x70\x80" * 20))
+        self.assertEqual(sink.get_buffer_size(101), 16)
+        self.assertEqual(sink.get_buffer_size(202), 0)
+        self.assertEqual(await sink.get_audio(101), b"\x10\x20\x30\x40" * 4)
+        self.assertIsNone(await sink.get_audio(202))
+        sink.cleanup()
+
+        # 3. TranslatorAudioSink con active_users={101} rechaza B desde write()
+        speech_calls = []
+        loop = asyncio.get_running_loop()
+        t_sink = TranslatorAudioSink(
+            on_speech=lambda uid, pcm: speech_calls.append(uid),
+            active_users={101},
+            loop=loop,
+        )
+        voice_pcm = b"\x00\x20" * 960
+        for _ in range(30):
+            t_sink.write(user_b, types.SimpleNamespace(pcm=voice_pcm))
+        self.assertNotIn(202, t_sink._buffers)
+        self.assertEqual(speech_calls, [])
+        t_sink.cleanup()
+
+    async def test_R04_last_user_disables_capture_stops_accumulating(self):
+        # DiscordAudioSink
+        sink = DiscordAudioSink()
+        user_a = types.SimpleNamespace(id=101)
+        sink.authorize_user(101)
+        sink.write(user_a, types.SimpleNamespace(pcm=b"\x01\x02\x03\x04"))
+        self.assertEqual(sink.get_buffer_size(101), 4)
+
+        sink.revoke_user(101)
+        self.assertEqual(sink.get_buffer_size(101), 0)
+        sink.write(user_a, types.SimpleNamespace(pcm=b"\x01\x02\x03\x04" * 5))
+        self.assertEqual(sink.get_buffer_size(101), 0)
+        self.assertIsNone(await sink.get_audio(101))
+        sink.cleanup()
+
+        # TranslatorSession.remove_user() jamás debe degradar active_users a None
+        vsm = VoiceSessionManager()
+        gid = 2004
+        guild = FakeGuild(gid)
+        ch = FakeVoiceChannel(guild, 1, "R4")
+        bot = types.SimpleNamespace(get_guild=lambda _gid: guild, loop=asyncio.get_running_loop())
+        sess = TranslatorSession(gid, bot, session_manager=vsm)
+        try:
+            await sess.start(ch, text_channel_id=1)
+            self.assertEqual(sess.sink.active_users, set())
+            sess.add_user(101)
+            self.assertEqual(sess.sink.active_users, {101})
+            sess.remove_user(101)
+            self.assertIsNotNone(sess.sink.active_users)
+            self.assertEqual(sess.sink.active_users, set())
+            voice_pcm = b"\x00\x20" * 960
+            sess.sink.write(user_a, types.SimpleNamespace(pcm=voice_pcm))
+            self.assertNotIn(101, sess.sink._buffers)
+        finally:
+            await sess.stop()
+            await vsm.aclose()
+
+    async def test_R05_audio_sink_buffer_cap_drops_controlled(self):
+        sink = DiscordAudioSink(allowed_users={1}, max_buffer_bytes=32)
+        user = types.SimpleNamespace(id=1)
+        for i in range(6):  # 96 bytes en total -> debe conservar <= 32 y descartar 64
+            sink.write(user, types.SimpleNamespace(pcm=bytes([i + 1]) * 16))
+        self.assertLessEqual(sink.get_buffer_size(1), 32)
+        self.assertEqual(sink.dropped_bytes, 64)
+        out = await sink.get_audio(1)
+        self.assertEqual(len(out), 32)
+        self.assertEqual(out, bytes([5]) * 16 + bytes([6]) * 16)
+        sink.cleanup()
+
+        loop = asyncio.get_running_loop()
+        t_sink = TranslatorAudioSink(
+            on_speech=lambda u, p: asyncio.sleep(0),
+            active_users={1},
+            loop=loop,
+            max_buffer_bytes=4096,
+        )
+        voice_pcm = b"\x00\x20" * 960  # 1920 bytes por frame
+        for _ in range(5):  # 9600 bytes -> máx 4096 -> descarta excedente sin crecer
+            t_sink.write(user, types.SimpleNamespace(pcm=voice_pcm))
+        self.assertLessEqual(t_sink._buffer_bytes.get(1, 0), 4096)
+        self.assertGreater(t_sink.dropped_bytes, 0)
+        t_sink.cleanup()
+
+    async def test_R06_acquire_sink_listen_exception_no_residual_ownership(self):
+        vsm = VoiceSessionManager()
+        gid = 2006
+        guild = FakeGuild(gid)
+        ch = FakeVoiceChannel(guild, 1, "R6")
+        vc = await vsm.ensure_voice_client(ch, require_receive=True)
+
+        def _failing_listen(_sink):
+            raise RuntimeError("boom in listen()")
+
+        vc.listen = _failing_listen
+        sink = DiscordAudioSink(allowed_users={1})
+        try:
+            with self.assertRaises(RuntimeError):
+                await vsm.acquire_sink(gid, vc, "voice_commands", sink, on_revoked=lambda: None)
+
+            self.assertIsNone(vsm.get_active_token(gid))
+            self.assertIsNone(vsm.get_active_owner(gid))
+            self.assertNotIn(gid, vsm._active_sinks)
+            self.assertNotIn(gid, vsm._revoke_callbacks)
+            self.assertTrue(sink._cleaned_up)
+            self.assertTrue(vsm.can_disconnect(gid, requester_mode="music"))
+        finally:
+            await vsm.aclose()
+
+    async def test_R07_reconnect_clears_stale_sink_ownership(self):
+        vsm = VoiceSessionManager()
+        gid = 2007
+        guild = FakeGuild(gid)
+        ch = FakeVoiceChannel(guild, 1, "R7")
+        try:
+            vc1 = await vsm.ensure_voice_client(ch, require_receive=True)
+            revoked = []
+            s1 = DiscordAudioSink(allowed_users={1})
+            tok1 = await vsm.acquire_sink(gid, vc1, "voice_commands", s1, on_revoked=lambda: revoked.append(True))
+            self.assertIsNotNone(tok1)
+
+            # Simular caída física sin pasar por release_sink
+            vc1.connected = False
+            vc2 = await vsm.ensure_voice_client(ch, require_receive=True)
+
+            self.assertIsNot(vc2, vc1)
+            self.assertIsNone(vsm.get_active_token(gid))
+            self.assertIsNone(vsm.get_active_owner(gid))
+            self.assertNotIn(gid, vsm._active_sinks)
+            self.assertTrue(s1._cleaned_up)
+            self.assertEqual(revoked, [True])
+            self.assertTrue(vsm.can_disconnect(gid, requester_mode="translator"))
+        finally:
+            await vsm.aclose()
+
+    async def test_R08_invoke_connect_internal_typeerror_does_not_retry(self):
+        vsm = VoiceSessionManager()
+        gid = 2008
+        guild = FakeGuild(gid)
+        ch = FakeVoiceChannel(guild, 1, "R8")
+        connect_calls = []
+
+        async def _buggy_connect(timeout=None, reconnect=True, cls=None):
+            connect_calls.append((timeout, reconnect, cls))
+            raise TypeError("internal discord.py TypeError after side effect")
+
+        ch.connect = _buggy_connect
+        try:
+            with self.assertRaises(TypeError):
+                await vsm.ensure_voice_client(ch, require_receive=True)
+            self.assertEqual(len(connect_calls), 1, "_invoke_connect() no debe reintentar por TypeError interno")
+            self.assertFalse(vsm.is_voice_transitioning(gid))
+        finally:
+            await vsm.aclose()
+
+    async def test_R09_voice_command_play_song_uses_correct_guild_id_multi_guild(self):
+        from modules.voice_commands import VoiceCommandHandler
+
+        vsm = VoiceSessionManager()
+        user_id = 555
+        g1 = types.SimpleNamespace(
+            id=111,
+            voice_client=None,
+            text_channels=[],
+            get_member=lambda uid: types.SimpleNamespace(voice=types.SimpleNamespace(channel=ch1)) if uid == user_id else None,
+        )
+        g2 = types.SimpleNamespace(
+            id=222,
+            voice_client=None,
+            text_channels=[],
+            get_member=lambda uid: types.SimpleNamespace(voice=types.SimpleNamespace(channel=ch2)) if uid == user_id else None,
+        )
+        ch1 = FakeVoiceChannel(g1, 101, "G1")
+        ch2 = FakeVoiceChannel(g2, 202, "G2")
+        vc1 = FakeVoiceRecvClient(ch1)
+        vc2 = FakeVoiceRecvClient(ch2)
+        g1.voice_client = vc1
+        g2.voice_client = vc2
+        vsm.voice_clients[111] = vc1
+        vsm.voice_clients[222] = vc2
+
+        bot = types.SimpleNamespace(
+            guilds=[g1, g2],
+            get_guild=lambda gid: {111: g1, 222: g2}.get(gid),
+        )
+        mp = MusicPlayer(bot, session_manager=vsm)
+        handler = VoiceCommandHandler(bot, mp)
+        enqueued_calls = []
+
+        def _capture_enqueue(gid, song):
+            enqueued_calls.append((gid, song))
+            return True
+
+        try:
+            with patch("modules.music_player.search_youtube", return_value={"url": "https://yt/test", "title": "Song X", "id": "sx", "artist": "Art"}), patch(
+                "modules.music_player.add_song_to_history", return_value=None
+            ), patch.object(mp, "enqueue_song", side_effect=_capture_enqueue):
+                reply = await handler.handle_voice_command(
+                    user_id=user_id,
+                    guild_id=222,
+                    intent="play_song",
+                    entities=[{"type": "song", "value": "Song X"}],
+                    transcription="reproduce Song X",
+                )
+            self.assertIn("Song X", reply)
+            self.assertEqual(len(enqueued_calls), 1)
+            self.assertEqual(enqueued_calls[0][0], 222)
+        finally:
+            await vsm.aclose()
+
+    async def test_R10_cancel_during_stt_and_tts_acquire_cleans_temp_files_and_no_transcript_in_logs(self):
+        from modules import voice_processor
+        from modules.intent_processor import IntentProcessor
+        from modules.voice_commands import VoiceCommandHandler
+
+        # 1. Cancelación durante STT -> el archivo WAV temporal se elimina vía finally
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf_wav:
+            tf_wav.write(b"RIFFtest")
+            wav_path = tf_wav.name
+
+        stt_started = asyncio.Event()
+        stt_hold = asyncio.Event()
+
+        async def _blocking_stt(*a, **kw):
+            stt_started.set()
+            await stt_hold.wait()
+            return "nunca completa"
+
+        with patch.object(voice_processor, "transcribe_audio", side_effect=_blocking_stt):
+            proc_task = asyncio.create_task(voice_processor.process_audio_file(wav_path, 42))
+            await asyncio.wait_for(stt_started.wait(), timeout=1.0)
+            proc_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await proc_task
+        self.assertFalse(os.path.exists(wav_path), "WAV temporal debe borrarse ante CancelledError durante STT")
+
+        # 2. Cancelación en _tts_player_loop durante acquire_tts_playback() -> el MP3 temporal se elimina
+        vsm = VoiceSessionManager()
+        gid = 2010
+        guild = FakeGuild(gid)
+        vc = FakeVoiceRecvClient(FakeVoiceChannel(guild, 1, "R10"))
+        vsm.voice_clients[gid] = vc
+        bot = types.SimpleNamespace(get_guild=lambda _gid: guild, loop=asyncio.get_running_loop())
+        sess = TranslatorSession(gid, bot, session_manager=vsm)
+        sess.voice_client = vc
+        sess._session_token = 77
+        sess._listening_active = True
+        sess._revoked = False
+        sess.add_user(42)
+
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf_mp3:
+            tf_mp3.write(b"ID3temp")
+            tts_path = tf_mp3.name
+
+        acquire_called = asyncio.Event()
+
+        async def _blocked_acquire(*a, **kw):
+            acquire_called.set()
+            return None
+
+        with patch.object(vsm, "acquire_tts_playback", side_effect=_blocked_acquire):
+            tts_task = asyncio.create_task(sess._tts_player_loop())
+            await sess._tts_queue.put((tts_path, 42, time.monotonic(), 77))
+            await asyncio.wait_for(acquire_called.wait(), timeout=1.0)
+            tts_task.cancel()
+            await tts_task
+
+        self.assertFalse(os.path.exists(tts_path), "MP3 temporal debe borrarse ante cancelación en _tts_player_loop")
+        self.assertIsNone(vsm.get_playback_token(gid))
+        await vsm.aclose()
+
+        # 3. Ninguna transcripción literal aparece en logs DEBUG/INFO
+        secret_phrase = "mi secreto privado xyz987"
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf_wav2:
+            tf_wav2.write(b"RIFFok")
+            wav_path2 = tf_wav2.name
+
+        ip = IntentProcessor()
+        mp_dummy = types.SimpleNamespace(pause=lambda _gid: asyncio.sleep(0, result="paused"))
+        vch = VoiceCommandHandler(types.SimpleNamespace(guilds=[]), mp_dummy)
+
+        with self.assertLogs("musicbot", level="DEBUG") as log_ctx:
+            await ip.process_text(f"no {secret_phrase}")
+            await ip.process_text(f"reproduce {secret_phrase}")
+            with patch.object(voice_processor, "transcribe_audio", return_value=f"reproduce {secret_phrase}"):
+                await voice_processor.process_audio_file(wav_path2, 42)
+            await vch.handle_voice_command(42, 1, "unknown", [], secret_phrase)
+
+        joined_logs = "\n".join(log_ctx.output)
+        self.assertNotIn(secret_phrase, joined_logs)
+
+    async def test_R11_shutdown_with_active_voice_and_translator_sessions_no_pending_tasks(self):
+        from translator import manager as tr_manager
+
+        vsm = VoiceSessionManager()
+        gid_voice = 2011
+        gid_tr = 2012
+        guild1 = FakeGuild(gid_voice)
+        guild2 = FakeGuild(gid_tr)
+        ch1 = FakeVoiceChannel(guild1, 1, "R11-Voice")
+        ch2 = FakeVoiceChannel(guild2, 2, "R11-Tr")
+        member1 = types.SimpleNamespace(voice=types.SimpleNamespace(channel=ch1))
+        guild1.get_member = lambda uid: member1 if uid == 10 else None
+        guild2.get_member = lambda uid: None
+        bot = types.SimpleNamespace(
+            guilds=[guild1, guild2],
+            get_guild=lambda g: {gid_voice: guild1, gid_tr: guild2}.get(g),
+            loop=asyncio.get_running_loop(),
+        )
+        mp = MusicPlayer(bot, session_manager=vsm)
+
+        # Activar traducción en gid_tr con tarea TTS + _speech_tasks
+        tr_manager._sessions.clear()
+        sess = TranslatorSession(gid_tr, bot, session_manager=vsm)
+        tr_manager._sessions[gid_tr] = sess
+        await sess.start(ch2, text_channel_id=1)
+        sess.add_user(20)
+
+        speech_gate = asyncio.Event()
+
+        async def _fake_speech_job():
+            try:
+                await speech_gate.wait()
+            except asyncio.CancelledError:
+                raise
+
+        stask = asyncio.create_task(_fake_speech_job())
+        sess._speech_tasks.add(stask)
+
+        # Activar comandos de voz en gid_voice + tarea de reproducción en curso
+        with patch("modules.music_player.capture_and_process_voice", return_value=None):
+            res_msg = await mp.start_voice_command_mode(10)
+            self.assertIn("activado", res_msg)
+
+        play_gate = asyncio.Event()
+
+        async def _blocked_play_next():
+            try:
+                await play_gate.wait()
+            except asyncio.CancelledError:
+                raise
+
+        mp._play_next_tasks[gid_voice] = asyncio.create_task(_blocked_play_next())
+        await asyncio.sleep(0.02)
+        self.assertIn((gid_voice, 10), mp._voice_command_tasks)
+        self.assertIsNotNone(sess._tts_task)
+
+        try:
+            vsm.begin_closing()
+            await tr_manager.close_all_sessions()
+            await mp.cleanup()
+            await vsm.aclose(timeout=2.0)
+
+            self.assertEqual(tr_manager._sessions, {})
+            self.assertTrue(stask.done())
+            self.assertIsNone(sess._tts_task)
+            self.assertEqual(mp._voice_command_tasks, {})
+            self.assertEqual(mp.voice_receivers, {})
+            self.assertEqual(mp._play_next_tasks, {})
+            self.assertEqual(vsm._lifecycle_tasks, set())
+            self.assertEqual(vsm._finalizer_tasks, set())
+            self.assertEqual(vsm._deferred_disconnect_task_set, set())
+        finally:
+            tr_manager._sessions.clear()
+            if not stask.done():
+                stask.cancel()
 
 
 if __name__ == "__main__":

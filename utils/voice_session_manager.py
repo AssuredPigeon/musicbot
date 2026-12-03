@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import threading
 import time
@@ -129,6 +130,7 @@ class VoiceSessionManager:
         ] = {}
         self._deferred_disconnects: dict[int, tuple[int, Any, Callable[[Any], Any] | None]] = {}
         self._deferred_disconnect_tasks: dict[int, DeferredDisconnectRecord] = {}
+        self._deferred_disconnect_task_set: set[asyncio.Task[Any]] = set()
         self._finalizer_tasks: set[asyncio.Task[Any]] = set()
         self._lifecycle_tasks: set[asyncio.Task[Any]] = set()
         self._finalizer_errors: list[BaseException] = []
@@ -593,6 +595,33 @@ class VoiceSessionManager:
             and hasattr(voice_client, "stop_listening")
         )
 
+    def _clear_sink_state_locked(self, guild_id: int, vc: Any = None) -> None:
+        assert self._get_lock(guild_id).locked()
+        old_token = self._active_tokens.pop(guild_id, None)
+        old_owner = self._active_owners.pop(guild_id, None)
+        old_sink = self._active_sinks.pop(guild_id, None)
+        old_revoke_cb = self._revoke_callbacks.pop(guild_id, None)
+        if old_sink is not None or old_token is not None:
+            self._safe_stop_and_cleanup(vc, old_sink)
+        if old_revoke_cb is not None:
+            try:
+                old_revoke_cb()
+            except Exception as exc:
+                logger.warning(
+                    "[Guild %s] Error en callback de revocación para '%s': %s",
+                    guild_id,
+                    old_owner,
+                    exc,
+                )
+
+    def _pop_voice_client_locked(self, guild_id: int, expected_vc: Any) -> bool:
+        assert self._get_lock(guild_id).locked()
+        if self.voice_clients.get(guild_id) is expected_vc:
+            self.voice_clients.pop(guild_id, None)
+            self._clear_sink_state_locked(guild_id, expected_vc)
+            return True
+        return False
+
     @staticmethod
     def _safe_stop_and_cleanup(voice_client: Any, sink: Any) -> None:
         if voice_client is not None:
@@ -662,27 +691,27 @@ class VoiceSessionManager:
                     "El VoiceClient conectado no soporta recepción de audio (`VoiceRecvClient`)."
                 )
 
-            old_token = self._active_tokens.pop(guild_id, None)
-            old_owner = self._active_owners.pop(guild_id, None)
-            old_sink = self._active_sinks.pop(guild_id, None)
-            old_revoke_cb = self._revoke_callbacks.pop(guild_id, None)
-
-            if old_token is not None:
+            if (
+                guild_id in self._active_tokens
+                or guild_id in self._active_sinks
+                or guild_id in self._active_owners
+            ):
+                prev_owner = self._active_owners.get(guild_id)
+                prev_token = self._active_tokens.get(guild_id)
                 logger.info(
                     "[Guild %s] Reemplazando sink activo '%s' (token=%s) por '%s'.",
                     guild_id,
-                    old_owner,
-                    old_token,
+                    prev_owner,
+                    prev_token,
                     owner_mode,
                 )
-                self._safe_stop_and_cleanup(voice_client, old_sink)
-                if old_revoke_cb is not None:
-                    try:
-                        old_revoke_cb()
-                    except Exception as exc:
-                        logger.warning(
-                            "Error en callback de revocación para '%s': %s", old_owner, exc
-                        )
+                self._clear_sink_state_locked(guild_id, voice_client)
+
+            try:
+                voice_client.listen(sink)
+            except Exception:
+                self._safe_stop_and_cleanup(voice_client, sink)
+                raise
 
             token = self._next_token()
             self._active_tokens[guild_id] = token
@@ -691,7 +720,6 @@ class VoiceSessionManager:
             if on_revoked is not None:
                 self._revoke_callbacks[guild_id] = on_revoked
 
-            voice_client.listen(sink)
             logger.info("[Guild %s] AudioSink '%s' adquirido (token=%s).", guild_id, owner_mode, token)
             return token
 
@@ -801,8 +829,7 @@ class VoiceSessionManager:
         still_connected = _probe_vc_connected(record.vc)
         if still_connected is False:
             self._emit_vc_lifecycle_change(guild_id, vc=record.vc, physically_disconnected=True)
-            if self.voice_clients.get(guild_id) is record.vc:
-                self.voice_clients.pop(guild_id, None)
+            self._pop_voice_client_locked(guild_id, record.vc)
             self._remove_unreconciled_locked(guild_id, record.vc)
         else:
             self._emit_vc_lifecycle_change(guild_id, vc=record.vc, physically_disconnected=False)
@@ -866,8 +893,10 @@ class VoiceSessionManager:
             self._run_deferred_disconnect(guild_id, record, dc_token, vc, on_disconnected_cb)
         )
         record.task = task
+        self._deferred_disconnect_task_set.add(task)
 
         def _consume_bg_exc(t: asyncio.Task[Any]) -> None:
+            self._deferred_disconnect_task_set.discard(t)
             if not t.cancelled():
                 _ = t.exception()
 
@@ -1070,8 +1099,7 @@ class VoiceSessionManager:
                             guild_id, vc=vc, physically_disconnected=physically_disconnected
                         )
                         if physically_disconnected:
-                            if self.voice_clients.get(guild_id) is vc:
-                                self.voice_clients.pop(guild_id, None)
+                            self._pop_voice_client_locked(guild_id, vc)
                             self._remove_unreconciled_locked(guild_id, vc)
                             confirmed_clean = (
                                 disconnect_cancelled_err is None and disconnect_exc is None
@@ -1093,8 +1121,7 @@ class VoiceSessionManager:
                                 guild_id, vc=vc, physically_disconnected=physically_disconnected
                             )
                             if physically_disconnected:
-                                if self.voice_clients.get(guild_id) is vc:
-                                    self.voice_clients.pop(guild_id, None)
+                                self._pop_voice_client_locked(guild_id, vc)
                                 self._remove_unreconciled_locked(guild_id, vc)
                                 logger.warning(
                                     "[Guild %s] Desconexión cancelada/indeterminada pero física confirmada False.",
@@ -1114,8 +1141,7 @@ class VoiceSessionManager:
                                 guild_id, vc=vc, physically_disconnected=physically_disconnected
                             )
                             if physically_disconnected:
-                                if self.voice_clients.get(guild_id) is vc:
-                                    self.voice_clients.pop(guild_id, None)
+                                self._pop_voice_client_locked(guild_id, vc)
                                 self._remove_unreconciled_locked(guild_id, vc)
                                 logger.error(
                                     "[Guild %s] vc.disconnect() lanzó excepción aunque físico confirmó False: %s",
@@ -1135,8 +1161,7 @@ class VoiceSessionManager:
                             self._emit_vc_lifecycle_change(
                                 guild_id, vc=vc, physically_disconnected=True
                             )
-                            if self.voice_clients.get(guild_id) is vc:
-                                self.voice_clients.pop(guild_id, None)
+                            self._pop_voice_client_locked(guild_id, vc)
                             self._remove_unreconciled_locked(guild_id, vc)
 
                     record.state = "COMPLETED"
@@ -1314,19 +1339,35 @@ class VoiceSessionManager:
 
     @staticmethod
     async def _invoke_connect(voice_channel: Any) -> Any:
-        connect_kwargs: dict[str, Any] = {
+        connect_fn = voice_channel.connect
+        desired_kwargs: dict[str, Any] = {
             "timeout": CONNECT_INTERNAL_TIMEOUT_S,
             "reconnect": True,
         }
         if HAS_VOICE_RECV and VoiceRecvClientCls is not None:
-            connect_kwargs["cls"] = VoiceRecvClientCls
+            desired_kwargs["cls"] = VoiceRecvClientCls
 
         try:
-            return await voice_channel.connect(**connect_kwargs)
-        except TypeError:
-            if "cls" in connect_kwargs:
-                return await voice_channel.connect(cls=connect_kwargs["cls"])
-            return await voice_channel.connect()
+            sig = inspect.signature(connect_fn)
+        except (TypeError, ValueError):
+            call_kwargs = desired_kwargs
+        else:
+            params = sig.parameters.values()
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            if accepts_var_kw:
+                call_kwargs = desired_kwargs
+            else:
+                accepted_names = {
+                    p.name
+                    for p in params
+                    if p.kind in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                }
+                call_kwargs = {k: v for k, v in desired_kwargs.items() if k in accepted_names}
+
+        return await connect_fn(**call_kwargs)
 
     async def ensure_voice_client(
         self,
@@ -1375,8 +1416,7 @@ class VoiceSessionManager:
                         self._emit_vc_lifecycle_change(
                             guild_id, vc=old_vc, physically_disconnected=True
                         )
-                        if self.voice_clients.get(guild_id) is old_vc:
-                            self.voice_clients.pop(guild_id, None)
+                        self._pop_voice_client_locked(guild_id, old_vc)
                         self._remove_unreconciled_locked(guild_id, old_vc)
                         continue
                     else:
@@ -1457,8 +1497,7 @@ class VoiceSessionManager:
                                                 self._emit_vc_lifecycle_change(
                                                     guild_id, vc=cand, physically_disconnected=True
                                                 )
-                                                if self.voice_clients.get(guild_id) is cand:
-                                                    self.voice_clients.pop(guild_id, None)
+                                                self._pop_voice_client_locked(guild_id, cand)
                                                 self._remove_unreconciled_locked(guild_id, cand)
                                             else:
                                                 reason: Literal[
@@ -1491,8 +1530,7 @@ class VoiceSessionManager:
                                     for cand in candidates:
                                         cand_connected = _probe_vc_connected(cand)
                                         if cand_connected is False:
-                                            if self.voice_clients.get(guild_id) is cand:
-                                                self.voice_clients.pop(guild_id, None)
+                                            self._pop_voice_client_locked(guild_id, cand)
                                             self._remove_unreconciled_locked(guild_id, cand)
                                         else:
                                             any_non_false = True
@@ -1521,8 +1559,7 @@ class VoiceSessionManager:
                                         self._emit_vc_lifecycle_change(
                                             guild_id, vc=effective_vc, physically_disconnected=True
                                         )
-                                        if self.voice_clients.get(guild_id) is effective_vc:
-                                            self.voice_clients.pop(guild_id, None)
+                                        self._pop_voice_client_locked(guild_id, effective_vc)
                                         self._remove_unreconciled_locked(guild_id, effective_vc)
                                     else:
                                         eff_reason: Literal[
@@ -1544,6 +1581,7 @@ class VoiceSessionManager:
 
                                 prev_vc = self.voice_clients.get(guild_id)
                                 if effective_vc is not prev_vc:
+                                    self._clear_sink_state_locked(guild_id, prev_vc)
                                     self._emit_vc_lifecycle_change(
                                         guild_id, vc=effective_vc, physically_disconnected=False
                                     )
@@ -1560,7 +1598,7 @@ class VoiceSessionManager:
                                 self._emit_vc_lifecycle_change(
                                     guild_id, vc=existing, physically_disconnected=True
                                 )
-                                self.voice_clients.pop(guild_id, None)
+                                self._pop_voice_client_locked(guild_id, existing)
                             self._remove_unreconciled_locked(guild_id, existing)
 
                         # Revisar instancia residual en guild.voice_client antes de connect()
@@ -1568,8 +1606,7 @@ class VoiceSessionManager:
                         if guild_vc is not None and guild_vc is not existing:
                             guild_vc_state = _probe_vc_connected(guild_vc)
                             if guild_vc_state is False:
-                                if self.voice_clients.get(guild_id) is guild_vc:
-                                    self.voice_clients.pop(guild_id, None)
+                                self._pop_voice_client_locked(guild_id, guild_vc)
                                 self._remove_unreconciled_locked(guild_id, guild_vc)
                                 self._emit_vc_lifecycle_change(
                                     guild_id, vc=guild_vc, physically_disconnected=True
@@ -1614,8 +1651,7 @@ class VoiceSessionManager:
                                         self._emit_vc_lifecycle_change(
                                             guild_id, vc=orphan_vc, physically_disconnected=True
                                         )
-                                        if self.voice_clients.get(guild_id) is orphan_vc:
-                                            self.voice_clients.pop(guild_id, None)
+                                        self._pop_voice_client_locked(guild_id, orphan_vc)
                                         self._remove_unreconciled_locked(guild_id, orphan_vc)
                                     else:
                                         orp_reason: Literal[
@@ -1644,8 +1680,7 @@ class VoiceSessionManager:
                                         self._emit_vc_lifecycle_change(
                                             guild_id, vc=orphan_vc, physically_disconnected=True
                                         )
-                                        if self.voice_clients.get(guild_id) is orphan_vc:
-                                            self.voice_clients.pop(guild_id, None)
+                                        self._pop_voice_client_locked(guild_id, orphan_vc)
                                         self._remove_unreconciled_locked(guild_id, orphan_vc)
                                     else:
                                         orp_reason2: Literal[
@@ -1688,8 +1723,7 @@ class VoiceSessionManager:
                                 for cand in candidates:
                                     cand_connected = _probe_vc_connected(cand)
                                     if cand_connected is False:
-                                        if self.voice_clients.get(guild_id) is cand:
-                                            self.voice_clients.pop(guild_id, None)
+                                        self._pop_voice_client_locked(guild_id, cand)
                                         self._remove_unreconciled_locked(guild_id, cand)
                                     else:
                                         any_non_false = True
@@ -1717,6 +1751,7 @@ class VoiceSessionManager:
 
                             prev_vc = self.voice_clients.get(guild_id)
                             if prev_vc is not new_vc:
+                                self._clear_sink_state_locked(guild_id, prev_vc)
                                 self._emit_vc_lifecycle_change(
                                     guild_id, vc=new_vc, physically_disconnected=False
                                 )
@@ -1773,24 +1808,73 @@ class VoiceSessionManager:
     def begin_closing(self) -> None:
         self._closing = True
 
+    def _collect_pending_tasks(self) -> list[asyncio.Task[Any]]:
+        cur = asyncio.current_task()
+        tasks: set[asyncio.Task[Any]] = set()
+        tasks.update(self._lifecycle_tasks)
+        tasks.update(self._finalizer_tasks)
+        tasks.update(self._deferred_disconnect_task_set)
+        for rec in self._deferred_disconnect_tasks.values():
+            if rec.task is not None:
+                tasks.add(rec.task)
+        return [t for t in tasks if t is not cur and not t.done()]
+
     async def aclose(self, *, timeout: float = 5.0) -> None:
         self._closing = True
-        pending = list(self._lifecycle_tasks | self._finalizer_tasks)
-        if not pending:
-            return
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        timed_out = False
+
         try:
-            await asyncio.wait_for(
-                asyncio.gather(*pending, return_exceptions=True), timeout=timeout
-            )
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            logger.warning(
-                "Timeout o cancelación drenando tareas en aclose(); cancelando %d pendientes.",
-                len(pending),
-            )
-            for t in pending:
+            while True:
+                pending = self._collect_pending_tasks()
+                if not pending:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                await asyncio.wait(pending, timeout=remaining)
+                for t in pending:
+                    if t.done() and not t.cancelled():
+                        _ = t.exception()
+        except asyncio.CancelledError:
+            pending = self._collect_pending_tasks()
+            if pending:
+                logger.warning(
+                    "Cancelación drenando tareas en aclose(); cancelando %d pendientes.",
+                    len(pending),
+                )
+                for t in pending:
+                    if not t.done():
+                        t.cancel()
+                await self._drain_after_cancel(drain_timeout=min(1.0, max(0.25, float(timeout))))
+            raise
+
+        if timed_out:
+            pending = self._collect_pending_tasks()
+            if pending:
+                logger.warning(
+                    "Timeout drenando tareas en aclose(); cancelando %d pendientes.",
+                    len(pending),
+                )
+                for t in pending:
+                    if not t.done():
+                        t.cancel()
+                await self._drain_after_cancel(drain_timeout=min(1.0, max(0.25, float(timeout))))
+
+    async def _drain_after_cancel(self, *, drain_timeout: float) -> None:
+        post_deadline = time.monotonic() + drain_timeout
+        while True:
+            pending = self._collect_pending_tasks()
+            if not pending:
+                return
+            remaining = post_deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.wait(pending, timeout=remaining)
+            for t in self._collect_pending_tasks():
                 if not t.done():
                     t.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
 
     def can_disconnect(
         self,

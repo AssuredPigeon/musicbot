@@ -52,6 +52,7 @@ class TranslatorSession:
         self._revoked: bool = False
         self._active_users: set[int] = set()
         self._processing: set[int] = set()
+        self._speech_tasks: set[asyncio.Task[Any]] = set()
         self._tts_queue: asyncio.Queue[tuple[str, int, float, int]] = asyncio.Queue(
             maxsize=MAX_DEFERRED_TTS
         )
@@ -149,7 +150,7 @@ class TranslatorSession:
         loop = asyncio.get_running_loop()
         self.sink = TranslatorAudioSink(
             on_speech=self._on_speech,
-            active_users=self._active_users if self._active_users else None,
+            active_users=set(self._active_users),
             loop=loop,
         )
         self._listening_active = True
@@ -182,6 +183,13 @@ class TranslatorSession:
         self._revoked = True
         self._listening_active = False
 
+        for stask in list(self._speech_tasks):
+            if not stask.done():
+                stask.cancel()
+        if self._speech_tasks:
+            await asyncio.gather(*list(self._speech_tasks), return_exceptions=True)
+        self._speech_tasks.clear()
+
         if self._tts_task and not self._tts_task.done():
             self._tts_task.cancel()
             try:
@@ -210,13 +218,13 @@ class TranslatorSession:
             requester_mode="translator",
             is_music_active_cb=music_player.is_music_active if music_player else None,
         )
-        if can_disc and vc is not None:
+        if can_disc and vc is not None and not self._vsm.is_closing():
             await self._vsm.request_deferred_disconnect(
                 self.guild_id, vc, on_disconnected_cb=None
             )
         else:
             logger.info(
-                f"[Guild {self.guild_id}] Se mantiene VoiceClient conectado (música u otro modo activo)."
+                f"[Guild {self.guild_id}] Se mantiene VoiceClient conectado (música, cierre u otro modo activo)."
             )
 
         logger.info(f"[Guild {self.guild_id}] Sesion de traduccion detenida.")
@@ -224,12 +232,13 @@ class TranslatorSession:
     def add_user(self, user_id: int):
         self._active_users.add(user_id)
         if self.sink:
-            self.sink.active_users = self._active_users
+            self.sink.set_active_users(self._active_users)
 
     def remove_user(self, user_id: int):
         self._active_users.discard(user_id)
         if self.sink:
-            self.sink.active_users = self._active_users if self._active_users else None
+            self.sink.remove_user(user_id)
+            self.sink.set_active_users(self._active_users)
 
     @property
     def is_active(self) -> bool:
@@ -244,7 +253,7 @@ class TranslatorSession:
             and self._listening_active
             and job_token is not None
             and self._session_token == job_token
-            and ((not self._active_users) or (user_id in self._active_users))
+            and user_id in self._active_users
         )
 
     def _is_job_cancelled(self, user_id: int, session_token: int | None = None) -> bool:
@@ -264,6 +273,9 @@ class TranslatorSession:
         ):
             return
         self._processing.add(user_id)
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._speech_tasks.add(cur_task)
 
         try:
             settings = await get_user_settings(user_id)
@@ -292,7 +304,13 @@ class TranslatorSession:
             if not text or confidence < 0.3:
                 return
 
-            logger.info(f"[{user_id}] STT ({detected_lang}): '{text}' (conf={confidence:.2f})")
+            logger.info(
+                "[%s] STT (%s): len=%d (conf=%.2f)",
+                user_id,
+                detected_lang,
+                len(text),
+                confidence,
+            )
 
             if detected_lang == target_lang:
                 return
@@ -311,7 +329,13 @@ class TranslatorSession:
             if not translated:
                 return
 
-            logger.info(f"[{user_id}] TR ({detected_lang}->{target_lang}): '{translated}'")
+            logger.info(
+                "[%s] TR (%s->%s): len=%d",
+                user_id,
+                detected_lang,
+                target_lang,
+                len(translated),
+            )
 
             # 3. Enviar al canal de texto y revalidar antes de sintetizar
             deferred = not self._can_play_tts()
@@ -345,9 +369,13 @@ class TranslatorSession:
                 target_lang=target_lang,
             )
 
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"Error en pipeline de traduccion para {user_id}: {e}", exc_info=True)
         finally:
+            if cur_task is not None:
+                self._speech_tasks.discard(cur_task)
             self._processing.discard(user_id)
 
     # ── Reproduccion de TTS en cola con prioridad musical ────
@@ -390,9 +418,6 @@ class TranslatorSession:
                         or not self._is_current(user_id, job_token)
                         or (time.monotonic() - enqueued_at) > TTS_MAX_HOLD_S
                     ):
-                        if pb_token is not None:
-                            self._vsm.release_playback(self.guild_id, playback_token=pb_token)
-                        self._unlink_silent(audio_path)
                         logger.debug(f"[{user_id}] Clip TTS descartado o expirado esperando turno.")
                         continue
 
@@ -452,9 +477,13 @@ class TranslatorSession:
                                     logger.warning(
                                         f"[{user_id}] Error en cleanup() de fuente TTS: {cleanup_exc}"
                                     )
-                        self._vsm.release_playback(self.guild_id, playback_token=pb_token)
-                        self._unlink_silent(audio_path)
                 finally:
+                    if pb_token is not None:
+                        try:
+                            self._vsm.release_playback(self.guild_id, playback_token=pb_token)
+                        except Exception:
+                            pass
+                    self._unlink_silent(audio_path)
                     self._tts_queue.task_done()
 
             except asyncio.CancelledError:
@@ -519,3 +548,15 @@ async def destroy_session(guild_id: int):
     session = _sessions.pop(guild_id, None)
     if session:
         await session.stop()
+
+
+async def close_all_sessions() -> None:
+    """Detiene y limpia todas las sesiones activas de traducción antes de cerrar el bot."""
+    gids = list(_sessions.keys())
+    for gid in gids:
+        session = _sessions.pop(gid, None)
+        if session is not None:
+            try:
+                await session.stop()
+            except Exception as exc:
+                logger.warning("[Guild %s] Error cerrando sesión de traducción: %s", gid, exc)

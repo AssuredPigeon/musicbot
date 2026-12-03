@@ -26,10 +26,14 @@ from utils.voice_session_manager import (
     HAS_VOICE_RECV,
     VoiceDataType,
     VoiceReceiveUnavailableError,
+    VoiceSessionManager,
     voice_session_manager,
 )
 
 logger = logging.getLogger('musicbot.voice_receiver')
+
+# PCM 48 kHz * 2 canales * 2 bytes (int16) = 192,000 bytes/s -> máx ~16s por usuario (~3 MB)
+DEFAULT_MAX_BUFFER_BYTES = 48_000 * 2 * 2 * 16
 
 # ──────────────────────────────────────────────────────────────
 # AudioSink: recibe los paquetes PCM de Discord por usuario
@@ -37,15 +41,50 @@ logger = logging.getLogger('musicbot.voice_receiver')
 
 class DiscordAudioSink(AudioSinkBase):
     """
-    Sink que acumula paquetes PCM 48 kHz / stereo / int16 por user_id.
+    Sink que acumula paquetes PCM 48 kHz / stereo / int16 por user_id
+    exclusivamente para usuarios autorizados y con tope acotado en bytes.
     discord-ext-voice-recv llama a write() cada vez que llega un paquete de voz.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        allowed_users: set[int] | None = None,
+        max_buffer_bytes: int = DEFAULT_MAX_BUFFER_BYTES,
+    ):
         super().__init__()
         self._buffers: dict[int, bytearray] = {}  # {user_id: raw_pcm_bytes}
+        self._allowed_users: set[int] = set(allowed_users) if allowed_users is not None else set()
+        self.max_buffer_bytes: int = max(4, int(max_buffer_bytes))
+        self.dropped_bytes: int = 0
         self._lock = threading.Lock()
         self._cleaned_up = False
+
+    def authorize_user(self, user_id: int) -> None:
+        with self._lock:
+            if not self._cleaned_up:
+                self._allowed_users.add(user_id)
+
+    def revoke_user(self, user_id: int) -> None:
+        with self._lock:
+            self._allowed_users.discard(user_id)
+            self._buffers.pop(user_id, None)
+
+    def set_allowed_users(self, user_ids: set[int]) -> None:
+        new_allowed = set(user_ids)
+        with self._lock:
+            self._allowed_users = new_allowed
+            for uid in list(self._buffers.keys()):
+                if uid not in new_allowed:
+                    self._buffers.pop(uid, None)
+
+    def get_allowed_users(self) -> set[int]:
+        with self._lock:
+            return set(self._allowed_users)
+
+    def get_buffer_size(self, user_id: int) -> int:
+        with self._lock:
+            buf = self._buffers.get(user_id)
+            return len(buf) if buf is not None else 0
 
     def write(self, user: discord.User | None, data: VoiceDataType) -> None:
         if user is None or self._cleaned_up:
@@ -57,11 +96,21 @@ class DiscordAudioSink(AudioSinkBase):
             return
         uid = user.id
         with self._lock:
-            if self._cleaned_up:
+            if self._cleaned_up or uid not in self._allowed_users:
                 return
-            if uid not in self._buffers:
-                self._buffers[uid] = bytearray()
-            self._buffers[uid].extend(pcm)
+            buf = self._buffers.get(uid)
+            if buf is None:
+                buf = bytearray()
+                self._buffers[uid] = buf
+            buf.extend(pcm)
+            if len(buf) > self.max_buffer_bytes:
+                keep = self.max_buffer_bytes - (self.max_buffer_bytes % 4)
+                if keep <= 0:
+                    keep = self.max_buffer_bytes
+                overflow = len(buf) - keep
+                if overflow > 0:
+                    del buf[:overflow]
+                    self.dropped_bytes += overflow
 
     def wants_opus(self) -> bool:
         # Queremos PCM decodificado, no Opus crudo
@@ -72,6 +121,7 @@ class DiscordAudioSink(AudioSinkBase):
             if self._cleaned_up:
                 return
             self._cleaned_up = True
+            self._allowed_users.clear()
             self._buffers.clear()
 
     async def get_audio(self, user_id: int) -> bytes | None:
@@ -107,6 +157,9 @@ class VoiceReceiver:
         sample_rate: int = 48_000,
         guild_id: int | None = None,
         on_revoked=None,
+        allowed_users: set[int] | None = None,
+        max_buffer_bytes: int = DEFAULT_MAX_BUFFER_BYTES,
+        session_manager: VoiceSessionManager | None = None,
     ):
         self.voice_client = voice_client
         self.guild_id = guild_id or getattr(getattr(voice_client, "guild", None), "id", None)
@@ -116,8 +169,21 @@ class VoiceReceiver:
         self._sink: DiscordAudioSink | None = None
         self._session_token: int | None = None
         self._on_revoked = on_revoked
+        self._allowed_users: set[int] = set(allowed_users) if allowed_users is not None else set()
+        self._max_buffer_bytes: int = max(4, int(max_buffer_bytes))
+        self._vsm: VoiceSessionManager = session_manager or voice_session_manager
 
     # ── Ciclo de vida ──────────────────────────────────────────
+
+    def authorize_user(self, user_id: int) -> None:
+        self._allowed_users.add(user_id)
+        if self._sink is not None:
+            self._sink.authorize_user(user_id)
+
+    def revoke_user(self, user_id: int) -> None:
+        self._allowed_users.discard(user_id)
+        if self._sink is not None:
+            self._sink.revoke_user(user_id)
 
     async def setup_receiver(self):
         """Instala el AudioSink en el VoiceRecvClient activo via VoiceSessionManager."""
@@ -130,10 +196,13 @@ class VoiceReceiver:
             return
 
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
-        self._sink = DiscordAudioSink()
+        self._sink = DiscordAudioSink(
+            allowed_users=self._allowed_users,
+            max_buffer_bytes=self._max_buffer_bytes,
+        )
         try:
             if guild_id is not None:
-                self._session_token = await voice_session_manager.acquire_sink(
+                self._session_token = await self._vsm.acquire_sink(
                     guild_id=guild_id,
                     voice_client=self.voice_client,
                     owner_mode="voice_commands",
@@ -165,7 +234,7 @@ class VoiceReceiver:
         if guild_id is not None and self._session_token is not None:
             token = self._session_token
             self._session_token = None
-            voice_session_manager.release_sink(guild_id, token, self.voice_client)
+            self._vsm.release_sink(guild_id, token, self.voice_client)
         elif self._sink:
             if self.voice_client and getattr(self.voice_client, "is_listening", lambda: False)():
                 self.voice_client.stop_listening()
@@ -174,10 +243,12 @@ class VoiceReceiver:
 
     # Alias requeridos por el resto del código
     async def start_recording(self, user_id: int):
-        """No-op: la captura es continua mientras el sink esté activo."""
+        """Autoriza captura PCM para el usuario en el sink activo."""
+        self.authorize_user(user_id)
 
     async def stop_recording(self, user_id: int):
-        """No-op: la captura se detiene con cleanup()."""
+        """Revoca captura PCM y descarta cualquier buffer residual del usuario."""
+        self.revoke_user(user_id)
 
     # ── Captura inteligente ────────────────────────────────────
 
@@ -218,9 +289,12 @@ class VoiceReceiver:
                     break
                 continue
 
-            # Convertir bytes → int16 numpy
-            n_samples = len(raw) // self.BYTES_PER_SAMPLE
-            block = np.frombuffer(raw[:n_samples * self.BYTES_PER_SAMPLE], dtype=np.int16)
+            # Convertir bytes → int16 numpy alineado a frames estéreo
+            frame_bytes = self.BYTES_PER_SAMPLE * self.DISCORD_CHANNELS
+            usable_bytes = (len(raw) // frame_bytes) * frame_bytes
+            if usable_bytes == 0:
+                continue
+            block = np.frombuffer(raw[:usable_bytes], dtype=np.int16)
 
             # Pasar a mono
             block_mono = block.reshape(-1, self.DISCORD_CHANNELS).mean(axis=1).astype(np.int16)

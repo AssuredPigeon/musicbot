@@ -92,7 +92,7 @@ class IntentProcessor:
             text = text.lower().strip()
 
             if self._negation_guard.search(text):
-                logger.debug(f"Frase negada ignorada por guarda inicial: '{text}'")
+                logger.debug("Frase negada ignorada por guarda inicial (len=%d)", len(text))
                 return {
                     "intent": "unknown",
                     "entities": []
@@ -143,7 +143,7 @@ class IntentProcessor:
                 song_name = re.sub(r"\s+", " ", song_name).strip()
 
                 if song_name:
-                    logger.debug(f"Asumiendo intención play_song para: '{text}'")
+                    logger.debug("Asumiendo intención play_song (len=%d)", len(text))
                     return {
                         "intent": "play_song",
                         "entities": [{
@@ -159,7 +159,7 @@ class IntentProcessor:
             }
                 
         except Exception as e:
-            log_exception(e, "Error procesando el texto para detección de intenciones")
+            log_exception("Error procesando el texto para detección de intenciones", e)
             return {
                 "intent": "error",
                 "entities": []

@@ -27,6 +27,7 @@ async def synthesize(text: str, voice: str) -> str | None:
     if not text or not text.strip():
         return None
 
+    tmp_path: str | None = None
     try:
         import edge_tts
 
@@ -44,14 +45,31 @@ async def synthesize(text: str, voice: str) -> str | None:
         if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
             return tmp_path
         else:
-            logger.warning(f"edge-tts no generó audio para: '{text[:50]}'")
+            logger.warning("edge-tts no generó audio (len=%d, voice=%s)", len(text), voice)
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
             return None
 
     except ImportError:
         logger.error("edge-tts no instalado. Ejecuta: pip install edge-tts")
         return None
+    except asyncio.CancelledError:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     except Exception as e:
-        logger.error(f"Error en edge-tts: {e}")
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        logger.error("Error en edge-tts: %s", e)
         return None
 
 

@@ -144,7 +144,7 @@ def _is_valid_transcription(text: str | None) -> bool:
         return False
     cleaned = text.lower().strip(" .,!?")
     if cleaned in _INVALID_TRANSCRIPTIONS:
-        logger.debug(f"Transcripción filtrada (alucinación): '{text}'")
+        logger.debug("Transcripción filtrada por filtro de alucinación (len=%d)", len(text))
         return False
     if len(cleaned) < 3:
         return False
@@ -164,25 +164,30 @@ async def process_audio_file(
         return None
 
     try:
-        transcription = await transcribe_audio(audio_path, is_cancelled_cb=is_cancelled_cb)
-
         try:
-            os.remove(audio_path)
-        except Exception:
-            pass
+            transcription = await transcribe_audio(audio_path, is_cancelled_cb=is_cancelled_cb)
+        finally:
+            try:
+                if os.path.exists(audio_path):
+                    os.remove(audio_path)
+            except Exception:
+                pass
 
         if is_cancelled_cb is not None and is_cancelled_cb():
             logger.info("Comando descartado para usuario %s: sesión cancelada.", user_id)
             return None
 
         if not _is_valid_transcription(transcription):
-            logger.info(f"Transcripción inválida o vacía para {user_id}: '{transcription}'")
+            logger.info("Transcripción inválida o vacía para usuario %s.", user_id)
             return None
 
-        logger.info(f"[Usuario {user_id}] Transcripción: '{transcription}'")
+        logger.info("[Usuario %s] Transcripción recibida (len=%d).", user_id, len(transcription or ""))
         intent_result = await intent_processor.process_text(transcription)
         logger.info(
-            f"[Usuario {user_id}] Intent: {intent_result['intent']} | Entities: {intent_result['entities']}"
+            "[Usuario %s] Intent: %s | Entidades: %d",
+            user_id,
+            intent_result["intent"],
+            len(intent_result["entities"]),
         )
 
         return {

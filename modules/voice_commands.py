@@ -38,7 +38,13 @@ class VoiceCommandHandler:
             Mensaje de respuesta para enviar al canal de texto.
         """
         try:
-            logger.info(f"[Usuario {user_id}] Comando: {intent} | '{transcription}'")
+            logger.info(
+                "[Guild %s | Usuario %s] Comando: %s (len=%d)",
+                guild_id,
+                user_id,
+                intent,
+                len(transcription or ""),
+            )
 
             # ── Reproducir canción ─────────────────────────────
             if intent == "play_song":
@@ -46,7 +52,7 @@ class VoiceCommandHandler:
                 query = song_entity["value"] if song_entity else transcription
                 if not query:
                     return "🎵 ¿Qué canción quieres reproducir?"
-                return await self.music_player.play_song(query, user_id)
+                return await self.music_player.play_song(query, user_id, guild_id=guild_id)
 
             # ── Pausa ──────────────────────────────────────────
             elif intent == "pause":
@@ -92,7 +98,7 @@ class VoiceCommandHandler:
 
             # ── Sin intent reconocido ──────────────────────────
             elif intent == "unknown":
-                logger.debug(f"Intent desconocido para: '{transcription}'")
+                logger.debug("[Guild %s | Usuario %s] Intent desconocido (len=%d)", guild_id, user_id, len(transcription or ""))
                 return f"🤔 No entendí ese comando. Di *'ayuda'* para ver lo que puedo hacer."
 
             else:

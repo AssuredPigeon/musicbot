@@ -168,7 +168,7 @@ async def play(ctx, *, query):
             await music_player.join_voice_channel(voice_channel)
             
         # Procesar y reproducir
-        response = await music_player.play_song(query, ctx.author.id)
+        response = await music_player.play_song(query, ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None)
         await ctx.send(response)
     except Exception as e:
         log_exception("Error en comando play", e)
@@ -306,7 +306,7 @@ async def slash_play(interaction: discord.Interaction, query: str):
             await music_player.join_voice_channel(voice_channel)
             
         # Procesar y reproducir
-        response = await music_player.play_song(query, interaction.user.id)
+        response = await music_player.play_song(query, interaction.user.id, guild_id=interaction.guild_id)
         await interaction.followup.send(response)
     except Exception as e:
         log_exception("Error en comando slash play", e)
@@ -1663,7 +1663,7 @@ async def handle_voice_command(user_id, transcription, intent, entities):
                 query = song_query
                 
             if query:
-                response = await music_player.play_song(query, user_id)
+                response = await music_player.play_song(query, user_id, guild_id=guild.id)
                 # Enviar respuesta al canal de texto asociado con el canal de voz
                 if music_player.voice_client and music_player.voice_client.channel:
                     text_channels = guild.text_channels
@@ -1677,5 +1677,4 @@ async def handle_voice_command(user_id, transcription, intent, entities):
 
 # Registrar instancia única de handler en el reproductor de música
 voice_command_handler = VoiceCommandHandler(bot, music_player)
-music_player.register_voice_command_handler(voice_command_handler)
 music_player.register_voice_command_handler(voice_command_handler)

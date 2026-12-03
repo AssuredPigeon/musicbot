@@ -12,6 +12,7 @@ from modules.bot_client import (
 )
 from modules.transcription_server import start_transcription_server
 from tortoise import Tortoise
+from translator.manager import close_all_sessions as close_all_translator_sessions
 from utils.error_handler import log_exception, setup_logging
 from utils.stt_queue import stt_queue_manager
 from utils.voice_session_manager import voice_session_manager
@@ -39,20 +40,25 @@ async def main():
     except Exception as e:
         log_exception("Error crítico en el bot", e)
     finally:
-        # Protocolo de apagado ordenado en 4 pasos antes de cerrar el event loop:
+        # Protocolo de apagado ordenado antes de cerrar el event loop:
         voice_session_manager.begin_closing()
 
-        # Cierre limpio de la cola/executor STT antes de cerrar conexiones
         try:
-            shutdown_res = await stt_queue_manager.shutdown(timeout=10.0)
-            logger.info("Resultado de cierre STTQueueManager: %s", shutdown_res)
+            await close_all_translator_sessions()
         except Exception as e:
-            log_exception("Error cerrando STTQueueManager", e)
+            log_exception("Error cerrando sesiones de traducción", e)
 
         try:
             await music_player.cleanup()
         except Exception as e:
             log_exception("Error limpiando MusicPlayer", e)
+
+        # Cierre limpio de la cola/executor STT tras detener los consumidores de voz/traducción
+        try:
+            shutdown_res = await stt_queue_manager.shutdown(timeout=10.0)
+            logger.info("Resultado de cierre STTQueueManager: %s", shutdown_res)
+        except Exception as e:
+            log_exception("Error cerrando STTQueueManager", e)
 
         try:
             await voice_session_manager.aclose(timeout=5.0)
