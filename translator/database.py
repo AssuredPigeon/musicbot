@@ -61,21 +61,78 @@ CREATE TABLE IF NOT EXISTS translator_history (
 )
 """
 
+SCHEMA_VERSION = 1
+
+
+def _normalize_strict_flag(field_name: str, raw_val) -> int:
+    """Acepta únicamente bool o enteros exactos 0/1 (excluye subclases como IntEnum)."""
+    if type(raw_val) is bool:
+        return int(raw_val)
+    if type(raw_val) is int and raw_val in (0, 1):
+        return raw_val
+    raise ValueError(
+        f"Valor inválido para '{field_name}': se esperaba bool o entero exacto 0/1, "
+        f"se recibió {type(raw_val).__name__}."
+    )
+
+
 async def init_db():
-    """Crea las tablas si no existen y purga historial heredado al migrar esquemas previos sin opt-in."""
-    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
-        await db.execute(CREATE_SETTINGS)
-        await db.execute(CREATE_GLOSSARY)
-        await db.execute(CREATE_HISTORY)
-        async with db.execute("PRAGMA table_info(translator_settings)") as cursor:
-            cols = {row[1] for row in await cursor.fetchall()}
-        if "save_history" not in cols:
-            await db.execute(
-                "ALTER TABLE translator_settings ADD COLUMN save_history INTEGER NOT NULL DEFAULT 0"
-            )
-            # Purgar datos pre-consentimiento en la misma transacción para evitar su reaparición al activar opt-in
-            await db.execute("DELETE FROM translator_history")
-        await db.commit()
+    """
+    Crea las tablas y ejecuta migraciones de privacidad de forma atómica e idempotente.
+
+    Semántica de cancelación con aiosqlite (cola FIFO en hilo worker):
+    - Si la corrutina se cancela antes de encolar COMMIT, el ROLLBACK en except BaseException
+      y/o el cierre de conexión se encolan detrás y abortan la transacción completa.
+    - Si se cancela después de encolar COMMIT, SQLite puede completar el COMMIT atómico en el
+      hilo worker sin dejar estado parcial (todo o nada).
+    """
+    async with aiosqlite.connect(DB_PATH, timeout=10.0, isolation_level=None) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            async with db.execute("PRAGMA user_version") as cur_ver:
+                ver_row = await cur_ver.fetchone()
+                current_version = int(ver_row[0]) if ver_row else 0
+
+            if current_version > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Versión de esquema no soportada en translator.db: "
+                    f"encontrada v{current_version}, máxima soportada v{SCHEMA_VERSION}."
+                )
+
+            await db.execute(CREATE_SETTINGS)
+            await db.execute(CREATE_GLOSSARY)
+            await db.execute(CREATE_HISTORY)
+
+            async with db.execute("PRAGMA table_info(translator_settings)") as cursor:
+                cols = {row[1] for row in await cursor.fetchall()}
+
+            if "save_history" not in cols:
+                await db.execute(
+                    "ALTER TABLE translator_settings "
+                    "ADD COLUMN save_history INTEGER NOT NULL DEFAULT 0"
+                )
+                # Purga atómica de todo historial pre-consentimiento dentro de la misma transacción
+                await db.execute("DELETE FROM translator_history")
+                await db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif current_version < SCHEMA_VERSION:
+                # Política B: en BD con save_history ya presente pero sin user_version (migración
+                # parcial previa o procedencia ambigua), purga el historial ambiguo una sola vez,
+                # reinicia save_history=0 para exigir re-consentimiento y preserva el resto de ajustes.
+                await db.execute("DELETE FROM translator_history")
+                await db.execute("UPDATE translator_settings SET save_history = 0")
+                await db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+            await db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                try:
+                    await db.execute("ROLLBACK")
+                except Exception as rb_exc:
+                    logger.warning(
+                        "Error ejecutando ROLLBACK en init_db (%s).",
+                        type(rb_exc).__name__,
+                    )
+            raise
     logger.info("Translator DB inicializada.")
 
 
@@ -112,15 +169,25 @@ async def save_user_settings(user_id: int, **kwargs):
     """
     Actualiza únicamente las columnas proporcionadas dentro de una transacción atómica,
     sin lectura previa ni reconstrucción completa del registro.
+
+    Nota de cancelación con aiosqlite: cancelar antes de encolar COMMIT revierte la
+    transacción completa; cancelar después de encolar COMMIT puede confirmar la transacción
+    atómica completa sin dejar cambios parciales.
     """
     now = datetime.utcnow().isoformat()
     set_clauses: list[str] = []
     params: list = []
+    normalized_save_history: int | None = None
 
     for col in _UPDATABLE_SETTING_COLS:
         if col in kwargs:
             raw_val = kwargs[col]
-            val = (1 if bool(raw_val) else 0) if col in ("save_history", "active") else raw_val
+            if col in ("save_history", "active"):
+                val = _normalize_strict_flag(col, raw_val)
+                if col == "save_history":
+                    normalized_save_history = val
+            else:
+                val = raw_val
             set_clauses.append(f"{col} = ?")
             params.append(val)
 
@@ -128,27 +195,39 @@ async def save_user_settings(user_id: int, **kwargs):
     params.append(now)
     params.append(user_id)
 
-    revoking_history = "save_history" in kwargs and not bool(kwargs["save_history"])
+    revoking_history = normalized_save_history == 0
 
-    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
-        await db.execute(
-            """
-            INSERT OR IGNORE INTO translator_settings
-                (user_id, target_lang, source_lang, voice_name, active, save_history, created_at, updated_at)
-            VALUES (?, 'es', 'auto', NULL, 0, 0, ?, ?)
-            """,
-            (user_id, now, now),
-        )
-        await db.execute(
-            f"UPDATE translator_settings SET {', '.join(set_clauses)} WHERE user_id = ?",
-            tuple(params),
-        )
-        if revoking_history:
+    async with aiosqlite.connect(DB_PATH, timeout=10.0, isolation_level=None) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
             await db.execute(
-                "DELETE FROM translator_history WHERE user_id = ?",
-                (user_id,),
+                """
+                INSERT OR IGNORE INTO translator_settings
+                    (user_id, target_lang, source_lang, voice_name, active, save_history, created_at, updated_at)
+                VALUES (?, 'es', 'auto', NULL, 0, 0, ?, ?)
+                """,
+                (user_id, now, now),
             )
-        await db.commit()
+            await db.execute(
+                f"UPDATE translator_settings SET {', '.join(set_clauses)} WHERE user_id = ?",
+                tuple(params),
+            )
+            if revoking_history:
+                await db.execute(
+                    "DELETE FROM translator_history WHERE user_id = ?",
+                    (user_id,),
+                )
+            await db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                try:
+                    await db.execute("ROLLBACK")
+                except Exception as rb_exc:
+                    logger.warning(
+                        "Error ejecutando ROLLBACK en save_user_settings (%s).",
+                        type(rb_exc).__name__,
+                    )
+            raise
 
 
 # ──────────────────────────────────────────────────────────────

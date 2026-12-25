@@ -411,8 +411,17 @@ def _probe_or_stub_deps():
                     self._cur._cur.close()
 
         class _AioConnection:
-            def __init__(self, db_path, *, timeout: float = 5.0):
-                self._conn = sqlite3.connect(db_path, timeout=timeout)
+            def __init__(self, db_path, *, timeout: float = 5.0, isolation_level=""):
+                if isolation_level == "":
+                    self._conn = sqlite3.connect(db_path, timeout=timeout)
+                else:
+                    self._conn = sqlite3.connect(
+                        db_path, timeout=timeout, isolation_level=isolation_level
+                    )
+
+            @property
+            def in_transaction(self):
+                return self._conn.in_transaction
 
             @property
             def row_factory(self):
@@ -427,6 +436,9 @@ def _probe_or_stub_deps():
 
             async def commit(self):
                 self._conn.commit()
+
+            async def rollback(self):
+                self._conn.rollback()
 
             async def close(self):
                 self._conn.close()
@@ -445,7 +457,11 @@ def _probe_or_stub_deps():
 
         aio_mod = types.ModuleType("aiosqlite")
         aio_mod.Row = sqlite3.Row
-        aio_mod.connect = lambda db_path, **kw: _AioConnection(db_path, timeout=kw.get("timeout", 5.0))
+        aio_mod.connect = lambda db_path, **kw: _AioConnection(
+            db_path,
+            timeout=kw.get("timeout", 5.0),
+            isolation_level=kw.get("isolation_level", ""),
+        )
         sys.modules["aiosqlite"] = aio_mod
         STUBBED_MODULES.append("aiosqlite(sqlite3-backed)")
 
@@ -3684,6 +3700,376 @@ class TestGate0AReviewRegressions(unittest.IsolatedAsyncioTestCase):
                 ).fetchone()[0]
                 check_conn.close()
                 self.assertEqual(rem_rows, 0)
+
+    def _create_legacy_db_without_save_history(self, db_path: str, *, with_fail_trigger: bool = False):
+        import sqlite3
+
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """
+            CREATE TABLE translator_settings (
+                user_id     INTEGER PRIMARY KEY,
+                target_lang TEXT    NOT NULL DEFAULT 'es',
+                source_lang TEXT    NOT NULL DEFAULT 'auto',
+                voice_name  TEXT,
+                active      INTEGER NOT NULL DEFAULT 0,
+                created_at  TEXT,
+                updated_at  TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE translator_history (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id       INTEGER NOT NULL,
+                guild_id      INTEGER NOT NULL,
+                original      TEXT    NOT NULL,
+                detected_lang TEXT,
+                translated    TEXT,
+                target_lang   TEXT,
+                corrected     INTEGER NOT NULL DEFAULT 0,
+                created_at    TEXT
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO translator_settings (user_id, target_lang, voice_name) "
+            "VALUES (7, 'fr', 'fr-FR-HenriNeural')"
+        )
+        conn.execute(
+            "INSERT INTO translator_history (user_id, guild_id, original, detected_lang, translated, target_lang) "
+            "VALUES (7, 1, 'heredado u7', 'es', 'legacy u7', 'fr')"
+        )
+        conn.execute(
+            "INSERT INTO translator_history (user_id, guild_id, original, detected_lang, translated, target_lang) "
+            "VALUES (8, 1, 'heredado u8', 'es', 'legacy u8', 'en')"
+        )
+        if with_fail_trigger:
+            conn.execute(
+                """
+                CREATE TRIGGER fail_legacy_delete
+                BEFORE DELETE ON translator_history
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated_delete_failure');
+                END
+                """
+            )
+        conn.commit()
+        conn.close()
+
+    async def test_R20_migration_failure_rolls_back_schema_and_data(self):
+        import sqlite3
+        from translator import database as tr_db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "r20_rollback.db")
+            self._create_legacy_db_without_save_history(db_path, with_fail_trigger=True)
+
+            with patch.object(tr_db, "DB_PATH", db_path):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    await tr_db.init_db()
+
+            check_conn = sqlite3.connect(db_path)
+            cols = {
+                row[1]
+                for row in check_conn.execute("PRAGMA table_info(translator_settings)").fetchall()
+            }
+            user_ver = check_conn.execute("PRAGMA user_version").fetchone()[0]
+            hist_count = check_conn.execute("SELECT COUNT(*) FROM translator_history").fetchone()[0]
+            target_lang = check_conn.execute(
+                "SELECT target_lang FROM translator_settings WHERE user_id = 7"
+            ).fetchone()[0]
+            check_conn.close()
+
+            self.assertNotIn(
+                "save_history",
+                cols,
+                "El DDL ALTER TABLE debe revertirse si falla la purga de historial legado",
+            )
+            self.assertEqual(user_ver, 0)
+            self.assertEqual(hist_count, 2)
+            self.assertEqual(target_lang, "fr")
+
+    async def test_R21_recovery_after_failed_and_partial_migration(self):
+        import sqlite3
+        from translator import database as tr_db
+
+        # Subcaso 1: recuperación tras fallo atómico en migración inicial
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "r21_retry.db")
+            self._create_legacy_db_without_save_history(db_path, with_fail_trigger=True)
+
+            with patch.object(tr_db, "DB_PATH", db_path):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    await tr_db.init_db()
+
+                drop_conn = sqlite3.connect(db_path)
+                drop_conn.execute("DROP TRIGGER fail_legacy_delete")
+                drop_conn.commit()
+                drop_conn.close()
+
+                await tr_db.init_db()
+
+                check_conn = sqlite3.connect(db_path)
+                cols = {
+                    row[1]
+                    for row in check_conn.execute("PRAGMA table_info(translator_settings)").fetchall()
+                }
+                user_ver = check_conn.execute("PRAGMA user_version").fetchone()[0]
+                hist_count = check_conn.execute("SELECT COUNT(*) FROM translator_history").fetchone()[0]
+                u7_row = check_conn.execute(
+                    "SELECT target_lang, voice_name, save_history FROM translator_settings WHERE user_id = 7"
+                ).fetchone()
+                check_conn.close()
+
+                self.assertIn("save_history", cols)
+                self.assertEqual(user_ver, 1)
+                self.assertEqual(hist_count, 0)
+                self.assertEqual(u7_row, ("fr", "fr-FR-HenriNeural", 0))
+
+                await tr_db.save_user_settings(7, save_history=1)
+                self.assertEqual(await tr_db.get_translation_history(7), [])
+                self.assertEqual(await tr_db.get_recent_phrases(7), [])
+
+        # Subcaso 2 (Política B): BD con save_history existente pero sin user_version (migración parcial
+        # o procedencia ambigua) -> purga historial ambiguo, reinicia save_history=0 y preserva ajustes.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "r21_partial.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE translator_settings (
+                    user_id      INTEGER PRIMARY KEY,
+                    target_lang  TEXT    NOT NULL DEFAULT 'es',
+                    source_lang  TEXT    NOT NULL DEFAULT 'auto',
+                    voice_name   TEXT,
+                    active       INTEGER NOT NULL DEFAULT 0,
+                    save_history INTEGER NOT NULL DEFAULT 0,
+                    created_at   TEXT,
+                    updated_at   TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE translator_history (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id       INTEGER NOT NULL,
+                    guild_id      INTEGER NOT NULL,
+                    original      TEXT    NOT NULL,
+                    detected_lang TEXT,
+                    translated    TEXT,
+                    target_lang   TEXT,
+                    corrected     INTEGER NOT NULL DEFAULT 0,
+                    created_at    TEXT
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO translator_settings (user_id, target_lang, save_history) VALUES (7, 'fr', 0)"
+            )
+            conn.execute(
+                "INSERT INTO translator_settings (user_id, target_lang, voice_name, save_history) "
+                "VALUES (9, 'en', 'en-US-GuyNeural', 1)"
+            )
+            conn.execute(
+                "INSERT INTO translator_history (user_id, guild_id, original, detected_lang, translated, target_lang) "
+                "VALUES (7, 1, 'leaked_legacy_u7', 'es', 'leaked_fr', 'fr')"
+            )
+            conn.execute(
+                "INSERT INTO translator_history (user_id, guild_id, original, detected_lang, translated, target_lang) "
+                "VALUES (9, 1, 'ambiguous_legacy_u9', 'es', 'legacy_en', 'en')"
+            )
+            conn.execute(
+                "INSERT INTO translator_history (user_id, guild_id, original, detected_lang, translated, target_lang) "
+                "VALUES (9, 1, 'post_optin_u9', 'es', 'post_en', 'en')"
+            )
+            conn.commit()
+            conn.close()
+
+            with patch.object(tr_db, "DB_PATH", db_path):
+                await tr_db.init_db()
+
+                check_conn = sqlite3.connect(db_path)
+                user_ver = check_conn.execute("PRAGMA user_version").fetchone()[0]
+                total_hist = check_conn.execute(
+                    "SELECT COUNT(*) FROM translator_history"
+                ).fetchone()[0]
+                u7_row = check_conn.execute(
+                    "SELECT target_lang, save_history FROM translator_settings WHERE user_id = 7"
+                ).fetchone()
+                u9_row = check_conn.execute(
+                    "SELECT target_lang, voice_name, save_history FROM translator_settings WHERE user_id = 9"
+                ).fetchone()
+                check_conn.close()
+
+                self.assertEqual(user_ver, 1)
+                self.assertEqual(total_hist, 0)
+                self.assertEqual(u7_row, ("fr", 0))
+                self.assertEqual(u9_row, ("en", "en-US-GuyNeural", 0))
+
+                await tr_db.save_user_settings(7, save_history=1)
+                await tr_db.save_user_settings(9, save_history=1)
+                self.assertEqual(await tr_db.get_translation_history(7), [])
+                self.assertEqual(await tr_db.get_translation_history(9), [])
+                self.assertTrue(
+                    await tr_db.save_translation(9, 1, "nueva_consentida", "es", "new_consented", "en")
+                )
+                self.assertEqual(
+                    [r["original"] for r in await tr_db.get_translation_history(9)],
+                    ["nueva_consentida"],
+                )
+
+    async def test_R22_concurrent_init_db_on_legacy_database(self):
+        import sqlite3
+        from translator import database as tr_db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "r22_concurrent_init.db")
+            self._create_legacy_db_without_save_history(db_path, with_fail_trigger=False)
+
+            with patch.object(tr_db, "DB_PATH", db_path):
+                await asyncio.gather(*(tr_db.init_db() for _ in range(6)))
+
+                check_conn = sqlite3.connect(db_path)
+                cols = {
+                    row[1]
+                    for row in check_conn.execute("PRAGMA table_info(translator_settings)").fetchall()
+                }
+                user_ver = check_conn.execute("PRAGMA user_version").fetchone()[0]
+                hist_count = check_conn.execute("SELECT COUNT(*) FROM translator_history").fetchone()[0]
+                u7_lang = check_conn.execute(
+                    "SELECT target_lang FROM translator_settings WHERE user_id = 7"
+                ).fetchone()[0]
+                check_conn.close()
+
+                self.assertIn("save_history", cols)
+                self.assertEqual(user_ver, 1)
+                self.assertEqual(hist_count, 0)
+                self.assertEqual(u7_lang, "fr")
+
+                await tr_db.save_user_settings(7, save_history=1)
+                self.assertEqual(await tr_db.get_translation_history(7), [])
+
+    async def test_R23_strict_consent_validation(self):
+        from enum import IntEnum
+        import sqlite3
+        from translator import database as tr_db
+
+        class _FlagEnum(IntEnum):
+            NO = 0
+            YES = 1
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "r23_strict_consent.db")
+            with patch.object(tr_db, "DB_PATH", db_path):
+                await tr_db.init_db()
+
+                for raw_val, expected in ((False, 0), (True, 1), (0, 0), (1, 1)):
+                    await tr_db.save_user_settings(7, save_history=raw_val, active=raw_val)
+                    conn = sqlite3.connect(db_path)
+                    row = conn.execute(
+                        "SELECT save_history, active FROM translator_settings WHERE user_id = 7"
+                    ).fetchone()
+                    conn.close()
+                    self.assertEqual(row, (expected, expected))
+
+                await tr_db.save_user_settings(7, target_lang="es", save_history=False, active=0)
+
+                invalid_values = (
+                    "0", "false", "off", "1", "true", "", None,
+                    2, -1, 1.0, 0.0, [], {}, _FlagEnum.NO, _FlagEnum.YES,
+                )
+                for bad in invalid_values:
+                    with self.subTest(field="save_history", bad=bad):
+                        with self.assertRaises(ValueError):
+                            await tr_db.save_user_settings(7, target_lang="ja", save_history=bad)
+                    with self.subTest(field="active", bad=bad):
+                        with self.assertRaises(ValueError):
+                            await tr_db.save_user_settings(7, active=bad)
+
+                conn = sqlite3.connect(db_path)
+                row = conn.execute(
+                    "SELECT target_lang, save_history, active FROM translator_settings WHERE user_id = 7"
+                ).fetchone()
+                conn.close()
+                self.assertEqual(row, ("es", 0, 0))
+                self.assertFalse(await tr_db.save_translation(7, 1, "bloqueada", "es", "blocked", "en"))
+
+    async def test_R24_idempotent_reinit_preserves_authorized_history_and_settings(self):
+        import sqlite3
+        from translator import database as tr_db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "r24_idempotent.db")
+            with patch.object(tr_db, "DB_PATH", db_path):
+                await tr_db.init_db()
+                await tr_db.save_user_settings(
+                    7, target_lang="ja", voice_name="ja-JP-NanamiNeural", save_history=True
+                )
+                await tr_db.save_user_settings(8, target_lang="de", save_history=False)
+
+                self.assertTrue(await tr_db.save_translation(7, 1, "uno", "es", "ichi", "ja"))
+                self.assertTrue(await tr_db.save_translation(7, 1, "dos", "es", "ni", "ja"))
+                self.assertFalse(await tr_db.save_translation(8, 1, "no", "es", "nein", "de"))
+
+                await tr_db.init_db()
+                await asyncio.gather(*(tr_db.init_db() for _ in range(4)))
+
+                conn = sqlite3.connect(db_path)
+                user_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+                u7_settings = conn.execute(
+                    "SELECT target_lang, voice_name, save_history FROM translator_settings WHERE user_id = 7"
+                ).fetchone()
+                u7_hist = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT original FROM translator_history WHERE user_id = 7"
+                    ).fetchall()
+                }
+                u8_settings = conn.execute(
+                    "SELECT target_lang, save_history FROM translator_settings WHERE user_id = 8"
+                ).fetchone()
+                u8_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM translator_history WHERE user_id = 8"
+                ).fetchone()[0]
+                conn.close()
+
+                self.assertEqual(user_ver, 1)
+                self.assertEqual(u7_settings, ("ja", "ja-JP-NanamiNeural", 1))
+                self.assertEqual(u7_hist, {"uno", "dos"})
+                self.assertEqual(u8_settings, ("de", 0))
+                self.assertEqual(u8_cnt, 0)
+
+    async def test_R25_future_schema_version_rejected_without_mutation(self):
+        import sqlite3
+        from translator import database as tr_db
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "r25_future_schema.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE future_marker (k TEXT)")
+            conn.execute("INSERT INTO future_marker (k) VALUES ('keep')")
+            conn.execute("PRAGMA user_version = 99")
+            conn.commit()
+            conn.close()
+
+            with patch.object(tr_db, "DB_PATH", db_path):
+                with self.assertRaises(RuntimeError):
+                    await tr_db.init_db()
+
+            check_conn = sqlite3.connect(db_path)
+            user_ver = check_conn.execute("PRAGMA user_version").fetchone()[0]
+            has_settings = check_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='translator_settings'"
+            ).fetchone()
+            marker_rows = check_conn.execute("SELECT k FROM future_marker").fetchall()
+            check_conn.close()
+
+            self.assertEqual(user_ver, 99)
+            self.assertIsNone(has_settings)
+            self.assertEqual(marker_rows, [("keep",)])
 
 
 if __name__ == "__main__":
