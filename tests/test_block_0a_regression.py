@@ -1213,32 +1213,50 @@ class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
             tf2.write(b"ID3expired")
             tmp_expired = tf2.name
 
+        import discord as discord_pkg
+
+        orig_ffmpeg = discord_pkg.FFmpegPCMAudio
+        created_audio_paths: dict[int, str] = {}
+
+        def spy_ffmpeg(source, *args, **kwargs):
+            obj = orig_ffmpeg(source, *args, **kwargs)
+            created_audio_paths[id(obj)] = source
+            return obj
+
         try:
-            # Poner uno ya vencido (>60s) y uno vigente en cola mientras música está activa
-            await sess._tts_queue.put((tmp_expired, 1, time.monotonic() - 70.0, 1))
-            await sess._tts_queue.put((tmp_mp3, 1, time.monotonic(), 1))
+            with patch("discord.FFmpegPCMAudio", side_effect=spy_ffmpeg):
+                # Poner uno ya vencido (>60s) y uno vigente en cola mientras música está activa
+                await sess._tts_queue.put((tmp_expired, 1, time.monotonic() - 70.0, 1))
+                await sess._tts_queue.put((tmp_mp3, 1, time.monotonic(), 1))
 
-            loop_task = asyncio.create_task(sess._tts_player_loop())
-            await asyncio.sleep(0.1)
-            # No debe reproducirse ni haberse llamado play() mientras música está activa
-            self.assertEqual(len(vc.played), 0)
+                loop_task = asyncio.create_task(sess._tts_player_loop())
+                await asyncio.sleep(0.1)
+                # No debe reproducirse ni haberse llamado play() mientras música está activa
+                self.assertEqual(len(vc.played), 0)
 
-            # Ahora termina la canción completamente (reproductor cede canal)
-            mp.is_playing[gid] = False
-            mp.current_songs[gid] = None
-            await asyncio.sleep(0.35)
+                # Ahora termina la canción completamente (reproductor cede canal)
+                mp.is_playing[gid] = False
+                mp.current_songs[gid] = None
+                await asyncio.sleep(0.35)
 
-            loop_task.cancel()
-            try:
-                await loop_task
-            except asyncio.CancelledError:
-                pass
+                loop_task.cancel()
+                try:
+                    await loop_task
+                except asyncio.CancelledError:
+                    pass
 
             # El vencido se descartó y borró; el vigente se reprodujo
             self.assertFalse(os.path.exists(tmp_expired))
             self.assertEqual(len(vc.played), 1)
-            self.assertEqual(vc.played[0].src, tmp_mp3)
+            self.assertEqual(created_audio_paths.get(id(vc.played[0])), tmp_mp3)
         finally:
+            for obj in vc.played:
+                cleanup_fn = getattr(obj, "cleanup", None)
+                if callable(cleanup_fn):
+                    try:
+                        cleanup_fn()
+                    except Exception:
+                        pass
             await vsm.aclose()
             for p in (tmp_mp3, tmp_expired):
                 if os.path.exists(p):
@@ -2131,8 +2149,27 @@ class TestGate0AConcurrencyAndLifecycle(unittest.IsolatedAsyncioTestCase):
 
         mp._add_to_cache = gated_add_to_cache  # type: ignore[method-assign]
 
+        import discord as discord_pkg
+
+        orig_ffmpeg = discord_pkg.FFmpegPCMAudio
+        orig_transformer = discord_pkg.PCMVolumeTransformer
+        created_audio_paths: dict[int, str] = {}
+
+        def spy_ffmpeg(source, *args, **kwargs):
+            obj = orig_ffmpeg(source, *args, **kwargs)
+            created_audio_paths[id(obj)] = source
+            return obj
+
+        def spy_transformer(source, *args, **kwargs):
+            obj = orig_transformer(source, *args, **kwargs)
+            if id(source) in created_audio_paths:
+                created_audio_paths[id(obj)] = created_audio_paths[id(source)]
+            return obj
+
         try:
-            with patch("modules.music_player.yt_dlp.YoutubeDL", SkipYDL):
+            with patch("modules.music_player.yt_dlp.YoutubeDL", SkipYDL), patch(
+                "discord.FFmpegPCMAudio", side_effect=spy_ffmpeg
+            ), patch("discord.PCMVolumeTransformer", side_effect=spy_transformer):
                 for name in ("A", "B", "C", "D"):
                     mp.enqueue_song(1004, {"url": name, "title": name, "song_id": name})
                 await asyncio.sleep(0.05)
@@ -2158,11 +2195,22 @@ class TestGate0AConcurrencyAndLifecycle(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mp.current_songs[1004]["title"], "D")
                 self.assertEqual(mp.queues[1004], [])
                 self.assertGreaterEqual(created_count, 2)
-                played_srcs = [s.source.src for s in vc.played]
+                played_srcs = [created_audio_paths.get(id(s)) for s in vc.played]
+                self.assertNotIn(None, played_srcs)
                 self.assertEqual(played_srcs.count(files["D"]), 1)
+                self.assertNotIn(files["C"], played_srcs)
+                if not release_b_before_third_skip:
+                    self.assertNotIn(files["B"], played_srcs)
         finally:
             gate_b.set()
             gate_c.set()
+            for obj in vc.played:
+                cleanup_fn = getattr(obj, "cleanup", None)
+                if callable(cleanup_fn):
+                    try:
+                        cleanup_fn()
+                    except Exception:
+                        pass
             await vsm.aclose()
             self._cleanup_files(*files.values())
 
