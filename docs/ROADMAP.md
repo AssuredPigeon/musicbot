@@ -9,7 +9,7 @@ Public milestone tracking for **Sewy**. Items marked *planned* are not yet imple
 - Centralized `STTQueueManager` with single lazy Whisper instance, single-thread serialization, admission control, and overload hysteresis.
 - Authorized bounded `AudioSink` capture, log redaction, and temp WAV/MP3 cleanup on cancellation.
 - Opt-in translation history with atomic SQLite migrations (`BEGIN IMMEDIATE`, `PRAGMA user_version = 1`, Policy B purge, strict flag validation).
-- Hardened loopback `/transcription` API (fail-closed HMAC auth, caps, intent allow-list, idempotency).
+- Hardened loopback `/transcription` API (fail-closed shared-token auth via `X-Transcription-Token` / `hmac.compare_digest`, caps, intent allow-list, idempotency).
 - `61`-test automated regression suite with GitHub Actions CI (Python `3.10` & `3.11`, real `aiosqlite` & `Flask`).
 - ARM64 offline validation with real installed dependencies (`TestDoubles=[]`) and isolated DAVE dependency evaluation.
 

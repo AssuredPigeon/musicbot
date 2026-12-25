@@ -47,7 +47,7 @@
 | **LRU audio cache** | Avoids redundant downloads while protecting in-use audio files until playback threads finish |
 | **Real-time translation** | Speech-to-speech pipeline (`Whisper` -> `deep-translator` -> `edge-tts`) with personal glossaries |
 | **Privacy-by-default history** | Translation history is **opt-in** (`save_history = 0` by default) with atomic SQLite migration and purge |
-| **Hardened internal endpoint** | Loopback-only Flask `/transcription` API with fail-closed HMAC auth, caps, and idempotency ledger |
+| **Hardened internal endpoint** | Loopback-only Flask `/transcription` API with fail-closed shared-token auth (`X-Transcription-Token` via `hmac.compare_digest`), caps, and idempotency ledger |
 | **Automated regression suite** | `61` concurrency, lifecycle, privacy, and security tests enforced by GitHub Actions (Python `3.10` & `3.11`) |
 
 ---
@@ -85,7 +85,7 @@
                                 ^
                       +---------+---------+
                       | Flask Endpoint    |  modules/transcription_server.py
-                      | 127.0.0.1:5050    |  HMAC + 16 KB cap + idempotency
+                      | 127.0.0.1:5050    |  X-Transcription-Token + 16 KB cap
                       +-------------------+
 ```
 

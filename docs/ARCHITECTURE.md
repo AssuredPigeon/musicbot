@@ -63,7 +63,7 @@ This document describes the modular backend architecture of **Sewy** as implemen
 | Voice receiver | `modules/voice_receiver.py` | Authorized bounded `DiscordAudioSink`, VAD recording, unique temp WAV cleanup |
 | Voice commands | `modules/voice_commands.py` | Executes parsed intents against `MusicPlayer` with explicit `guild_id` propagation |
 | Intent processor | `modules/intent_processor.py` | Regex-based intent/entity extraction with negation guards and word boundaries |
-| Transcription server | `modules/transcription_server.py` | Loopback-only HTTP endpoint with HMAC auth, payload/text limits, and idempotency ledger |
+| Transcription server | `modules/transcription_server.py` | Loopback-only HTTP endpoint with shared-token auth (`X-Transcription-Token` via `hmac.compare_digest`), payload/text limits, and idempotency ledger |
 | Translator package | `translator/` | Isolated real-time STT -> translation -> TTS pipeline, personal glossary, opt-in SQLite DB |
 | Regression suite | `tests/test_block_0a_regression.py` | `61` unit, concurrency, lifecycle, privacy, and security tests |
 

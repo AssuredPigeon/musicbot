@@ -34,7 +34,7 @@ Sewy handles live microphone audio, speech transcripts, internal HTTP requests, 
 - **Fail-closed authentication:**
   - `.env.example` ships with `TRANSCRIPTION_API_TOKEN=` empty.
   - When unset, `/transcription` rejects requests with HTTP `503`.
-  - When set, requests must provide `X-Transcription-Token`, compared in constant time with `hmac.compare_digest` (HTTP `401` on mismatch/missing).
+  - When set, requests must provide the shared secret in `X-Transcription-Token`, compared in constant time via `hmac.compare_digest` (shared-token verification, not per-request HMAC signing; HTTP `401` on missing/mismatch).
 - **Input validation & caps:**
   - `MAX_CONTENT_LENGTH = 16 KB` (HTTP `413` above limit).
   - Strict JSON type checking (`user_id` and `guild_id` positive non-bool ints; non-empty string `transcription` capped at `300` chars).
