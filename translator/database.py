@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS translator_settings (
     source_lang   TEXT    NOT NULL DEFAULT 'auto',
     voice_name    TEXT,
     active        INTEGER NOT NULL DEFAULT 0,
+    save_history  INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT,
     updated_at    TEXT
 )
@@ -60,13 +61,78 @@ CREATE TABLE IF NOT EXISTS translator_history (
 )
 """
 
+SCHEMA_VERSION = 1
+
+
+def _normalize_strict_flag(field_name: str, raw_val) -> int:
+    """Acepta únicamente bool o enteros exactos 0/1 (excluye subclases como IntEnum)."""
+    if type(raw_val) is bool:
+        return int(raw_val)
+    if type(raw_val) is int and raw_val in (0, 1):
+        return raw_val
+    raise ValueError(
+        f"Valor inválido para '{field_name}': se esperaba bool o entero exacto 0/1, "
+        f"se recibió {type(raw_val).__name__}."
+    )
+
+
 async def init_db():
-    """Crea las tablas si no existen."""
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(CREATE_SETTINGS)
-        await db.execute(CREATE_GLOSSARY)
-        await db.execute(CREATE_HISTORY)
-        await db.commit()
+    """
+    Crea las tablas y ejecuta migraciones de privacidad de forma atómica e idempotente.
+
+    Semántica de cancelación con aiosqlite (cola FIFO en hilo worker):
+    - Si la corrutina se cancela antes de encolar COMMIT, el ROLLBACK en except BaseException
+      y/o el cierre de conexión se encolan detrás y abortan la transacción completa.
+    - Si se cancela después de encolar COMMIT, SQLite puede completar el COMMIT atómico en el
+      hilo worker sin dejar estado parcial (todo o nada).
+    """
+    async with aiosqlite.connect(DB_PATH, timeout=10.0, isolation_level=None) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            async with db.execute("PRAGMA user_version") as cur_ver:
+                ver_row = await cur_ver.fetchone()
+                current_version = int(ver_row[0]) if ver_row else 0
+
+            if current_version > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Versión de esquema no soportada en translator.db: "
+                    f"encontrada v{current_version}, máxima soportada v{SCHEMA_VERSION}."
+                )
+
+            await db.execute(CREATE_SETTINGS)
+            await db.execute(CREATE_GLOSSARY)
+            await db.execute(CREATE_HISTORY)
+
+            async with db.execute("PRAGMA table_info(translator_settings)") as cursor:
+                cols = {row[1] for row in await cursor.fetchall()}
+
+            if "save_history" not in cols:
+                await db.execute(
+                    "ALTER TABLE translator_settings "
+                    "ADD COLUMN save_history INTEGER NOT NULL DEFAULT 0"
+                )
+                # Purga atómica de todo historial pre-consentimiento dentro de la misma transacción
+                await db.execute("DELETE FROM translator_history")
+                await db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif current_version < SCHEMA_VERSION:
+                # Política B: en BD con save_history ya presente pero sin user_version (migración
+                # parcial previa o procedencia ambigua), purga el historial ambiguo una sola vez,
+                # reinicia save_history=0 para exigir re-consentimiento y preserva el resto de ajustes.
+                await db.execute("DELETE FROM translator_history")
+                await db.execute("UPDATE translator_settings SET save_history = 0")
+                await db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+            await db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                try:
+                    await db.execute("ROLLBACK")
+                except Exception as rb_exc:
+                    logger.warning(
+                        "Error ejecutando ROLLBACK en init_db (%s).",
+                        type(rb_exc).__name__,
+                    )
+            raise
     logger.info("Translator DB inicializada.")
 
 
@@ -74,54 +140,94 @@ async def init_db():
 # Settings de usuario
 # ──────────────────────────────────────────────────────────────
 
+_UPDATABLE_SETTING_COLS = ("target_lang", "source_lang", "voice_name", "active", "save_history")
+
+
 async def get_user_settings(user_id: int) -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM translator_settings WHERE user_id = ?", (user_id,)
         ) as cursor:
             row = await cursor.fetchone()
             if row:
-                return dict(row)
-            # Defaults
+                data = dict(row)
+                data.setdefault("save_history", 0)
+                return data
+            # Defaults (save_history desactivado por defecto por privacidad)
             return {
                 "user_id": user_id,
                 "target_lang": "es",
                 "source_lang": "auto",
                 "voice_name": None,
                 "active": 0,
+                "save_history": 0,
             }
 
 
 async def save_user_settings(user_id: int, **kwargs):
-    now = datetime.utcnow().isoformat()
-    existing = await get_user_settings(user_id)
-    merged = {**existing, **kwargs, "updated_at": now}
+    """
+    Actualiza únicamente las columnas proporcionadas dentro de una transacción atómica,
+    sin lectura previa ni reconstrucción completa del registro.
 
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            INSERT INTO translator_settings
-                (user_id, target_lang, source_lang, voice_name, active, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                target_lang  = excluded.target_lang,
-                source_lang  = excluded.source_lang,
-                voice_name   = excluded.voice_name,
-                active       = excluded.active,
-                updated_at   = excluded.updated_at
-            """,
-            (
-                user_id,
-                merged.get("target_lang", "es"),
-                merged.get("source_lang", "auto"),
-                merged.get("voice_name"),
-                merged.get("active", 0),
-                merged.get("created_at", now),
-                merged.get("updated_at", now),
-            ),
-        )
-        await db.commit()
+    Nota de cancelación con aiosqlite: cancelar antes de encolar COMMIT revierte la
+    transacción completa; cancelar después de encolar COMMIT puede confirmar la transacción
+    atómica completa sin dejar cambios parciales.
+    """
+    now = datetime.utcnow().isoformat()
+    set_clauses: list[str] = []
+    params: list = []
+    normalized_save_history: int | None = None
+
+    for col in _UPDATABLE_SETTING_COLS:
+        if col in kwargs:
+            raw_val = kwargs[col]
+            if col in ("save_history", "active"):
+                val = _normalize_strict_flag(col, raw_val)
+                if col == "save_history":
+                    normalized_save_history = val
+            else:
+                val = raw_val
+            set_clauses.append(f"{col} = ?")
+            params.append(val)
+
+    set_clauses.append("updated_at = ?")
+    params.append(now)
+    params.append(user_id)
+
+    revoking_history = normalized_save_history == 0
+
+    async with aiosqlite.connect(DB_PATH, timeout=10.0, isolation_level=None) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO translator_settings
+                    (user_id, target_lang, source_lang, voice_name, active, save_history, created_at, updated_at)
+                VALUES (?, 'es', 'auto', NULL, 0, 0, ?, ?)
+                """,
+                (user_id, now, now),
+            )
+            await db.execute(
+                f"UPDATE translator_settings SET {', '.join(set_clauses)} WHERE user_id = ?",
+                tuple(params),
+            )
+            if revoking_history:
+                await db.execute(
+                    "DELETE FROM translator_history WHERE user_id = ?",
+                    (user_id,),
+                )
+            await db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                try:
+                    await db.execute("ROLLBACK")
+                except Exception as rb_exc:
+                    logger.warning(
+                        "Error ejecutando ROLLBACK en save_user_settings (%s).",
+                        type(rb_exc).__name__,
+                    )
+            raise
 
 
 # ──────────────────────────────────────────────────────────────
@@ -191,6 +297,17 @@ async def remove_glossary_entry(user_id: int, original: str, tgt_lang: str):
 # Historial de traducciones
 # ──────────────────────────────────────────────────────────────
 
+async def delete_translation_history(user_id: int) -> int:
+    """Elimina todo el historial de traducciones almacenado para un usuario."""
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
+        cursor = await db.execute(
+            "DELETE FROM translator_history WHERE user_id = ?",
+            (user_id,),
+        )
+        await db.commit()
+        return int(cursor.rowcount or 0)
+
+
 async def save_translation(
     user_id: int,
     guild_id: int,
@@ -198,25 +315,41 @@ async def save_translation(
     detected_lang: str,
     translated: str,
     target_lang: str,
-):
+) -> bool:
+    """Persiste una traducción únicamente si el usuario mantiene save_history=1 en DB."""
     now = datetime.utcnow().isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
+        cursor = await db.execute(
             """
             INSERT INTO translator_history
                 (user_id, guild_id, original, detected_lang, translated, target_lang, corrected, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            SELECT ?, ?, ?, ?, ?, ?, 0, ?
+            WHERE EXISTS (
+                SELECT 1 FROM translator_settings
+                WHERE user_id = ? AND save_history = 1
+            )
             """,
-            (user_id, guild_id, original, detected_lang, translated, target_lang, now),
+            (user_id, guild_id, original, detected_lang, translated, target_lang, now, user_id),
         )
         await db.commit()
+        return bool(cursor.rowcount and cursor.rowcount > 0)
 
 
 async def get_recent_phrases(user_id: int, limit: int = 5) -> list[str]:
-    """Devuelve las ultimas frases del usuario (para contexto de Whisper)."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    """Devuelve las ultimas frases del usuario únicamente si save_history=1 sigue activo."""
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
         async with db.execute(
-            "SELECT original FROM translator_history WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+            """
+            SELECT h.original
+            FROM translator_history h
+            WHERE h.user_id = ?
+              AND EXISTS (
+                  SELECT 1 FROM translator_settings s
+                  WHERE s.user_id = h.user_id AND s.save_history = 1
+              )
+            ORDER BY h.created_at DESC
+            LIMIT ?
+            """,
             (user_id, limit),
         ) as cursor:
             rows = await cursor.fetchall()
@@ -224,14 +357,19 @@ async def get_recent_phrases(user_id: int, limit: int = 5) -> list[str]:
 
 
 async def get_translation_history(user_id: int, limit: int = 10) -> list[dict]:
-    async with aiosqlite.connect(DB_PATH) as db:
+    """Devuelve el historial únicamente si save_history=1 sigue activo en DB."""
+    async with aiosqlite.connect(DB_PATH, timeout=10.0) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             """
-            SELECT original, detected_lang, translated, target_lang, created_at
-            FROM translator_history
-            WHERE user_id = ?
-            ORDER BY created_at DESC
+            SELECT h.original, h.detected_lang, h.translated, h.target_lang, h.created_at
+            FROM translator_history h
+            WHERE h.user_id = ?
+              AND EXISTS (
+                  SELECT 1 FROM translator_settings s
+                  WHERE s.user_id = h.user_id AND s.save_history = 1
+              )
+            ORDER BY h.created_at DESC
             LIMIT ?
             """,
             (user_id, limit),

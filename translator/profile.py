@@ -82,14 +82,15 @@ def is_valid_lang(lang_code: str) -> bool:
 
 async def build_whisper_prompt(user_id: int) -> str:
     """
-    Construye un prompt inicial para Whisper basado en el historial del usuario.
-
-    Whisper acepta un 'initial_prompt' que sesga el modelo hacia ese vocabulario.
-    Con las frases recientes del usuario, Whisper aprende su jerga y acento.
+    Construye un prompt inicial para Whisper basado en el historial del usuario,
+    únicamente si otorgó consentimiento explícito (`save_history` activo).
 
     Returns:
-        str: Prompt de hasta 224 tokens (limite de Whisper)
+        str: Prompt de hasta 224 tokens (limite de Whisper) o "" si no hay opt-in.
     """
+    settings = await get_user_settings(user_id)
+    if not bool(settings.get("save_history", 0)):
+        return ""
     recent = await get_recent_phrases(user_id, limit=8)
     if not recent:
         return ""

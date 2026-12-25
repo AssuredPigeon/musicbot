@@ -21,6 +21,10 @@ from discord.ext import commands
 from discord import app_commands
 
 from translator import manager
+from utils.voice_session_manager import (
+    VoiceClientUpgradeBlockedError,
+    VoiceReceiveUnavailableError,
+)
 from translator.profile import (
     SUPPORTED_LANGUAGES,
     get_lang_name,
@@ -70,10 +74,15 @@ class TranslatorCog(commands.Cog, name="Translator"):
         settings = await get_user_settings(interaction.user.id)
         target_lang = settings.get("target_lang", "es")
 
-        await session.start(
-            voice_channel=interaction.user.voice.channel,
-            text_channel_id=interaction.channel_id,
-        )
+        try:
+            await session.start(
+                voice_channel=interaction.user.voice.channel,
+                text_channel_id=interaction.channel_id,
+            )
+        except (VoiceReceiveUnavailableError, VoiceClientUpgradeBlockedError) as e:
+            await interaction.followup.send(f"❌ {e}", ephemeral=True)
+            return
+
         session.add_user(interaction.user.id)
 
         lang_name = get_lang_name(target_lang)
@@ -182,8 +191,16 @@ class TranslatorCog(commands.Cog, name="Translator"):
     @translate_group.command(name="history", description="Ver tus ultimas traducciones")
     async def translate_history(self, interaction: discord.Interaction):
         await interaction.response.defer(thinking=True, ephemeral=True)
-        history = await get_translation_history(interaction.user.id, limit=8)
+        settings = await get_user_settings(interaction.user.id)
+        if not bool(settings.get("save_history", 0)):
+            await interaction.followup.send(
+                "El guardado del historial de traducciones está desactivado por defecto.\n"
+                "Si deseas conservarlo, actívalo explícitamente con `/translate history_optin enabled:True`.",
+                ephemeral=True,
+            )
+            return
 
+        history = await get_translation_history(interaction.user.id, limit=8)
         if not history:
             await interaction.followup.send("No tienes historial de traducciones.", ephemeral=True)
             return
@@ -196,6 +213,19 @@ class TranslatorCog(commands.Cog, name="Translator"):
                 inline=False,
             )
         await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @translate_group.command(
+        name="history_optin",
+        description="Activa o desactiva el guardado explícito de tu historial de traducciones",
+    )
+    @app_commands.describe(enabled="True para permitir guardar tu historial; False para desactivarlo")
+    async def translate_history_optin(self, interaction: discord.Interaction, enabled: bool):
+        await save_user_settings(interaction.user.id, save_history=1 if enabled else 0)
+        if enabled:
+            msg = "Guardado de historial de traducciones **activado**."
+        else:
+            msg = "Guardado de historial de traducciones **desactivado** y tu historial previo ha sido eliminado."
+        await interaction.response.send_message(msg, ephemeral=True)
 
     # ── /translate glossary add ───────────────────────────────
 
