@@ -1,0 +1,110 @@
+name: Gate 0A Regression Tests
+
+on:
+  push:
+    branches:
+      - dev/gate-0a-fixes
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  regression-tests:
+    name: Regression Suite (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install minimal real dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "flask>=3.0,<4" "aiosqlite>=0.20,<1"
+
+      - name: Run Gate 0A regression suite with strict dependency guards
+        shell: bash
+        env:
+          PYTHONPATH: .
+        run: |
+          python - <<'PY'
+          import importlib.metadata as meta
+          import sqlite3
+          import sys
+          import unittest
+
+          print(
+              f"[Versions] Python={sys.version.split()[0]} | "
+              f"SQLite={sqlite3.sqlite_version} | "
+              f"aiosqlite={meta.version('aiosqlite')} | "
+              f"flask={meta.version('flask')}"
+          )
+
+          import tests.test_block_0a_regression as suite_mod
+
+          print(
+              f"[EnvInfo] Reales={suite_mod.REAL_MODULES} | "
+              f"TestDoubles={suite_mod.STUBBED_MODULES}"
+          )
+
+          for required in ("aiosqlite", "flask"):
+              if required not in suite_mod.REAL_MODULES:
+                  print(
+                      f"ERROR: '{required}' no se cargo como dependencia real en CI.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if any(
+                  stub == required or stub.startswith(f"{required}(")
+                  for stub in suite_mod.STUBBED_MODULES
+              ):
+                  print(
+                      f"ERROR: '{required}' cayo en un test double en CI.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          suite = unittest.defaultTestLoader.loadTestsFromModule(suite_mod)
+          runner = unittest.TextTestRunner(verbosity=2)
+          result = runner.run(suite)
+
+          print(
+              f"[CI Summary] run={result.testsRun} "
+              f"failures={len(result.failures)} "
+              f"errors={len(result.errors)} "
+              f"skipped={len(result.skipped)}"
+          )
+
+          if not result.wasSuccessful():
+              sys.exit(1)
+          if result.skipped:
+              print(
+                  f"ERROR: Se omitieron {len(result.skipped)} pruebas inesperadamente.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          if result.testsRun < 61:
+              print(
+                  f"ERROR: Se esperaban al menos 61 pruebas, se ejecutaron {result.testsRun}.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
