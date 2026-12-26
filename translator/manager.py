@@ -21,7 +21,11 @@ from translator.database import (
     save_translation,
 )
 from translator.profile import build_whisper_prompt, get_voice_for_lang
-from utils.voice_session_manager import VoiceSessionManager, voice_session_manager
+from utils.voice_session_manager import (
+    SinkAcquisitionCancelledError,
+    VoiceSessionManager,
+    voice_session_manager,
+)
 
 logger = logging.getLogger("musicbot.translator.manager")
 
@@ -50,6 +54,7 @@ class TranslatorSession:
         self._session_token: int | None = None
         self._listening_active: bool = False
         self._revoked: bool = False
+        self._start_gen: int = 0
         self._active_users: set[int] = set()
         self._processing: set[int] = set()
         self._speech_tasks: set[asyncio.Task[Any]] = set()
@@ -132,22 +137,32 @@ class TranslatorSession:
 
     async def start(self, voice_channel: discord.VoiceChannel, text_channel_id: int):
         """Une o reutiliza el VoiceRecvClient del guild e instala el TranslatorAudioSink."""
-        self._text_channel_id = text_channel_id
         music_player = self._get_music_player()
+        self._start_gen += 1
+        req_gen = self._start_gen
+        self._revoked = False
+        self._listening_active = False
 
-        self.voice_client = await self._vsm.ensure_voice_client(
+        def _is_start_valid() -> bool:
+            return (not self._revoked) and (self._start_gen == req_gen)
+
+        candidate_vc = await self._vsm.ensure_voice_client(
             voice_channel,
             require_receive=True,
             is_music_active_cb=music_player.is_music_active if music_player else None,
         )
+        if not _is_start_valid():
+            raise SinkAcquisitionCancelledError(
+                "Sesión de traducción cancelada antes de activarse."
+            )
+
+        self.voice_client = candidate_vc
 
         # Limpiar sink previo propio si existiera antes de adquirir el nuevo token
         if self._session_token is not None:
             self._vsm.release_sink(self.guild_id, self._session_token, self.voice_client)
             self._session_token = None
 
-        self._revoked = False
-        self._listening_active = False
         self.sink = None
         loop = asyncio.get_running_loop()
         candidate_sink = TranslatorAudioSink(
@@ -162,6 +177,7 @@ class TranslatorSession:
                 owner_mode="translator",
                 sink=candidate_sink,
                 on_revoked=self._handle_sink_revoked,
+                is_request_valid=_is_start_valid,
             )
         except Exception:
             self._listening_active = False
@@ -170,6 +186,17 @@ class TranslatorSession:
             candidate_sink.cleanup()
             raise
 
+        if not _is_start_valid():
+            self._vsm.release_sink(self.guild_id, token, self.voice_client)
+            self._listening_active = False
+            self._session_token = None
+            self.sink = None
+            candidate_sink.cleanup()
+            raise SinkAcquisitionCancelledError(
+                "Sesión de traducción cancelada antes de activarse."
+            )
+
+        self._text_channel_id = text_channel_id
         self.sink = candidate_sink
         self._session_token = token
         self._listening_active = True
@@ -181,6 +208,7 @@ class TranslatorSession:
 
     def _handle_sink_revoked(self):
         """Llamado por VoiceSessionManager si /listen toma el control del sink."""
+        self._start_gen += 1
         self._revoked = True
         self._listening_active = False
         self._session_token = None
@@ -192,6 +220,7 @@ class TranslatorSession:
 
     async def stop(self):
         """Detiene la sesion de traduccion sin interrumpir música si sigue activa."""
+        self._start_gen += 1
         self._revoked = True
         self._listening_active = False
 

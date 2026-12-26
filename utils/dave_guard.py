@@ -26,7 +26,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger("musicbot.dave_guard")
 
@@ -458,10 +458,13 @@ async def ensure_dave_ready_for_receive(
     timeout_s: float = 5.0,
     poll_interval_s: float = 0.1,
     require_transport: bool = True,
+    should_continue: Callable[[], bool] | None = None,
 ) -> DaveState:
     """Espera de forma acotada a que DAVE esté listo antes de instalar un AudioSink.
 
     Por defecto exige un transporte DAVE presente y preparado (require_transport=True).
+    Si should_continue devuelve False antes o durante la espera, retorna de inmediato
+    para que acquire_sink() cancele sin efectos secundarios ni consumir el timeout.
     Lanza DaveNotReadyError (fail-closed) si el cliente se desconecta, carece de
     transporte DAVE o no completa el handshake/renegociación antes del timeout.
     """
@@ -469,6 +472,8 @@ async def ensure_dave_ready_for_receive(
         raise DaveNotReadyError("No hay VoiceClient activo para captura de audio.")
 
     st = inspect_dave_state(vc)
+    if should_continue is not None and not bool(should_continue()):
+        return st
     if not st.connected:
         raise DaveNotReadyError("La conexión de voz no está activa (connected=False).")
 
@@ -478,8 +483,12 @@ async def ensure_dave_ready_for_receive(
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     interval = max(0.01, float(poll_interval_s))
     while time.monotonic() < deadline:
+        if should_continue is not None and not bool(should_continue()):
+            return st
         await asyncio.sleep(interval)
         st = inspect_dave_state(vc)
+        if should_continue is not None and not bool(should_continue()):
+            return st
         if not st.connected:
             raise DaveNotReadyError("La conexión de voz se perdió durante la negociación DAVE.")
         if _state_satisfies_receive(st, require_transport=require_transport):

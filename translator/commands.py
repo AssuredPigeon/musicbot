@@ -21,7 +21,10 @@ from discord.ext import commands
 from discord import app_commands
 
 from translator import manager
+from utils.dave_guard import DaveNotReadyError
 from utils.voice_session_manager import (
+    SinkAcquisitionCancelledError,
+    VoiceClientUnavailableError,
     VoiceClientUpgradeBlockedError,
     VoiceReceiveUnavailableError,
 )
@@ -79,7 +82,13 @@ class TranslatorCog(commands.Cog, name="Translator"):
                 voice_channel=interaction.user.voice.channel,
                 text_channel_id=interaction.channel_id,
             )
-        except (VoiceReceiveUnavailableError, VoiceClientUpgradeBlockedError) as e:
+        except (
+            VoiceReceiveUnavailableError,
+            VoiceClientUpgradeBlockedError,
+            VoiceClientUnavailableError,
+            DaveNotReadyError,
+            SinkAcquisitionCancelledError,
+        ) as e:
             await interaction.followup.send(f"❌ {e}", ephemeral=True)
             return
 

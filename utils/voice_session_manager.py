@@ -132,6 +132,10 @@ class VoiceReceiveUnavailableError(RuntimeError):
     """Se lanza cuando se solicita recepción de audio pero voice_recv no está instalado."""
 
 
+class SinkAcquisitionCancelledError(RuntimeError):
+    """Se lanza cuando una solicitud de adquisición de sink quedó invalidada antes de aplicarse."""
+
+
 class VoiceClientUpgradeBlockedError(RuntimeError):
     """Se lanza cuando hay música activa en un VoiceClient estándar que no puede reconectarse sin cortarla."""
 
@@ -731,6 +735,13 @@ class VoiceSessionManager:
             except Exception as exc:
                 logger.warning("Error limpiando AudioSink saliente: %s", exc)
 
+    @staticmethod
+    def _assert_request_valid(is_request_valid: Callable[[], bool] | None) -> None:
+        if is_request_valid is not None and not bool(is_request_valid()):
+            raise SinkAcquisitionCancelledError(
+                "Solicitud de adquisición de AudioSink invalidada antes de aplicarse."
+            )
+
     async def acquire_sink(
         self,
         guild_id: int,
@@ -741,9 +752,11 @@ class VoiceSessionManager:
         *,
         dave_ready_timeout_s: float = DAVE_READY_TIMEOUT_S,
         require_dave_transport: bool = True,
+        is_request_valid: Callable[[], bool] | None = None,
     ) -> int:
         self._bind_or_assert_loop_thread()
         guild_id = self._require_guild_id(guild_id)
+        self._assert_request_valid(is_request_valid)
 
         if not HAS_VOICE_RECV:
             raise VoiceReceiveUnavailableError(
@@ -754,6 +767,7 @@ class VoiceSessionManager:
         # Pre-check rápido bajo lock para preservar errores exactos de Gate 0A (sin mantener lock durante espera DAVE)
         async with self._get_lock(guild_id):
             assert self._get_lock(guild_id).locked()
+            self._assert_request_valid(is_request_valid)
             if self._closing or self._voice_transitioning.get(guild_id, False):
                 raise VoiceClientUnavailableError(
                     f"[Guild {guild_id}] VoiceClient no disponible para instalar AudioSink."
@@ -792,10 +806,14 @@ class VoiceSessionManager:
             voice_client,
             timeout_s=dave_ready_timeout_s,
             require_transport=require_dave_transport,
+            should_continue=is_request_valid,
         )
+        self._assert_request_valid(is_request_valid)
 
         async with self._get_lock(guild_id):
             assert self._get_lock(guild_id).locked()
+            # Revalidar vigencia BAJO lock antes de cualquier efecto secundario destructivo (P0.5)
+            self._assert_request_valid(is_request_valid)
             if self._closing or self._voice_transitioning.get(guild_id, False):
                 raise VoiceClientUnavailableError(
                     f"[Guild {guild_id}] VoiceClient no disponible para instalar AudioSink."

@@ -17,7 +17,7 @@ import asyncio
 import tempfile
 import threading
 import logging
-from typing import Literal
+from typing import Callable, Literal
 import numpy as np
 import discord
 
@@ -25,6 +25,7 @@ from utils.audio_utils import detect_voice_activity, save_audio_to_file
 from utils.voice_session_manager import (
     AudioSinkBase,
     HAS_VOICE_RECV,
+    SinkAcquisitionCancelledError,
     VoiceClientUnavailableError,
     VoiceDataType,
     VoiceReceiveUnavailableError,
@@ -197,12 +198,17 @@ class VoiceReceiver:
         if self._sink is not None:
             self._sink.revoke_user(user_id)
 
-    async def setup_receiver(self):
+    async def setup_receiver(
+        self,
+        *,
+        is_request_valid: Callable[[], bool] | None = None,
+    ):
         """Instala el AudioSink en el VoiceRecvClient activo via VoiceSessionManager.
 
         No publica self._sink ni self._session_token hasta confirmar que
         acquire_sink() completó y que el receptor no fue cancelado/revocado
-        durante la espera.
+        durante la espera. Propaga is_request_valid a acquire_sink() para no
+        revocar al propietario previo si la solicitud queda invalidada (P0.5).
         """
         if self.is_ready:
             return
@@ -223,6 +229,17 @@ class VoiceReceiver:
             )
 
         self._state = "INITIALIZING"
+        if is_request_valid is not None and not bool(is_request_valid()):
+            self._state = "CANCELLED"
+            raise SinkAcquisitionCancelledError(
+                "Solicitud de VoiceReceiver invalidada antes de adquirir AudioSink."
+            )
+
+        def _valid() -> bool:
+            return self._state == "INITIALIZING" and (
+                is_request_valid is None or bool(is_request_valid())
+            )
+
         candidate_sink = DiscordAudioSink(
             allowed_users=set(self._allowed_users),
             max_buffer_bytes=self._max_buffer_bytes,
@@ -234,7 +251,14 @@ class VoiceReceiver:
                 owner_mode="voice_commands",
                 sink=candidate_sink,
                 on_revoked=self._handle_revoked,
+                is_request_valid=_valid,
             )
+        except SinkAcquisitionCancelledError:
+            candidate_sink.cleanup()
+            self._sink = None
+            self._session_token = None
+            self._state = "CANCELLED"
+            raise
         except asyncio.CancelledError:
             candidate_sink.cleanup()
             self._sink = None
