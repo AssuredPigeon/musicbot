@@ -113,17 +113,34 @@ def _probe_or_stub_deps():
     os.environ.setdefault("SPOTIFY_CLIENT_ID", "test_spotify_id_only")
     os.environ.setdefault("SPOTIFY_CLIENT_SECRET", "test_spotify_secret_only")
 
+    # 3b. davey (DAVE E2EE de voz) — sondear ANTES de discord/voice_recv
+    try:
+        import davey  # noqa: F401
+        REAL_MODULES.append("davey")
+    except ImportError:
+        davey_stub = types.ModuleType("davey")
+        davey_stub.MediaType = types.SimpleNamespace(audio="audio", video="video")
+        davey_stub.DaveSession = object
+        sys.modules["davey"] = davey_stub
+        STUBBED_MODULES.append("davey")
+
     # 4. discord + discord.ext.commands + app_commands + voice_recv
     try:
         import discord  # noqa: F401
         REAL_MODULES.append("discord")
         # Si discord.py real está instalado (ej. CI 2.7.1) pero falta el extra opcional
         # discord-ext-voice-recv, inyectar solo el test double compatible con DAVE
-        # para las pruebas de ciclo de vida/ownership de Gate 0A.
+        # para las pruebas de ciclo de vida/ownership de Gate 0A (prohibido cuando
+        # MUSICBOT_REQUIRE_REAL_VOICE_RECV=1 en el job de integración real PR #65).
         try:
             importlib.import_module("discord.ext.voice_recv")
             REAL_MODULES.append("discord.ext.voice_recv")
         except ImportError:
+            if os.environ.get("MUSICBOT_REQUIRE_REAL_VOICE_RECV") == "1":
+                raise RuntimeError(
+                    "MUSICBOT_REQUIRE_REAL_VOICE_RECV=1 exige discord.ext.voice_recv real, "
+                    "no se permite sustituirlo por un stub."
+                )
             vr_stub = types.ModuleType("discord.ext.voice_recv")
             vr_stub.__version__ = "0.0.0-stub"
 
@@ -150,6 +167,7 @@ def _probe_or_stub_deps():
 
             vr_opus_stub = types.ModuleType("discord.ext.voice_recv.opus")
             vr_opus_stub.PacketDecoder = _FakePacketDecoder
+            vr_opus_stub.davey = sys.modules.get("davey")
             vr_stub.AudioSink = _FakeAudioSinkReal
             vr_stub.VoiceData = _FakeVoiceDataReal
             vr_stub.VoiceRecvClient = _FakeVoiceRecvClientReal
@@ -372,9 +390,18 @@ def _probe_or_stub_deps():
             def stop_listening(self):
                 pass
 
+        class _FakePacketDecoderStub:
+            def _dave_decrypt_inner(self, packet):
+                return True
+
+        vr_opus_stub_local = types.ModuleType("discord.ext.voice_recv.opus")
+        vr_opus_stub_local.PacketDecoder = _FakePacketDecoderStub
+        vr_opus_stub_local.davey = sys.modules.get("davey")
+
         voice_recv_mod.AudioSink = _FakeAudioSink
         voice_recv_mod.VoiceData = _FakeVoiceData
         voice_recv_mod.VoiceRecvClient = _FakeVoiceRecvClient
+        voice_recv_mod.opus = vr_opus_stub_local
 
         ext_mod.commands = cmds_mod
         ext_mod.voice_recv = voice_recv_mod
@@ -388,14 +415,8 @@ def _probe_or_stub_deps():
         sys.modules["discord.app_commands"] = app_mod
         sys.modules["discord.ui"] = ui_mod
         sys.modules["discord.ext.voice_recv"] = voice_recv_mod
+        sys.modules["discord.ext.voice_recv.opus"] = vr_opus_stub_local
         STUBBED_MODULES.extend(["discord", "discord.ext.voice_recv"])
-
-    # 4b. davey (DAVE E2EE de voz)
-    try:
-        import davey  # noqa: F401
-        REAL_MODULES.append("davey")
-    except ImportError:
-        pass
 
     # 5. Resto de módulos opcionales solo si faltan (ej. noisereduce, soundfile, yt_dlp, spotipy, tortoise, aiosqlite)
     for mod_name in ("soundfile", "noisereduce", "yt_dlp", "spotipy", "requests"):
@@ -729,11 +750,29 @@ class FakeStandardVoiceClient:
 
 
 class FakeVoiceRecvClient(FakeStandardVoiceClient):
-    def __init__(self, channel, hold_play=False, *, async_after_thread: bool = False):
+    def __init__(
+        self,
+        channel,
+        hold_play=False,
+        *,
+        async_after_thread: bool = False,
+        dave_ready: bool = True,
+        dave_conn=None,
+    ):
         super().__init__(channel, hold_play=hold_play, async_after_thread=async_after_thread)
         self.listening = False
         self.current_sink = None
         self.stop_listening_calls = 0
+        if dave_conn is not None:
+            self._connection = dave_conn
+        elif dave_ready:
+            self._connection = types.SimpleNamespace(
+                dave_protocol_version=1,
+                can_encrypt=True,
+                dave_session=types.SimpleNamespace(ready=True, epoch=1),
+            )
+        else:
+            self._connection = None
 
     def listen(self, sink):
         self.listening = True

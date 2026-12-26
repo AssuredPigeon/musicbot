@@ -1,30 +1,28 @@
-"""Bloque A — Regresiones DAVE, compatibilidad opcional voice_recv y aislamiento multi-guild.
+"""Bloque A (Ronda 2) — Regresiones DAVE fail-closed auténtico PR #65, transporte
+obligatorio, capacidad verificada, cancelación determinista /listen vs /stop_listen,
+inicialización concurrente de VoiceReceiver y aislamiento multi-guild.
 
-Ejecutable sin conexión a Discord ni credenciales. Valida dependencias reales
-(`discord.py`, `davey`) cuando están instaladas en el entorno (ej. GitHub Actions).
+Ejecutable sin conexión a Discord ni credenciales.
 """
 
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import os
-import sys
 import types
 import unittest
 from unittest.mock import patch
 
-# Asegurar imports consistentes con tests/test_block_0a_regression.py
 os.environ.setdefault("BOT_TOKEN", "test_token_placeholder")
 os.environ.setdefault("SPOTIFY_CLIENT_ID", "test_spotify_id")
 os.environ.setdefault("SPOTIFY_CLIENT_SECRET", "test_spotify_secret")
 
-# Reutilizar harness de stubs ligeros si discord/voice_recv/yt_dlp no están en local
+# Reutilizar harness de stubs ligeros si discord/voice_recv/davey/yt_dlp no están en local
 import tests.test_block_0a_regression as base_reg  # noqa: F401
 
-from utils import dave_guard
 from utils.dave_guard import (
     DaveNotReadyError,
+    VoiceReceiveCapability,
     check_voice_recv_compatibility,
     ensure_dave_ready_for_receive,
     inspect_dave_state,
@@ -32,11 +30,13 @@ from utils.dave_guard import (
     is_dave_ready,
 )
 from utils.voice_session_manager import (
+    VoiceClientUnavailableError,
     VoiceReceiveUnavailableError,
     VoiceSessionManager,
+    initialize_voice_recv_support,
 )
 from modules.music_player import MusicPlayer
-from modules.voice_receiver import DiscordAudioSink
+from modules.voice_receiver import DiscordAudioSink, VoiceReceiver
 from translator.manager import TranslatorSession
 
 
@@ -47,8 +47,18 @@ class _FakeUnencryptedErr(Exception):
 _FakeUnencryptedErr.__name__ = "UnencryptedWhenPassthroughDisabled"
 
 
+class _FakeNoValidCryptorErr(Exception):
+    pass
+
+
+_FakeNoValidCryptorErr.__name__ = "NoValidCryptorFound"
+
+
 class _FakePacket:
-    def __init__(self, silence: bool = False):
+    def __init__(self, payload: bytes = b"\x01\x02\x03", *, silence: bool = False, seq: int = 1):
+        self.decrypted_data = payload
+        self.sequence = seq
+        self.timestamp = seq * 960
         self._silence = silence
 
     def is_silence(self) -> bool:
@@ -92,9 +102,17 @@ class _FakeMember:
 
 
 class _FakeDaveSession:
-    def __init__(self, ready: bool = True, epoch: int | None = 1):
+    def __init__(self, ready: bool = True, epoch: int | None = 1, decrypt_fn=None):
         self.ready = ready
         self.epoch = epoch
+        self._decrypt_fn = decrypt_fn
+        self.decrypt_calls = 0
+
+    def decrypt(self, user_id: int, media_type, data: bytes) -> bytes:
+        self.decrypt_calls += 1
+        if self._decrypt_fn is not None:
+            return self._decrypt_fn(user_id, media_type, data)
+        return b"decrypted:" + data
 
 
 class _FakeConnection:
@@ -104,17 +122,32 @@ class _FakeConnection:
         self.dave_session = session
 
 
+class _FakeBrokenConnection:
+    @property
+    def dave_protocol_version(self):
+        raise RuntimeError("broken proto")
+
+    @property
+    def dave_session(self):
+        raise RuntimeError("broken session")
+
+    @property
+    def can_encrypt(self):
+        raise RuntimeError("broken can_encrypt")
+
+
 class _FakeVC:
     def __init__(
         self,
-        channel: _FakeVoiceChannel,
+        channel: _FakeVoiceChannel | None,
         *,
         connected: bool = True,
         supports_listen: bool = True,
-        dave_conn: _FakeConnection | None = None,
+        dave_conn: object = None,
         privacy_code: str | None = "SECRET-PRIVACY-CODE-9999",
+        ssrc_map: dict[int, int] | None = None,
     ):
-        self.guild = channel.guild
+        self.guild = channel.guild if channel is not None else None
         self.channel = channel
         self._connected = connected
         self._playing = False
@@ -125,6 +158,10 @@ class _FakeVC:
         self.voice_privacy_code = privacy_code
         self.listen_calls = 0
         self.stop_listening_calls = 0
+        self._ssrc_map = dict(ssrc_map or {123: 42})
+
+    def _get_id_from_ssrc(self, ssrc: int):
+        return self._ssrc_map.get(ssrc)
 
     def is_connected(self) -> bool:
         return self._connected
@@ -159,7 +196,7 @@ class _FakeVC:
         self._connected = False
         self._playing = False
         self._listening = False
-        if self.guild.voice_client is self:
+        if self.guild is not None and self.guild.voice_client is self:
             self.guild.voice_client = None
 
 
@@ -170,6 +207,69 @@ class _FakeBot:
 
     def get_guild(self, gid: int):
         return self._by_id.get(gid)
+
+
+def _build_pr65_like_opus_module():
+    """Reproduce fielmente el comportamiento real de PR #65 opus.py:207-242.
+
+    Clave P0.1: _dave_decrypt_inner captura UnencryptedWhenPassthroughDisabled y devuelve True.
+    """
+    fake_davey = types.SimpleNamespace(
+        MediaType=types.SimpleNamespace(audio="audio", video="video")
+    )
+
+    class _PR65PacketDecoder:
+        def __init__(self, vc, ssrc: int = 123):
+            self.sink = types.SimpleNamespace(voice_client=vc, wants_opus=lambda: False)
+            self.ssrc = ssrc
+            self._cached_id = None
+            self._dave_drops = 0
+            self._dave_unencrypted_drops = 0
+            self._drop_reasons: list[str] = []
+            self.opus_calls = 0
+
+        def _dave_log_drop(self, reason: str) -> None:
+            self._dave_drops += 1
+            self._drop_reasons.append(reason)
+
+        def _dave_decrypt_inner(self, packet) -> bool:
+            if packet.is_silence():
+                return True
+            vc = self.sink.voice_client
+            state = getattr(vc, "_connection", None)
+            if not getattr(state, "dave_protocol_version", 0):
+                return True
+            session = getattr(state, "dave_session", None)
+            if session is None or not session.ready:
+                self._dave_log_drop("session not ready")
+                return False
+            user_id = self._cached_id
+            if user_id is None:
+                user_id = self._cached_id = vc._get_id_from_ssrc(self.ssrc)
+            if user_id is None:
+                self._dave_log_drop("ssrc not mapped to a user yet")
+                return False
+            try:
+                packet.decrypted_data = session.decrypt(
+                    int(user_id), fake_davey.MediaType.audio, bytes(packet.decrypted_data)
+                )
+                return True
+            except BaseException as e:
+                if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                    raise
+                if "UnencryptedWhenPassthroughDisabled" in (str(e) or repr(e)):
+                    # Comportamiento fail-open real de PR #65:
+                    return True
+                self._dave_log_drop(str(e) or type(e).__name__)
+                return False
+
+        def _process_packet(self, packet):
+            if not self._dave_decrypt_inner(packet):
+                return None
+            self.opus_calls += 1
+            return types.SimpleNamespace(packet=packet, pcm=b"decoded:" + packet.decrypted_data)
+
+    return types.SimpleNamespace(PacketDecoder=_PR65PacketDecoder, davey=fake_davey), fake_davey
 
 
 class TestBlockADaveGuard(unittest.TestCase):
@@ -223,46 +323,146 @@ class TestBlockADaveGuard(unittest.TestCase):
         )
         self.assertTrue(c_good.compatible)
 
-    def test_fail_closed_guard_idempotent_and_counts_drops(self):
-        calls = {"n": 0}
+    def test_p01_pr65_swallowed_exception_reproduced_and_blocked(self):
+        opus_mod, fake_davey = _build_pr65_like_opus_module()
+        g = _FakeGuild(1)
+        ch = _FakeVoiceChannel(g, 10)
 
-        class _PD:
-            def __init__(self):
-                self._dave_drops = 0
-                self._dave_unencrypted_drops = 0
+        def _reject_unenc(_uid, _mt, _data):
+            raise _FakeUnencryptedErr("UnencryptedWhenPassthroughDisabled")
 
-            def _dave_decrypt_inner(self, packet):
-                calls["n"] += 1
-                if getattr(packet, "raise_unenc", False):
-                    raise _FakeUnencryptedErr("passthrough disabled")
-                return True
+        sess = _FakeDaveSession(ready=True, epoch=1, decrypt_fn=_reject_unenc)
+        vc = _FakeVC(ch, dave_conn=_FakeConnection(proto=1, can_encrypt=True, session=sess))
 
-        opus_mod = types.SimpleNamespace(PacketDecoder=_PD)
-        self.assertTrue(install_dave_fail_closed_guard(opus_mod))
-        wrapped_once = _PD._dave_decrypt_inner
-        self.assertTrue(install_dave_fail_closed_guard(opus_mod))
-        self.assertIs(_PD._dave_decrypt_inner, wrapped_once)
+        # 1. Antes del parche, PR #65 reproduce el bypass fail-open (acepta y pasa a Opus)
+        unpatched = opus_mod.PacketDecoder(vc, ssrc=123)
+        res_bad = unpatched._process_packet(_FakePacket(b"plain_bad"))
+        self.assertIsNotNone(res_bad)
+        self.assertEqual(unpatched.opus_calls, 1)
+        self.assertEqual(unpatched._dave_drops, 0)
 
-        dec = _PD()
-        # Silencio -> True sin contar como drop
-        self.assertTrue(dec._dave_decrypt_inner(_FakePacket(silence=True)))
-        self.assertEqual(dec._dave_drops, 0)
-        # Descifrado válido -> True
-        self.assertTrue(dec._dave_decrypt_inner(_FakePacket(silence=False)))
-        self.assertEqual(dec._dave_drops, 0)
-        # Excepción DAVE unencrypted -> False (fail-closed) y contadores incrementados
-        bad_pkt = _FakePacket(silence=False)
-        bad_pkt.raise_unenc = True
-        self.assertFalse(dec._dave_decrypt_inner(bad_pkt))
+        # 2. Instalar parche estricto y verificar idempotencia
+        self.assertTrue(install_dave_fail_closed_guard(opus_mod, davey_mod=fake_davey))
+        patched_fn = opus_mod.PacketDecoder._dave_decrypt_inner
+        self.assertTrue(install_dave_fail_closed_guard(opus_mod, davey_mod=fake_davey))
+        self.assertIs(opus_mod.PacketDecoder._dave_decrypt_inner, patched_fn)
+
+        dec = opus_mod.PacketDecoder(vc, ssrc=123)
+
+        # (a) UnencryptedWhenPassthroughDisabled -> descartado, 0 llamadas a Opus
+        self.assertIsNone(dec._process_packet(_FakePacket(b"plain_bad")))
+        self.assertEqual(dec.opus_calls, 0)
         self.assertEqual(dec._dave_drops, 1)
         self.assertEqual(dec._dave_unencrypted_drops, 1)
+
+        # (b) Silencio -> permitido sin llamar decrypt ni incrementar drops
+        calls_before = sess.decrypt_calls
+        sil_res = dec._process_packet(_FakePacket(b"\xf8\xff\xfe", silence=True))
+        self.assertIsNotNone(sil_res)
+        self.assertEqual(sess.decrypt_calls, calls_before)
+        self.assertEqual(dec._dave_drops, 1)
+        self.assertEqual(dec.opus_calls, 1)
+
+        # (c) Descifrado válido -> entregado a Opus
+        sess._decrypt_fn = lambda _u, _m, d: b"ok:" + d
+        ok_res = dec._process_packet(_FakePacket(b"cipher"))
+        self.assertIsNotNone(ok_res)
+        self.assertEqual(ok_res.pcm, b"decoded:ok:cipher")
+        self.assertEqual(dec.opus_calls, 2)
+
+        # (d) Otro error DAVE (NoValidCryptorFound) -> descartado sin tocar unenc_drops
+        sess._decrypt_fn = lambda _u, _m, _d: (_ for _ in ()).throw(
+            _FakeNoValidCryptorErr("no valid cryptor")
+        )
+        self.assertIsNone(dec._process_packet(_FakePacket(b"cipher2")))
+        self.assertEqual(dec.opus_calls, 2)
+        self.assertEqual(dec._dave_drops, 2)
+        self.assertEqual(dec._dave_unencrypted_drops, 1)
+
+        # (e) Sesión no lista -> fail-closed
+        sess.ready = False
+        self.assertIsNone(dec._process_packet(_FakePacket(b"cipher3")))
+        self.assertEqual(dec.opus_calls, 2)
+        self.assertEqual(dec._dave_drops, 3)
+
+        # (f) SSRC sin mapear -> fail-closed
+        sess.ready = True
+        dec_unmapped = opus_mod.PacketDecoder(vc, ssrc=999)
+        self.assertIsNone(dec_unmapped._process_packet(_FakePacket(b"cipher4")))
+        self.assertEqual(dec_unmapped.opus_calls, 0)
+        self.assertEqual(dec_unmapped._dave_drops, 1)
+
+        # (g) state None -> fail-closed
+        vc_no_state = _FakeVC(ch, dave_conn=None)
+        dec_nostate = opus_mod.PacketDecoder(vc_no_state, ssrc=123)
+        self.assertIsNone(dec_nostate._process_packet(_FakePacket(b"cipher5")))
+        self.assertEqual(dec_nostate.opus_calls, 0)
+        self.assertEqual(dec_nostate._dave_drops, 1)
+
+        # (h) Protocolo 0 (sin E2EE) -> permitido
+        vc_proto0 = _FakeVC(ch, dave_conn=_FakeConnection(proto=0, can_encrypt=False, session=None))
+        dec_p0 = opus_mod.PacketDecoder(vc_proto0, ssrc=123)
+        self.assertIsNotNone(dec_p0._process_packet(_FakePacket(b"plain_p0")))
+        self.assertEqual(dec_p0.opus_calls, 1)
+
+    def test_p11_initialize_voice_recv_support_capability_states(self):
+        fake_discord_27 = types.SimpleNamespace(__version__="2.7.1")
+        opus_mod, fake_davey = _build_pr65_like_opus_module()
+        fake_vr_ok = types.SimpleNamespace(
+            __version__="0.5.4a182",
+            AudioSink=object,
+            VoiceData=object,
+            VoiceRecvClient=object,
+        )
+
+        # 1. Extensión ausente (simular módulo no importable)
+        with patch("utils.voice_session_manager.check_voice_recv_compatibility") as mock_chk:
+            mock_chk.return_value = types.SimpleNamespace(
+                available=False, compatible=False, reason="missing"
+            )
+            ok, cap, *_ = initialize_voice_recv_support(discord_mod=fake_discord_27)
+            self.assertFalse(ok)
+            self.assertEqual(cap, VoiceReceiveCapability.EXTENSION_MISSING)
+
+        # 2. Extensión incompatible
+        bad_opus = types.SimpleNamespace(PacketDecoder=type("PD", (), {}))
+        ok, cap, *_ = initialize_voice_recv_support(
+            voice_recv_mod=fake_vr_ok,
+            opus_mod=bad_opus,
+            discord_mod=fake_discord_27,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(cap, VoiceReceiveCapability.EXTENSION_INCOMPATIBLE)
+
+        # 3. Guard devuelve False -> HAS_VOICE_RECV False (GUARD_NOT_INSTALLED)
+        ok, cap, *_ = initialize_voice_recv_support(
+            voice_recv_mod=fake_vr_ok,
+            opus_mod=opus_mod,
+            discord_mod=fake_discord_27,
+            davey_mod=fake_davey,
+            guard_installer=lambda: False,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(cap, VoiceReceiveCapability.GUARD_NOT_INSTALLED)
+
+        # 4. Guard exitoso -> AVAILABLE
+        ok, cap, *_ = initialize_voice_recv_support(
+            voice_recv_mod=fake_vr_ok,
+            opus_mod=opus_mod,
+            discord_mod=fake_discord_27,
+            davey_mod=fake_davey,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(cap, VoiceReceiveCapability.AVAILABLE)
 
     def test_inspect_dave_state_redacts_privacy_code(self):
         g = _FakeGuild(1)
         ch = _FakeVoiceChannel(g, 10)
         vc = _FakeVC(
             ch,
-            dave_conn=_FakeConnection(proto=1, can_encrypt=True, session=_FakeDaveSession(ready=True, epoch=2)),
+            dave_conn=_FakeConnection(
+                proto=1, can_encrypt=True, session=_FakeDaveSession(ready=True, epoch=2)
+            ),
             privacy_code="TOP-SECRET-123456",
         )
         st = inspect_dave_state(vc)
@@ -272,17 +472,49 @@ class TestBlockADaveGuard(unittest.TestCase):
 
 
 class TestBlockAVoiceMatrix(unittest.IsolatedAsyncioTestCase):
+    async def test_p03_missing_or_broken_dave_transport_blocks_by_default(self):
+        g = _FakeGuild(5)
+        ch = _FakeVoiceChannel(g, 50)
+        vc_no_conn = _FakeVC(ch, dave_conn=None)
+        self.assertFalse(is_dave_ready(vc_no_conn))
+        with self.assertRaises(DaveNotReadyError):
+            await ensure_dave_ready_for_receive(vc_no_conn, timeout_s=0.04, poll_interval_s=0.01)
+
+        vc_broken = _FakeVC(ch, dave_conn=_FakeBrokenConnection())
+        self.assertFalse(is_dave_ready(vc_broken))
+        with self.assertRaises(DaveNotReadyError):
+            await ensure_dave_ready_for_receive(vc_broken, timeout_s=0.04, poll_interval_s=0.01)
+
+        # acquire_sink también bloquea por defecto si falta transporte DAVE
+        vc_cls = base_reg.FakeVoiceRecvClient
+        ch2 = _FakeVoiceChannel(g, 51, vc_factory=lambda c, cls=None: vc_cls(c, dave_ready=False))
+        vsm = VoiceSessionManager()
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", vc_cls
+        ):
+            vc2 = await vsm.ensure_voice_client(ch2, require_receive=True)
+            with self.assertRaises(DaveNotReadyError):
+                await vsm.acquire_sink(
+                    g.id, vc2, "voice_commands", DiscordAudioSink(allowed_users={1}), dave_ready_timeout_s=0.04
+                )
+        await vsm.aclose()
+
+    async def test_p03_voice_receiver_without_guild_id_fails_closed(self):
+        vc_no_guild = _FakeVC(None, dave_conn=_FakeConnection(1, True, _FakeDaveSession(True, 1)))
+        vr = VoiceReceiver(voice_client=vc_no_guild, guild_id=None)
+        with self.assertRaises(VoiceClientUnavailableError):
+            await vr.setup_receiver()
+        self.assertEqual(vc_no_guild.listen_calls, 0)
+
     async def test_ensure_dave_ready_wait_transition_and_block(self):
         g = _FakeGuild(10)
         ch = _FakeVoiceChannel(g, 100)
         conn = _FakeConnection(proto=1, can_encrypt=False, session=_FakeDaveSession(ready=False, epoch=0))
         vc = _FakeVC(ch, dave_conn=conn)
 
-        # No lista -> DaveNotReadyError
         with self.assertRaises(DaveNotReadyError):
             await ensure_dave_ready_for_receive(vc, timeout_s=0.08, poll_interval_s=0.02)
 
-        # Transición a lista durante espera -> OK
         async def _finish_handshake():
             await asyncio.sleep(0.05)
             conn.dave_session.ready = True
@@ -295,7 +527,6 @@ class TestBlockAVoiceMatrix(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(st.ready)
         self.assertTrue(is_dave_ready(vc))
 
-        # Pérdida de estado tras reconexión -> bloquea nuevamente
         conn.dave_session.ready = False
         self.assertFalse(is_dave_ready(vc))
         with self.assertRaises(DaveNotReadyError):
@@ -307,7 +538,6 @@ class TestBlockAVoiceMatrix(unittest.IsolatedAsyncioTestCase):
         ch = _FakeVoiceChannel(g, 200, vc_factory=lambda c, cls=None: std_vc_cls(c, supports_listen=False))
         vsm = VoiceSessionManager()
 
-        # Sin voice_recv (o incompatible): reproducción estándar funciona
         with patch("utils.voice_session_manager.HAS_VOICE_RECV", False), patch(
             "utils.voice_session_manager.VoiceRecvClientCls", None
         ):
@@ -318,14 +548,13 @@ class TestBlockAVoiceMatrix(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(vc.is_playing())
             vsm.release_playback(g.id, pb_tok, "music")
 
-            # /listen sin extensión -> VoiceReceiveUnavailableError controlado
             with self.assertRaises(VoiceReceiveUnavailableError):
                 await vsm.ensure_voice_client(ch, require_receive=True)
 
-            # /translate sin extensión -> VoiceReceiveUnavailableError controlado
             ts = TranslatorSession(g.id, _FakeBot([g]), session_manager=vsm)
             with self.assertRaises(VoiceReceiveUnavailableError):
                 await ts.start(ch, text_channel_id=999)
+        await vsm.aclose()
 
     async def test_acquire_sink_blocks_when_dave_not_ready_without_breaking_music(self):
         g = _FakeGuild(30)
@@ -333,9 +562,7 @@ class TestBlockAVoiceMatrix(unittest.IsolatedAsyncioTestCase):
         vc_cls = base_reg.FakeVoiceRecvClient
 
         def _factory(c, cls=None):
-            obj = vc_cls(c, hold_play=True)
-            obj._connection = conn
-            return obj
+            return vc_cls(c, hold_play=True, dave_conn=conn)
 
         ch = _FakeVoiceChannel(g, 300, vc_factory=_factory)
         vsm = VoiceSessionManager()
@@ -349,9 +576,9 @@ class TestBlockAVoiceMatrix(unittest.IsolatedAsyncioTestCase):
             sink = DiscordAudioSink(allowed_users={42})
             with self.assertRaises(DaveNotReadyError):
                 await vsm.acquire_sink(g.id, vc, "voice_commands", sink, dave_ready_timeout_s=0.05)
-            # La música sigue activa tras el bloqueo fail-closed de DAVE
             self.assertTrue(vc.is_playing())
             vsm.release_playback(g.id, pb_tok, "music")
+        await vsm.aclose()
 
     async def test_listen_and_revoke_while_music_plays(self):
         g = _FakeGuild(40)
@@ -359,9 +586,7 @@ class TestBlockAVoiceMatrix(unittest.IsolatedAsyncioTestCase):
         vc_cls = base_reg.FakeVoiceRecvClient
 
         def _factory(c, cls=None):
-            obj = vc_cls(c, hold_play=True)
-            obj._connection = conn
-            return obj
+            return vc_cls(c, hold_play=True, dave_conn=conn)
 
         ch = _FakeVoiceChannel(g, 400, vc_factory=_factory)
         vsm = VoiceSessionManager()
@@ -379,6 +604,327 @@ class TestBlockAVoiceMatrix(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(vc.is_playing())
             self.assertFalse(vc.is_listening())
             vsm.release_playback(g.id, pb_tok, "music")
+        await vsm.aclose()
+
+
+class TestBlockAListenRacesAndConcurrency(unittest.IsolatedAsyncioTestCase):
+    def _build_player(self, user_ids=(7, 8)):
+        g = _FakeGuild(500, "RaceGuild")
+        ch = _FakeVoiceChannel(
+            g, 5000, "VC-Race", vc_factory=lambda c, cls=None: base_reg.FakeVoiceRecvClient(c, hold_play=True)
+        )
+        for uid in user_ids:
+            g._members[uid] = _FakeMember(uid, ch)
+        bot = _FakeBot([g])
+        vsm = VoiceSessionManager()
+        mp = MusicPlayer(bot, session_manager=vsm)
+        return mp, vsm, g, ch
+
+    async def test_p02_stop_listen_during_dave_wait_prevents_activation(self):
+        mp, vsm, g, ch = self._build_player((7,))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        orig_acquire = vsm.acquire_sink
+
+        async def _gated_acquire(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await orig_acquire(*args, **kwargs)
+
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(vsm, "acquire_sink", side_effect=_gated_acquire), patch.object(
+            MusicPlayer, "_voice_command_loop", return_value=None
+        ):
+            start_task = asyncio.create_task(mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch))
+            await entered.wait()
+
+            stop_msg = await mp.stop_voice_command_mode(guild_id=g.id, user_id=7)
+            self.assertIn("desactivado", stop_msg)
+
+            release.set()
+            start_msg = await start_task
+            self.assertIn("cancelada", start_msg)
+            self.assertFalse(mp.voice_command_mode.get(g.id, {}).get(7, False))
+            self.assertNotIn(g.id, mp.voice_receivers)
+            self.assertIsNone(vsm.get_active_owner(g.id))
+        await vsm.aclose()
+
+    async def test_p02_stop_listen_during_join_prevents_receiver_creation(self):
+        mp, vsm, g, ch = self._build_player((7,))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        orig_join = mp.join_voice_channel
+        acquire_called = False
+
+        async def _gated_join(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await orig_join(*args, **kwargs)
+
+        orig_acquire = vsm.acquire_sink
+
+        async def _spy_acquire(*args, **kwargs):
+            nonlocal acquire_called
+            acquire_called = True
+            return await orig_acquire(*args, **kwargs)
+
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(mp, "join_voice_channel", side_effect=_gated_join), patch.object(
+            vsm, "acquire_sink", side_effect=_spy_acquire
+        ), patch.object(MusicPlayer, "_voice_command_loop", return_value=None):
+            t = asyncio.create_task(mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch))
+            await entered.wait()
+            stop_msg = await mp.stop_voice_command_mode(guild_id=g.id, user_id=7)
+            self.assertIn("desactivado", stop_msg)
+            release.set()
+            res = await t
+            self.assertIn("cancelada", res)
+            self.assertFalse(acquire_called)
+            self.assertNotIn(g.id, mp.voice_receivers)
+        await vsm.aclose()
+
+    async def test_p02_stale_request_does_not_corrupt_new_session(self):
+        mp, vsm, g, ch = self._build_player((7,))
+        first_entered = asyncio.Event()
+        first_release = asyncio.Event()
+        orig_join = mp.join_voice_channel
+        calls = 0
+
+        async def _gated_first_join(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_entered.set()
+                await first_release.wait()
+            return await orig_join(*args, **kwargs)
+
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(mp, "join_voice_channel", side_effect=_gated_first_join), patch.object(
+            MusicPlayer, "_voice_command_loop", return_value=None
+        ):
+            t1 = asyncio.create_task(mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch))
+            await first_entered.wait()
+            await mp.stop_voice_command_mode(guild_id=g.id, user_id=7)
+
+            # Nueva sesión legítima gen=3
+            r2 = await mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch)
+            self.assertIn("activado", r2)
+            gen_new = mp._listen_gen[(g.id, 7)]
+
+            # Liberar la solicitud antigua gen=1 -> NO debe afectar gen=3
+            first_release.set()
+            r1 = await t1
+            self.assertIn("cancelada", r1)
+            self.assertEqual(mp._listen_gen[(g.id, 7)], gen_new)
+            self.assertTrue(mp.voice_command_mode[g.id][7])
+            self.assertIn(g.id, mp.voice_receivers)
+
+            await mp.stop_voice_command_mode(guild_id=g.id, user_id=7)
+        await vsm.aclose()
+
+    async def test_p02_disconnect_revoke_and_cleanup_invalidate_pending(self):
+        # (a) Desconexión / reemplazo VC durante handshake
+        mp, vsm, g, ch = self._build_player((7,))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        orig_acquire = vsm.acquire_sink
+
+        async def _gated_acquire(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await orig_acquire(*args, **kwargs)
+
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(vsm, "acquire_sink", side_effect=_gated_acquire), patch.object(
+            MusicPlayer, "_voice_command_loop", return_value=None
+        ):
+            t = asyncio.create_task(mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch))
+            await entered.wait()
+            mp._on_vc_lifecycle_change(g.id, physically_disconnected=True)
+            release.set()
+            res = await t
+            self.assertIn("cancelada", res)
+            self.assertFalse(mp.voice_command_mode.get(g.id, {}).get(7, False))
+        await vsm.aclose()
+
+        # (b) Revocación de sink (/translate) durante handshake
+        mp2, vsm2, g2, ch2 = self._build_player((7,))
+        entered2 = asyncio.Event()
+        release2 = asyncio.Event()
+        orig_acquire2 = vsm2.acquire_sink
+
+        async def _gated_acquire2(*args, **kwargs):
+            entered2.set()
+            await release2.wait()
+            return await orig_acquire2(*args, **kwargs)
+
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(vsm2, "acquire_sink", side_effect=_gated_acquire2), patch.object(
+            MusicPlayer, "_voice_command_loop", return_value=None
+        ):
+            t2 = asyncio.create_task(mp2.start_voice_command_mode(7, guild_id=g2.id, voice_channel=ch2))
+            await entered2.wait()
+            mp2._on_voice_sink_revoked(g2.id)
+            release2.set()
+            res2 = await t2
+            self.assertIn("cancelada", res2)
+            self.assertFalse(mp2.voice_command_mode.get(g2.id, {}).get(7, False))
+        await vsm2.aclose()
+
+        # (c) MusicPlayer.cleanup() durante handshake
+        mp3, vsm3, g3, ch3 = self._build_player((7,))
+        entered3 = asyncio.Event()
+        release3 = asyncio.Event()
+        orig_join3 = mp3.join_voice_channel
+
+        async def _gated_join3(*args, **kwargs):
+            entered3.set()
+            await release3.wait()
+            return await orig_join3(*args, **kwargs)
+
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(mp3, "join_voice_channel", side_effect=_gated_join3), patch.object(
+            MusicPlayer, "_voice_command_loop", return_value=None
+        ):
+            t3 = asyncio.create_task(mp3.start_voice_command_mode(7, guild_id=g3.id, voice_channel=ch3))
+            await entered3.wait()
+            await mp3.cleanup()
+            release3.set()
+            res3 = await t3
+            self.assertIn("cancelada", res3)
+            self.assertFalse(mp3.voice_command_mode.get(g3.id, {}).get(7, False))
+        await vsm3.aclose()
+
+    async def test_p02_stop_u1_preserves_u2_and_music(self):
+        mp, vsm, g, ch = self._build_player((7, 8))
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(MusicPlayer, "_voice_command_loop", return_value=None):
+            await mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch)
+            await mp.start_voice_command_mode(8, guild_id=g.id, voice_channel=ch)
+            pb = await vsm.acquire_music_playback(g.id, expected_vc=mp.voice_clients[g.id])
+            mp.voice_clients[g.id].play(object())
+
+            await mp.stop_voice_command_mode(guild_id=g.id, user_id=7)
+            self.assertFalse(mp.voice_command_mode[g.id][7])
+            self.assertTrue(mp.voice_command_mode[g.id][8])
+            self.assertIn(g.id, mp.voice_receivers)
+            self.assertTrue(mp.voice_clients[g.id].is_playing())
+            self.assertEqual(mp.voice_receivers[g.id]._sink.get_allowed_users(), {8})
+
+            vsm.release_playback(g.id, pb, "music")
+            await mp.stop_voice_command_mode(guild_id=g.id, user_id=8)
+        await vsm.aclose()
+
+    async def test_p12_concurrent_listen_two_users_single_acquire_no_partial_sink(self):
+        mp, vsm, g, ch = self._build_player((7, 8))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        orig_acquire = vsm.acquire_sink
+        acquire_count = 0
+
+        async def _gated_acquire(*args, **kwargs):
+            nonlocal acquire_count
+            acquire_count += 1
+            entered.set()
+            await release.wait()
+            return await orig_acquire(*args, **kwargs)
+
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(vsm, "acquire_sink", side_effect=_gated_acquire), patch.object(
+            MusicPlayer, "_voice_command_loop", return_value=None
+        ):
+            t1 = asyncio.create_task(mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch))
+            await entered.wait()
+            # Mientras u1 espera acquire_sink, ningún receptor parcial está publicado
+            self.assertNotIn(g.id, mp.voice_receivers)
+
+            t2 = asyncio.create_task(mp.start_voice_command_mode(8, guild_id=g.id, voice_channel=ch))
+            await asyncio.sleep(0)
+            self.assertNotIn(g.id, mp.voice_receivers)
+
+            release.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+            self.assertIn("activado", r1)
+            self.assertIn("activado", r2)
+            self.assertEqual(acquire_count, 1)
+            self.assertEqual(mp.voice_receivers[g.id]._sink.get_allowed_users(), {7, 8})
+
+            await mp.stop_voice_command_mode(guild_id=g.id)
+        await vsm.aclose()
+
+    async def test_p12_concurrent_listen_same_user_invalidates_older(self):
+        mp, vsm, g, ch = self._build_player((7,))
+        first_entered = asyncio.Event()
+        first_release = asyncio.Event()
+        orig_join = mp.join_voice_channel
+        n = 0
+
+        async def _gated_first(*args, **kwargs):
+            nonlocal n
+            n += 1
+            if n == 1:
+                first_entered.set()
+                await first_release.wait()
+            return await orig_join(*args, **kwargs)
+
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(mp, "join_voice_channel", side_effect=_gated_first), patch.object(
+            MusicPlayer, "_voice_command_loop", return_value=None
+        ):
+            t1 = asyncio.create_task(mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch))
+            await first_entered.wait()
+            r2 = await mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch)
+            self.assertIn("activado", r2)
+            first_release.set()
+            r1 = await t1
+            self.assertIn("cancelada", r1)
+            self.assertTrue(mp.voice_command_mode[g.id][7])
+            await mp.stop_voice_command_mode(guild_id=g.id, user_id=7)
+        await vsm.aclose()
+
+    async def test_p12_u1_failure_or_cancel_does_not_block_u2(self):
+        mp, vsm, g, ch = self._build_player((7, 8))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        orig_acquire = vsm.acquire_sink
+        calls = 0
+
+        async def _fail_first(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                await release.wait()
+                raise DaveNotReadyError("handshake failed")
+            return await orig_acquire(*args, **kwargs)
+
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(vsm, "acquire_sink", side_effect=_fail_first), patch.object(
+            MusicPlayer, "_voice_command_loop", return_value=None
+        ):
+            t1 = asyncio.create_task(mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch))
+            await entered.wait()
+            t2 = asyncio.create_task(mp.start_voice_command_mode(8, guild_id=g.id, voice_channel=ch))
+            await asyncio.sleep(0)
+            release.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+            self.assertIn("handshake failed", r1)
+            self.assertIn("activado", r2)
+            self.assertFalse(mp.voice_command_mode.get(g.id, {}).get(7, False))
+            self.assertTrue(mp.voice_command_mode[g.id][8])
+            self.assertEqual(mp.voice_receivers[g.id]._sink.get_allowed_users(), {8})
+            await mp.stop_voice_command_mode(guild_id=g.id, user_id=8)
+        await vsm.aclose()
 
 
 class TestBlockAMultiGuildIsolation(unittest.IsolatedAsyncioTestCase):
@@ -391,7 +937,6 @@ class TestBlockAMultiGuildIsolation(unittest.IsolatedAsyncioTestCase):
         chb = _FakeVoiceChannel(
             gb, 2220, "VC-B", vc_factory=lambda c, cls=None: base_reg.FakeVoiceRecvClient(c, hold_play=True)
         )
-        # Usuario pertenece a ambos servidores (GuildA está primero en bot.guilds!)
         ga._members[user_id] = _FakeMember(user_id, cha)
         gb._members[user_id] = _FakeMember(user_id, chb)
         bot = _FakeBot([ga, gb])
@@ -443,7 +988,6 @@ class TestBlockAMultiGuildIsolation(unittest.IsolatedAsyncioTestCase):
         ), patch.object(MusicPlayer, "_voice_command_loop", return_value=None):
             await mp.start_voice_command_mode(uid, guild_id=ga.id, voice_channel=cha)
             await mp.start_voice_command_mode(uid, guild_id=gb.id, voice_channel=chb)
-            # Simular música activa en Guild A
             pb_a = await vsm.acquire_music_playback(ga.id, expected_vc=mp.voice_clients[ga.id])
             mp.voice_clients[ga.id].play(object())
 
