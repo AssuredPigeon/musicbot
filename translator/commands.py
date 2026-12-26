@@ -15,6 +15,7 @@
 #   /translate glossary remove   - Eliminar correccion
 #   /translate glossary list     - Ver tu glosario
 
+import asyncio
 import logging
 import discord
 from discord.ext import commands
@@ -63,64 +64,123 @@ class TranslatorCog(commands.Cog, name="Translator"):
 
     @translate_group.command(name="join", description="Inicia la traduccion en tu canal de voz")
     async def translate_join(self, interaction: discord.Interaction):
-        if not interaction.user.voice:
+        if not interaction.user.voice or not interaction.user.voice.channel:
             await interaction.response.send_message(
                 "Necesitas estar en un canal de voz primero.", ephemeral=True
             )
             return
 
-        await interaction.response.defer(thinking=True)
-
         guild_id = interaction.guild_id
-        session = await manager.get_or_create_session(guild_id, self.bot)
-
-        settings = await get_user_settings(interaction.user.id)
-        target_lang = settings.get("target_lang", "es")
-
-        try:
-            await session.start(
-                voice_channel=interaction.user.voice.channel,
-                text_channel_id=interaction.channel_id,
+        if guild_id is None:
+            await interaction.response.send_message(
+                "Este comando solo funciona dentro de un servidor.", ephemeral=True
             )
-        except (
-            VoiceReceiveUnavailableError,
-            VoiceClientUpgradeBlockedError,
-            VoiceClientUnavailableError,
-            DaveNotReadyError,
-            SinkAcquisitionCancelledError,
-        ) as e:
-            await interaction.followup.send(f"❌ {e}", ephemeral=True)
             return
 
-        session.add_user(interaction.user.id)
+        voice_channel = interaction.user.voice.channel
+        vc_guild = getattr(voice_channel, "guild", None)
+        if vc_guild is not None and vc_guild.id != guild_id:
+            await interaction.response.send_message(
+                "Tu canal de voz no pertenece a este servidor.", ephemeral=True
+            )
+            return
 
-        lang_name = get_lang_name(target_lang)
-        await interaction.followup.send(
-            f"Escuchando y traduciendo a **{lang_name}**.\n"
-            f"Habla normalmente — detecto el idioma automaticamente.\n"
-            f"Usa `/translate leave` para salir."
+        ticket = manager.begin_translate_join_request(
+            guild_id, interaction.user.id, voice_channel.id
         )
+        cancelled_msg = "Solicitud de traduccion cancelada antes de activarse."
+        try:
+            await interaction.response.defer(thinking=True)
+            if not manager.is_translate_join_valid(ticket):
+                await interaction.followup.send(cancelled_msg, ephemeral=True)
+                return
+
+            session = await manager.get_or_create_session(guild_id, self.bot)
+            if not manager.is_translate_join_valid(ticket):
+                await interaction.followup.send(cancelled_msg, ephemeral=True)
+                return
+
+            settings = await get_user_settings(interaction.user.id)
+            if not manager.is_translate_join_valid(ticket):
+                await interaction.followup.send(cancelled_msg, ephemeral=True)
+                return
+
+            cur_voice = getattr(interaction.user, "voice", None)
+            cur_ch = getattr(cur_voice, "channel", None) if cur_voice is not None else None
+            if cur_ch is None or getattr(cur_ch, "id", None) != voice_channel.id:
+                await interaction.followup.send(cancelled_msg, ephemeral=True)
+                return
+
+            target_lang = settings.get("target_lang", "es")
+            try:
+                await session.start(
+                    voice_channel=voice_channel,
+                    text_channel_id=interaction.channel_id,
+                    join_ticket=ticket,
+                    user_id=interaction.user.id,
+                )
+            except SinkAcquisitionCancelledError:
+                await interaction.followup.send(cancelled_msg, ephemeral=True)
+                return
+            except (
+                VoiceReceiveUnavailableError,
+                VoiceClientUpgradeBlockedError,
+                VoiceClientUnavailableError,
+                DaveNotReadyError,
+            ) as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
+                return
+
+            lang_name = get_lang_name(target_lang)
+            await interaction.followup.send(
+                f"Escuchando y traduciendo a **{lang_name}**.\n"
+                f"Habla normalmente — detecto el idioma automaticamente.\n"
+                f"Usa `/translate leave` para salir."
+            )
+        finally:
+            manager.release_pending_translate_join(ticket)
 
     # ── /translate leave ──────────────────────────────────────
 
     @translate_group.command(name="leave", description="Desactiva la traduccion en tiempo real")
     async def translate_leave(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
         guild_id = interaction.guild_id
-        session = await manager.get_session(guild_id)
+        user_id = interaction.user.id
+        had_session, stop_gen = manager.mark_translate_leave_request(guild_id, user_id)
+        cleanup_done = False
+        try:
+            await interaction.response.defer(thinking=True)
+            if not had_session:
+                cleanup_done = True
+                await interaction.followup.send(
+                    "No hay ninguna sesion de traduccion activa.", ephemeral=True
+                )
+                return
 
-        if not session or not session.is_active:
-            await interaction.followup.send("No hay ninguna sesion de traduccion activa.", ephemeral=True)
-            return
-
-        session.remove_user(interaction.user.id)
-
-        # Si no quedan usuarios activos, terminar la sesion completamente
-        if not session._active_users:
-            await manager.destroy_session(guild_id)
-            await interaction.followup.send("Sesion de traduccion finalizada.")
-        else:
-            await interaction.followup.send("Dejaste el modo de traduccion.")
+            destroyed = await manager.finalize_translate_leave(
+                guild_id, user_id, stop_gen=stop_gen
+            )
+            cleanup_done = True
+            if destroyed:
+                await interaction.followup.send("Sesion de traduccion finalizada.")
+            else:
+                await interaction.followup.send("Dejaste el modo de traduccion.")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("Error en /translate leave (guild=%s): %s", guild_id, e)
+            if interaction.response.is_done():
+                try:
+                    await interaction.followup.send(
+                        "Ocurrio un error al salir de la traduccion.", ephemeral=True
+                    )
+                except Exception:
+                    pass
+        finally:
+            if had_session and not cleanup_done:
+                await asyncio.shield(
+                    manager.finalize_translate_leave(guild_id, user_id, stop_gen=stop_gen)
+                )
 
     # ── /translate lang ───────────────────────────────────────
 

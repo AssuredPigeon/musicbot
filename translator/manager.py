@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import logging
 import os
 import threading
@@ -55,6 +56,10 @@ class TranslatorSession:
         self._listening_active: bool = False
         self._revoked: bool = False
         self._start_gen: int = 0
+        self._stop_epoch: int = 0
+        self._start_op_counter: int = 0
+        self._active_op_id: int | None = None
+        self._start_lock: asyncio.Lock = asyncio.Lock()
         self._active_users: set[int] = set()
         self._processing: set[int] = set()
         self._speech_tasks: set[asyncio.Task[Any]] = set()
@@ -135,82 +140,153 @@ class TranslatorSession:
 
     # ── Inicio y fin de sesion ────────────────────────────────
 
-    async def start(self, voice_channel: discord.VoiceChannel, text_channel_id: int):
-        """Une o reutiliza el VoiceRecvClient del guild e instala el TranslatorAudioSink."""
-        music_player = self._get_music_player()
-        self._start_gen += 1
-        req_gen = self._start_gen
-        self._revoked = False
-        self._listening_active = False
+    def _can_reuse_active_sink(self, voice_channel: Any) -> bool:
+        if not self.is_active:
+            return False
+        vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
+        if vc is None or not bool(vc.is_connected()):
+            return False
+        vc_ch = getattr(vc, "channel", None)
+        ch_id = getattr(voice_channel, "id", None)
+        if vc_ch is not None and ch_id is not None and getattr(vc_ch, "id", None) != ch_id:
+            return False
+        return (
+            self._vsm.get_active_owner(self.guild_id) == "translator"
+            and self._vsm.get_active_token(self.guild_id) == self._session_token
+        )
 
-        def _is_start_valid() -> bool:
-            return (not self._revoked) and (self._start_gen == req_gen)
+    async def start(
+        self,
+        voice_channel: discord.VoiceChannel,
+        text_channel_id: int,
+        *,
+        join_ticket: TranslateJoinTicket | None = None,
+        user_id: int | None = None,
+    ):
+        """Une o reutiliza el VoiceRecvClient del guild e instala el TranslatorAudioSink.
+
+        Protege publicación y rollback por (op_id, _stop_epoch, join_ticket) para
+        que una solicitud cancelada/fallida jamás borre el estado de otra más nueva (P1.5).
+        """
+        if join_ticket is not None and not is_translate_join_valid(join_ticket):
+            raise SinkAcquisitionCancelledError(
+                "Solicitud de traducción cancelada antes de iniciar."
+            )
+
+        music_player = self._get_music_player()
+        base_stop_epoch = self._stop_epoch
+        self._start_op_counter += 1
+        op_id = self._start_op_counter
+
+        def _is_req_valid() -> bool:
+            return (self._stop_epoch == base_stop_epoch) and (
+                join_ticket is None or is_translate_join_valid(join_ticket)
+            )
+
+        # Camino rápido: reutilizar sink activo en el mismo canal sin interrumpir otros usuarios
+        if self._can_reuse_active_sink(voice_channel):
+            if not _is_req_valid():
+                raise SinkAcquisitionCancelledError(
+                    "Sesión de traducción cancelada antes de activarse."
+                )
+            if user_id is not None:
+                self.add_user(user_id)
+            release_pending_translate_join(join_ticket)
+            return
 
         candidate_vc = await self._vsm.ensure_voice_client(
             voice_channel,
             require_receive=True,
             is_music_active_cb=music_player.is_music_active if music_player else None,
         )
-        if not _is_start_valid():
+        if not _is_req_valid():
             raise SinkAcquisitionCancelledError(
                 "Sesión de traducción cancelada antes de activarse."
             )
 
-        self.voice_client = candidate_vc
+        async with self._start_lock:
+            if not _is_req_valid():
+                raise SinkAcquisitionCancelledError(
+                    "Sesión de traducción cancelada antes de activarse."
+                )
 
-        # Limpiar sink previo propio si existiera antes de adquirir el nuevo token
-        if self._session_token is not None:
-            self._vsm.release_sink(self.guild_id, self._session_token, self.voice_client)
-            self._session_token = None
+            # Re-check bajo lock: si otra solicitud concurrente ya activó el sink, reutilizarlo
+            if self._can_reuse_active_sink(voice_channel):
+                if user_id is not None:
+                    self.add_user(user_id)
+                release_pending_translate_join(join_ticket)
+                return
 
-        self.sink = None
-        loop = asyncio.get_running_loop()
-        candidate_sink = TranslatorAudioSink(
-            on_speech=self._on_speech,
-            active_users=set(self._active_users),
-            loop=loop,
-        )
-        try:
-            token = await self._vsm.acquire_sink(
-                guild_id=self.guild_id,
-                voice_client=self.voice_client,
-                owner_mode="translator",
-                sink=candidate_sink,
-                on_revoked=self._handle_sink_revoked,
-                is_request_valid=_is_start_valid,
+            loop = asyncio.get_running_loop()
+            candidate_sink = TranslatorAudioSink(
+                on_speech=self._on_speech,
+                active_users=set(self._active_users),
+                loop=loop,
             )
-        except Exception:
-            self._listening_active = False
-            self._session_token = None
-            self.sink = None
-            candidate_sink.cleanup()
-            raise
+            acquired_token: int | None = None
+            try:
+                acquired_token = await self._vsm.acquire_sink(
+                    guild_id=self.guild_id,
+                    voice_client=candidate_vc,
+                    owner_mode="translator",
+                    sink=candidate_sink,
+                    on_revoked=self._handle_sink_revoked,
+                    is_request_valid=_is_req_valid,
+                )
+            except BaseException:
+                # Limpiar exclusivamente los recursos locales de esta solicitud (P1.5)
+                if acquired_token is not None and acquired_token != self._session_token:
+                    try:
+                        self._vsm.release_sink(self.guild_id, acquired_token, candidate_vc)
+                    except Exception:
+                        pass
+                candidate_sink.cleanup()
+                if self._active_op_id == op_id:
+                    self._listening_active = False
+                    self._session_token = None
+                    self.sink = None
+                    self._active_op_id = None
+                raise
 
-        if not _is_start_valid():
-            self._vsm.release_sink(self.guild_id, token, self.voice_client)
-            self._listening_active = False
-            self._session_token = None
-            self.sink = None
-            candidate_sink.cleanup()
-            raise SinkAcquisitionCancelledError(
-                "Sesión de traducción cancelada antes de activarse."
-            )
+            if not _is_req_valid():
+                if acquired_token != self._session_token:
+                    try:
+                        self._vsm.release_sink(self.guild_id, acquired_token, candidate_vc)
+                    except Exception:
+                        pass
+                candidate_sink.cleanup()
+                raise SinkAcquisitionCancelledError(
+                    "Sesión de traducción cancelada antes de activarse."
+                )
 
-        self._text_channel_id = text_channel_id
-        self.sink = candidate_sink
-        self._session_token = token
-        self._listening_active = True
+            # Compromiso atómico (sin awaits intermedios)
+            prev_token = self._session_token
+            if prev_token is not None and prev_token != acquired_token:
+                self._vsm.release_sink(self.guild_id, prev_token, self.voice_client)
 
-        if self._tts_task is None or self._tts_task.done():
-            self._tts_task = asyncio.create_task(self._tts_player_loop())
+            self._revoked = False
+            self.voice_client = candidate_vc
+            self._text_channel_id = text_channel_id
+            self.sink = candidate_sink
+            self._session_token = acquired_token
+            self._active_op_id = op_id
+            self._listening_active = True
+            if user_id is not None:
+                self.add_user(user_id)
+            release_pending_translate_join(join_ticket)
+
+            if self._tts_task is None or self._tts_task.done():
+                self._tts_task = asyncio.create_task(self._tts_player_loop())
 
         logger.info(f"[Guild {self.guild_id}] Sesion de traduccion iniciada en {voice_channel.name}")
 
     def _handle_sink_revoked(self):
         """Llamado por VoiceSessionManager si /listen toma el control del sink."""
         self._start_gen += 1
+        self._stop_epoch += 1
         self._revoked = True
         self._listening_active = False
+        self._active_op_id = None
         self._session_token = None
         if self.sink:
             self.sink.cleanup()
@@ -221,8 +297,10 @@ class TranslatorSession:
     async def stop(self):
         """Detiene la sesion de traduccion sin interrumpir música si sigue activa."""
         self._start_gen += 1
+        self._stop_epoch += 1
         self._revoked = True
         self._listening_active = False
+        self._active_op_id = None
 
         for stask in list(self._speech_tasks):
             if not stask.done():
@@ -582,7 +660,105 @@ class TranslatorSession:
 # Registry global de sesiones (una por guild)
 # ──────────────────────────────────────────────────────────────
 
+@dataclass
+class TranslateJoinTicket:
+    guild_id: int
+    user_id: int
+    req_id: int
+    channel_id: int
+    base_gen: int
+    cancelled: bool = False
+
+
 _sessions: dict[int, TranslatorSession] = {}
+_translate_req_counter: int = 0
+_translate_user_gen: dict[tuple[int, int], int] = {}
+_pending_translate_joins: dict[tuple[int, int], TranslateJoinTicket] = {}
+
+
+def begin_translate_join_request(
+    guild_id: int, user_id: int, channel_id: int
+) -> TranslateJoinTicket:
+    """Registra síncronamente un ticket /translate join antes de defer() (P0.7)."""
+    global _translate_req_counter
+    key = (guild_id, user_id)
+    prev = _pending_translate_joins.get(key)
+    if prev is not None:
+        prev.cancelled = True
+    _translate_req_counter += 1
+    ticket = TranslateJoinTicket(
+        guild_id=guild_id,
+        user_id=user_id,
+        req_id=_translate_req_counter,
+        channel_id=channel_id,
+        base_gen=_translate_user_gen.get(key, 0),
+    )
+    _pending_translate_joins[key] = ticket
+    return ticket
+
+
+def is_translate_join_valid(ticket: TranslateJoinTicket | None) -> bool:
+    if ticket is None or ticket.cancelled:
+        return False
+    key = (ticket.guild_id, ticket.user_id)
+    return (
+        _pending_translate_joins.get(key) is ticket
+        and _translate_user_gen.get(key, 0) == ticket.base_gen
+    )
+
+
+def release_pending_translate_join(ticket: TranslateJoinTicket | None) -> None:
+    if ticket is None:
+        return
+    key = (ticket.guild_id, ticket.user_id)
+    if _pending_translate_joins.get(key) is ticket:
+        _pending_translate_joins.pop(key, None)
+
+
+def has_pending_translate_joins(guild_id: int) -> bool:
+    return any(
+        (not t.cancelled) and gid == guild_id
+        for (gid, _uid), t in _pending_translate_joins.items()
+    )
+
+
+def _cancel_guild_pending_joins(guild_id: int) -> None:
+    for key in [k for k in _pending_translate_joins.keys() if k[0] == guild_id]:
+        t = _pending_translate_joins.pop(key, None)
+        if t is not None:
+            t.cancelled = True
+
+
+def mark_translate_leave_request(guild_id: int, user_id: int) -> tuple[bool, int]:
+    """Invalida síncronamente tickets pendientes y revoca usuario en el sink antes de defer()."""
+    key = (guild_id, user_id)
+    prev = _pending_translate_joins.pop(key, None)
+    was_pending = prev is not None
+    if prev is not None:
+        prev.cancelled = True
+    stop_gen = _translate_user_gen.get(key, 0) + 1
+    _translate_user_gen[key] = stop_gen
+
+    was_active_user = False
+    session = _sessions.get(guild_id)
+    if session is not None:
+        was_active_user = user_id in session._active_users
+        session.remove_user(user_id)
+    return (was_pending or was_active_user), stop_gen
+
+
+async def finalize_translate_leave(guild_id: int, user_id: int, *, stop_gen: int) -> bool:
+    """Destruye la sesión solo si no quedan usuarios ni joins pendientes y nadie re-ingresó."""
+    key = (guild_id, user_id)
+    if _translate_user_gen.get(key, 0) > stop_gen:
+        return False
+    session = _sessions.get(guild_id)
+    if session is None:
+        return False
+    if session._active_users or has_pending_translate_joins(guild_id):
+        return False
+    await destroy_session(guild_id)
+    return True
 
 
 async def get_or_create_session(guild_id: int, bot: discord.Client) -> TranslatorSession:
@@ -597,6 +773,7 @@ async def get_session(guild_id: int) -> TranslatorSession | None:
 
 
 async def destroy_session(guild_id: int):
+    _cancel_guild_pending_joins(guild_id)
     session = _sessions.pop(guild_id, None)
     if session:
         await session.stop()
@@ -604,6 +781,10 @@ async def destroy_session(guild_id: int):
 
 async def close_all_sessions() -> None:
     """Detiene y limpia todas las sesiones activas de traducción antes de cerrar el bot."""
+    for key in list(_pending_translate_joins.keys()):
+        t = _pending_translate_joins.pop(key, None)
+        if t is not None:
+            t.cancelled = True
     gids = list(_sessions.keys())
     for gid in gids:
         session = _sessions.pop(gid, None)
