@@ -192,18 +192,12 @@ async def listen(ctx):
             await ctx.send("Tu canal de voz no pertenece a este servidor.")
             return
 
-        # Unirse al canal si no lo está ya
-        if not music_player.is_connected(guild_id):
-            await music_player.join_voice_channel(voice_channel, require_receive=True)
-
-        # Guardar el canal de texto donde se activó la escucha (para responder aquí)
-        music_player.set_voice_text_channel(guild_id, ctx.channel.id)
-
-        # Activar modo escucha propagando guild_id explícito
+        # Activar modo escucha centralizando conexión y canal de texto en MusicPlayer (P0.4)
         response = await music_player.start_voice_command_mode(
             ctx.author.id,
             guild_id=guild_id,
             voice_channel=voice_channel,
+            text_channel_id=ctx.channel.id,
         )
         if response and not response.startswith("No") and not response.startswith("❌"):
             await ctx.send(response)
@@ -384,21 +378,26 @@ async def slash_listen(interaction: discord.Interaction):
         if vc_guild is not None and vc_guild.id != guild_id:
             await interaction.response.send_message("Tu canal de voz no pertenece a este servidor.", ephemeral=True)
             return
-        await interaction.response.defer(thinking=True)
-
-        # Unirse al canal si no lo está ya
-        if not music_player.is_connected(guild_id):
-            await music_player.join_voice_channel(voice_channel, require_receive=True)
-
-        # Guardar el canal de texto donde se activó la escucha (para responder aquí)
-        music_player.set_voice_text_channel(guild_id, interaction.channel_id)
-
-        # Activar modo escucha propagando guild_id explícito
-        response = await music_player.start_voice_command_mode(
+        ticket = music_player.begin_listen_request(
             interaction.user.id,
             guild_id=guild_id,
             voice_channel=voice_channel,
         )
+        if isinstance(ticket, str):
+            await interaction.response.send_message(ticket, ephemeral=True)
+            return
+
+        try:
+            await interaction.response.defer(thinking=True)
+            response = await music_player.start_voice_command_mode(
+                interaction.user.id,
+                guild_id=guild_id,
+                voice_channel=voice_channel,
+                text_channel_id=interaction.channel_id,
+                request_ticket=ticket,
+            )
+        finally:
+            music_player.release_pending_listen_request(ticket)
         if response and not response.startswith("No") and not response.startswith("❌"):
             await interaction.followup.send(response)
         else:
@@ -411,10 +410,16 @@ async def slash_listen(interaction: discord.Interaction):
 async def slash_stop_listen(interaction: discord.Interaction):
     """Comando slash para detener escucha de voz"""
     try:
+        had_session, stop_gens = music_player.mark_stop_listen_request(
+            guild_id=interaction.guild_id,
+            user_id=interaction.user.id,
+        )
         await interaction.response.defer(thinking=True)
         response = await music_player.stop_voice_command_mode(
             guild_id=interaction.guild_id,
             user_id=interaction.user.id,
+            pre_invalidated=had_session,
+            stop_gens=stop_gens,
         )
         await interaction.followup.send(response)
     except Exception as e:

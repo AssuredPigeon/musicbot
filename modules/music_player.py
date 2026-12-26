@@ -31,6 +31,7 @@ from utils.stt_queue import stt_queue_manager
 from utils.voice_session_manager import (
     PlaybackPreemptionTimeoutError,
     PlaybackStateInconsistencyError,
+    SinkAcquisitionCancelledError,
     VoiceClientUnavailableError,
     VoiceClientUpgradeBlockedError,
     VoiceReceiveUnavailableError,
@@ -50,6 +51,16 @@ class MusicOpToken:
     guild_id: int
     gen: int
     song_token: int
+
+
+@dataclass
+class ListenRequestTicket:
+    guild_id: int
+    user_id: int
+    req_id: int
+    channel_id: int
+    base_gen: int
+    cancelled: bool = False
 
 
 class MusicPlayer:
@@ -76,8 +87,9 @@ class MusicPlayer:
         self._play_next_tasks: dict[int, asyncio.Task[Any]] = {}
         self._voice_command_tasks: dict[tuple[int, int], asyncio.Task[Any]] = {}
         self._listen_gen: dict[tuple[int, int], int] = {}
-        self._pending_listen_requests: dict[tuple[int, int], int] = {}
-        self._listen_initial_join_gens: dict[tuple[int, int], int] = {}
+        self._listen_req_counter: int = 0
+        self._pending_listen_requests: dict[tuple[int, int], ListenRequestTicket] = {}
+        self._listen_initial_join_tickets: dict[tuple[int, int], ListenRequestTicket] = {}
         self._receiver_init_locks: dict[int, asyncio.Lock] = {}
         self._closing: bool = False
 
@@ -166,8 +178,8 @@ class MusicPlayer:
             and self.voice_clients.get(guild_id) is None
             and _probe_vc_connected(vc) is True
         ):
-            for k, gen in self._listen_initial_join_gens.items():
-                if k[0] == guild_id and self._pending_listen_requests.get(k) == gen:
+            for k, ticket in list(self._listen_initial_join_tickets.items()):
+                if k[0] == guild_id and self._is_listen_ticket_valid(ticket):
                     preserve_keys.add(k)
         self._invalidate_guild_listen(guild_id, exclude_keys=preserve_keys)
 
@@ -1247,72 +1259,54 @@ class MusicPlayer:
             self._receiver_init_locks[guild_id] = lock
         return lock
 
-    def _is_listen_req_valid(
-        self,
-        guild_id: int,
-        user_id: int,
-        expected_gen: int,
-        expected_channel_id: int,
+    def _is_listen_ticket_valid(self, ticket: ListenRequestTicket | None) -> bool:
+        if ticket is None or self._closing or ticket.cancelled:
+            return False
+        key = (ticket.guild_id, ticket.user_id)
+        if self._pending_listen_requests.get(key) is not ticket:
+            return False
+        if self._listen_gen.get(key, 0) != ticket.base_gen:
+            return False
+        guild = self.bot.get_guild(ticket.guild_id)
+        if not guild:
+            return False
+        member = guild.get_member(ticket.user_id)
+        cur_ch = getattr(getattr(member, "voice", None), "channel", None) if member else None
+        return cur_ch is not None and getattr(cur_ch, "id", None) == ticket.channel_id
+
+    def _has_active_valid_listen_session(
+        self, guild_id: int, user_id: int, channel_id: int
     ) -> bool:
         if self._closing:
             return False
-        key = (guild_id, user_id)
-        if self._listen_gen.get(key) != expected_gen:
+        if not self.voice_command_mode.get(guild_id, {}).get(user_id, False):
             return False
-        if self._pending_listen_requests.get(key) != expected_gen:
+        vc = self.voice_clients.get(guild_id)
+        if vc is None or _probe_vc_connected(vc) is not True:
             return False
-        guild = self.bot.get_guild(guild_id)
-        if not guild:
+        vc_ch = getattr(vc, "channel", None)
+        if vc_ch is not None and getattr(vc_ch, "id", None) != channel_id:
             return False
-        member = guild.get_member(user_id)
-        cur_ch = getattr(getattr(member, "voice", None), "channel", None) if member else None
-        return cur_ch is not None and getattr(cur_ch, "id", None) == expected_channel_id
-
-    def _invalidate_user_listen(self, guild_id: int, user_id: int) -> bool:
-        key = (guild_id, user_id)
-        had_session = (
-            bool(self.voice_command_mode.get(guild_id, {}).get(user_id, False))
-            or key in self._pending_listen_requests
-            or key in self._voice_command_tasks
+        receiver = self.voice_receivers.get(guild_id)
+        if receiver is None or not receiver.is_ready or receiver.voice_client is not vc:
+            return False
+        if user_id not in receiver._allowed_users:
+            return False
+        task = self._voice_command_tasks.get((guild_id, user_id))
+        if task is None or task.done():
+            return False
+        return (
+            self._vsm.get_active_owner(guild_id) == "voice_commands"
+            and self._vsm.get_active_token(guild_id) == receiver._session_token
         )
-        self._listen_gen[key] = self._listen_gen.get(key, 0) + 1
-        self._pending_listen_requests.pop(key, None)
-        self._listen_initial_join_gens.pop(key, None)
-        if guild_id in self.voice_command_mode and user_id in self.voice_command_mode[guild_id]:
-            self.voice_command_mode[guild_id][user_id] = False
-        return had_session
 
-    def _invalidate_guild_listen(
-        self,
-        guild_id: int,
-        *,
-        exclude_keys: set[tuple[int, int]] | None = None,
-    ) -> None:
-        uids = (
-            set(self.voice_command_mode.get(guild_id, {}).keys())
-            | {uid for (gid, uid) in self._pending_listen_requests.keys() if gid == guild_id}
-            | {uid for (gid, uid) in self._voice_command_tasks.keys() if gid == guild_id}
-        )
-        for uid in uids:
-            if exclude_keys and (guild_id, uid) in exclude_keys:
-                continue
-            self._invalidate_user_listen(guild_id, uid)
-
-    def _has_active_or_pending_listeners(self, guild_id: int) -> bool:
-        if any(self.voice_command_mode.get(guild_id, {}).values()):
-            return True
-        return any(gid == guild_id for (gid, _uid) in self._pending_listen_requests.keys())
-
-    def _on_voice_sink_revoked(self, guild_id: int) -> None:
-        self._invalidate_guild_listen(guild_id)
-        logger.info(f"[Guild {guild_id}] Modo comandos de voz cedido al nuevo propietario del sink.")
-
-    async def start_voice_command_mode(
+    def begin_listen_request(
         self,
         user_id: int,
         guild_id: int | None = None,
         voice_channel: Any | None = None,
-    ) -> str:
+    ) -> ListenRequestTicket | str:
+        """Valida y registra síncronamente un ticket pendiente sin incrementar _listen_gen."""
         if self._closing:
             return "El bot se está cerrando; no se puede iniciar el modo de voz."
 
@@ -1358,32 +1352,191 @@ class MusicPlayer:
             if member_vc.id != voice_channel.id:
                 return "No estás conectado al mismo canal de voz indicado."
 
-        # Registrar solicitud pendiente ANTES del primer await relevante (P0.2)
         key = (guild_id, user_id)
-        req_gen = self._listen_gen.get(key, 0) + 1
-        self._listen_gen[key] = req_gen
-        self._pending_listen_requests[key] = req_gen
-        expected_channel_id = member_vc.id
+        prev_ticket = self._pending_listen_requests.get(key)
+        if prev_ticket is not None:
+            prev_ticket.cancelled = True
+            self._listen_initial_join_tickets.pop(key, None)
+
+        self._listen_req_counter += 1
+        ticket = ListenRequestTicket(
+            guild_id=guild_id,
+            user_id=user_id,
+            req_id=self._listen_req_counter,
+            channel_id=member_vc.id,
+            base_gen=self._listen_gen.get(key, 0),
+        )
+        self._pending_listen_requests[key] = ticket
+        return ticket
+
+    def release_pending_listen_request(self, ticket: ListenRequestTicket | None) -> None:
+        if ticket is None:
+            return
+        key = (ticket.guild_id, ticket.user_id)
+        if self._pending_listen_requests.get(key) is ticket:
+            self._pending_listen_requests.pop(key, None)
+        if self._listen_initial_join_tickets.get(key) is ticket:
+            self._listen_initial_join_tickets.pop(key, None)
+
+    def _invalidate_user_listen(self, guild_id: int, user_id: int) -> bool:
+        key = (guild_id, user_id)
+        prev_ticket = self._pending_listen_requests.pop(key, None)
+        if prev_ticket is not None:
+            prev_ticket.cancelled = True
+        had_session = (
+            bool(self.voice_command_mode.get(guild_id, {}).get(user_id, False))
+            or prev_ticket is not None
+            or key in self._voice_command_tasks
+        )
+        self._listen_gen[key] = self._listen_gen.get(key, 0) + 1
+        self._listen_initial_join_tickets.pop(key, None)
+        if guild_id in self.voice_command_mode and user_id in self.voice_command_mode[guild_id]:
+            self.voice_command_mode[guild_id][user_id] = False
+        return had_session
+
+    def _invalidate_guild_listen(
+        self,
+        guild_id: int,
+        *,
+        exclude_keys: set[tuple[int, int]] | None = None,
+    ) -> dict[tuple[int, int], int]:
+        uids = (
+            set(self.voice_command_mode.get(guild_id, {}).keys())
+            | {uid for (gid, uid) in self._pending_listen_requests.keys() if gid == guild_id}
+            | {uid for (gid, uid) in self._voice_command_tasks.keys() if gid == guild_id}
+        )
+        gens: dict[tuple[int, int], int] = {}
+        for uid in uids:
+            if exclude_keys and (guild_id, uid) in exclude_keys:
+                continue
+            self._invalidate_user_listen(guild_id, uid)
+            gens[(guild_id, uid)] = self._listen_gen.get((guild_id, uid), 0)
+        return gens
+
+    def mark_stop_listen_request(
+        self, guild_id: int | None = None, user_id: int | None = None
+    ) -> tuple[bool, dict[tuple[int, int], int]]:
+        """Invalida síncronamente antes de interaction.response.defer() y captura generaciones."""
+        stop_gens: dict[tuple[int, int], int] = {}
+        if guild_id is None and user_id is None:
+            all_gids = (
+                set(self.voice_command_mode.keys())
+                | {gid for (gid, _uid) in self._pending_listen_requests.keys()}
+                | {gid for (gid, _uid) in self._voice_command_tasks.keys()}
+                | set(self.voice_receivers.keys())
+            )
+            found = bool(all_gids)
+            for gid in all_gids:
+                stop_gens.update(self._invalidate_guild_listen(gid))
+            return found, stop_gens
+
+        if guild_id is None and user_id is not None:
+            affected_gids = sorted(
+                set(
+                    gid
+                    for gid in self.voice_command_mode.keys()
+                    if user_id in self.voice_command_mode[gid]
+                )
+                | {gid for (gid, uid) in self._pending_listen_requests.keys() if uid == user_id}
+                | {gid for (gid, uid) in self._voice_command_tasks.keys() if uid == user_id}
+            )
+            found = False
+            for gid in affected_gids:
+                if self._invalidate_user_listen(gid, user_id):
+                    found = True
+                stop_gens[(gid, user_id)] = self._listen_gen.get((gid, user_id), 0)
+            return found, stop_gens
+
+        if user_id is None:
+            has_guild_state = (
+                guild_id in self.voice_command_mode
+                or any(gid == guild_id for (gid, _uid) in self._pending_listen_requests.keys())
+                or any(gid == guild_id for (gid, _uid) in self._voice_command_tasks.keys())
+                or guild_id in self.voice_receivers
+            )
+            if has_guild_state:
+                stop_gens.update(self._invalidate_guild_listen(guild_id))
+            return has_guild_state, stop_gens
+
+        had_session = self._invalidate_user_listen(guild_id, user_id)
+        if had_session:
+            stop_gens[(guild_id, user_id)] = self._listen_gen.get((guild_id, user_id), 0)
+        return had_session, stop_gens
+
+    def _has_active_or_pending_listeners(self, guild_id: int) -> bool:
+        if any(self.voice_command_mode.get(guild_id, {}).values()):
+            return True
+        return any(gid == guild_id for (gid, _uid) in self._pending_listen_requests.keys())
+
+    def _on_voice_sink_revoked(self, guild_id: int) -> None:
+        self._invalidate_guild_listen(guild_id)
+        logger.info(f"[Guild {guild_id}] Modo comandos de voz cedido al nuevo propietario del sink.")
+
+    async def start_voice_command_mode(
+        self,
+        user_id: int,
+        guild_id: int | None = None,
+        voice_channel: Any | None = None,
+        *,
+        text_channel_id: int | None = None,
+        request_ticket: ListenRequestTicket | None = None,
+    ) -> str:
         cancelled_msg = "Solicitud de escucha cancelada antes de activarse."
+        if request_ticket is None:
+            res = self.begin_listen_request(
+                user_id, guild_id=guild_id, voice_channel=voice_channel
+            )
+            if isinstance(res, str):
+                return res
+            ticket = res
+        else:
+            ticket = request_ticket
+            if not self._is_listen_ticket_valid(ticket):
+                self.release_pending_listen_request(ticket)
+                return cancelled_msg
+
+        guild_id = ticket.guild_id
+        user_id = ticket.user_id
+        key = (guild_id, user_id)
+        guild = self.bot.get_guild(guild_id)
+        member = guild.get_member(user_id) if guild else None
+        member_vc = getattr(getattr(member, "voice", None), "channel", None) if member else None
+        if member_vc is None or getattr(member_vc, "id", None) != ticket.channel_id:
+            self.release_pending_listen_request(ticket)
+            return cancelled_msg
 
         try:
+            # Camino rápido idempotente (P1.4): no incrementa _listen_gen ni toca sesión/sink/tarea
+            if self._has_active_valid_listen_session(guild_id, user_id, ticket.channel_id):
+                if text_channel_id is not None:
+                    self.set_voice_text_channel(guild_id, text_channel_id)
+                self.release_pending_listen_request(ticket)
+                return "🎤 Modo de comandos por voz ya está activado en este canal."
+
             if self.voice_clients.get(guild_id) is None:
-                self._listen_initial_join_gens[key] = req_gen
+                self._listen_initial_join_tickets[key] = ticket
             try:
                 join_success = await self.join_voice_channel(member_vc, require_receive=True)
             except (VoiceReceiveUnavailableError, VoiceClientUpgradeBlockedError, DaveNotReadyError) as e:
                 return f"❌ {e}"
             finally:
-                if self._listen_initial_join_gens.get(key) == req_gen:
-                    self._listen_initial_join_gens.pop(key, None)
-            if not self._is_listen_req_valid(guild_id, user_id, req_gen, expected_channel_id):
+                if self._listen_initial_join_tickets.get(key) is ticket:
+                    self._listen_initial_join_tickets.pop(key, None)
+
+            if not self._is_listen_ticket_valid(ticket):
                 return cancelled_msg
             if not join_success:
                 return "No pude unirme a tu canal de voz."
 
             async with self._get_receiver_init_lock(guild_id):
-                if not self._is_listen_req_valid(guild_id, user_id, req_gen, expected_channel_id):
+                if not self._is_listen_ticket_valid(ticket):
                     return cancelled_msg
+
+                if self._has_active_valid_listen_session(guild_id, user_id, ticket.channel_id):
+                    if text_channel_id is not None:
+                        self.set_voice_text_channel(guild_id, text_channel_id)
+                    self.release_pending_listen_request(ticket)
+                    return "🎤 Modo de comandos por voz ya está activado en este canal."
 
                 voice_client = self.voice_clients.get(guild_id)
                 if voice_client is None or _probe_vc_connected(voice_client) is not True:
@@ -1400,7 +1553,7 @@ class MusicPlayer:
                     if existing_receiver is not None:
                         self.voice_receivers.pop(guild_id, None)
                         await existing_receiver.cleanup()
-                        if not self._is_listen_req_valid(guild_id, user_id, req_gen, expected_channel_id):
+                        if not self._is_listen_ticket_valid(ticket):
                             return cancelled_msg
                         voice_client = self.voice_clients.get(guild_id)
                         if voice_client is None or _probe_vc_connected(voice_client) is not True:
@@ -1414,7 +1567,12 @@ class MusicPlayer:
                         session_manager=self._vsm,
                     )
                     try:
-                        await new_receiver.setup_receiver()
+                        await new_receiver.setup_receiver(
+                            is_request_valid=lambda t=ticket: self._is_listen_ticket_valid(t)
+                        )
+                    except SinkAcquisitionCancelledError:
+                        await new_receiver.cleanup()
+                        return cancelled_msg
                     except (
                         VoiceReceiveUnavailableError,
                         VoiceClientUpgradeBlockedError,
@@ -1431,7 +1589,7 @@ class MusicPlayer:
                         raise
 
                     if (
-                        not self._is_listen_req_valid(guild_id, user_id, req_gen, expected_channel_id)
+                        not self._is_listen_ticket_valid(ticket)
                         or self.voice_clients.get(guild_id) is not voice_client
                         or _probe_vc_connected(voice_client) is not True
                         or not new_receiver.is_ready
@@ -1442,8 +1600,8 @@ class MusicPlayer:
                     self.voice_receivers[guild_id] = new_receiver
                     receiver = new_receiver
 
-                # Commit atómico (sin awaits intermedios)
-                if not self._is_listen_req_valid(guild_id, user_id, req_gen, expected_channel_id):
+                # Compromiso atómico (sin awaits intermedios)
+                if not self._is_listen_ticket_valid(ticket):
                     if (
                         self.voice_receivers.get(guild_id) is receiver
                         and not any(self.voice_command_mode.get(guild_id, {}).values())
@@ -1452,9 +1610,12 @@ class MusicPlayer:
                         await receiver.cleanup()
                     return cancelled_msg
 
-                if self._pending_listen_requests.get(key) == req_gen:
-                    self._pending_listen_requests.pop(key, None)
+                self.release_pending_listen_request(ticket)
+                new_gen = self._listen_gen.get(key, 0) + 1
+                self._listen_gen[key] = new_gen
 
+                if text_channel_id is not None:
+                    self.set_voice_text_channel(guild_id, text_channel_id)
                 receiver.authorize_user(user_id)
                 self.voice_command_mode.setdefault(guild_id, {})[user_id] = True
 
@@ -1463,7 +1624,7 @@ class MusicPlayer:
                     old_task.cancel()
 
                 task = asyncio.create_task(
-                    self._voice_command_loop(guild_id, user_id, listen_gen=req_gen)
+                    self._voice_command_loop(guild_id, user_id, listen_gen=new_gen)
                 )
                 self._voice_command_tasks[key] = task
 
@@ -1475,76 +1636,74 @@ class MusicPlayer:
 
             return "🎤 Modo de comandos por voz activado. Puedes hablarme directamente."
         finally:
-            if self._pending_listen_requests.get(key) == req_gen:
-                self._pending_listen_requests.pop(key, None)
+            self.release_pending_listen_request(ticket)
 
-    async def stop_voice_command_mode(self, guild_id: int | None = None, user_id: int | None = None) -> str:
+    async def stop_voice_command_mode(
+        self,
+        guild_id: int | None = None,
+        user_id: int | None = None,
+        *,
+        pre_invalidated: bool = False,
+        stop_gens: dict[tuple[int, int], int] | None = None,
+    ) -> str:
+        if stop_gens is None and not pre_invalidated:
+            found, stop_gens = self.mark_stop_listen_request(guild_id=guild_id, user_id=user_id)
+        else:
+            found = pre_invalidated
+            stop_gens = stop_gens or {}
+
         if guild_id is None and user_id is None:
-            all_gids = (
-                set(self.voice_command_mode.keys())
-                | {gid for (gid, _uid) in self._pending_listen_requests.keys()}
-                | {gid for (gid, _uid) in self._voice_command_tasks.keys()}
-                | set(self.voice_receivers.keys())
-            )
-            for gid in all_gids:
-                self._invalidate_guild_listen(gid)
-            await self._cancel_voice_command_tasks()
+            for (gid, uid), sg in list(stop_gens.items()):
+                if self._listen_gen.get((gid, uid), 0) <= sg:
+                    if gid in self.voice_receivers:
+                        await self.voice_receivers[gid].stop_recording(uid)
+                    await self._cancel_voice_command_tasks(gid, uid)
             for gid in list(self.voice_receivers.keys()):
-                receiver = self.voice_receivers.pop(gid, None)
-                if receiver is not None:
-                    await receiver.cleanup()
-            return "Modo de comandos por voz desactivado para todos los servidores."
-
-        if guild_id is None and user_id is not None:
-            affected_gids = sorted(
-                set(
-                    gid
-                    for gid in self.voice_command_mode.keys()
-                    if user_id in self.voice_command_mode[gid]
-                )
-                | {gid for (gid, uid) in self._pending_listen_requests.keys() if uid == user_id}
-                | {gid for (gid, uid) in self._voice_command_tasks.keys() if uid == user_id}
-            )
-            found = False
-            for gid in affected_gids:
-                if self._invalidate_user_listen(gid, user_id):
-                    found = True
-            for gid in affected_gids:
-                if gid in self.voice_receivers:
-                    await self.voice_receivers[gid].stop_recording(user_id)
-                await self._cancel_voice_command_tasks(gid, user_id)
-                if not self._has_active_or_pending_listeners(gid) and gid in self.voice_receivers:
+                if not self._has_active_or_pending_listeners(gid):
                     receiver = self.voice_receivers.pop(gid, None)
                     if receiver is not None:
                         await receiver.cleanup()
+            return "Modo de comandos por voz desactivado para todos los servidores."
+
+        if guild_id is None and user_id is not None:
+            affected_gids = sorted({gid for (gid, uid) in stop_gens.keys() if uid == user_id})
+            for gid in affected_gids:
+                sg = stop_gens[(gid, user_id)]
+                if self._listen_gen.get((gid, user_id), 0) <= sg:
+                    if gid in self.voice_receivers:
+                        await self.voice_receivers[gid].stop_recording(user_id)
+                    await self._cancel_voice_command_tasks(gid, user_id)
+                    if not self._has_active_or_pending_listeners(gid) and gid in self.voice_receivers:
+                        receiver = self.voice_receivers.pop(gid, None)
+                        if receiver is not None:
+                            await receiver.cleanup()
             return "🎤 Modo de comandos por voz desactivado." if found else "No estabas en modo de comandos por voz."
 
         if user_id is None:
-            has_guild_state = (
-                guild_id in self.voice_command_mode
-                or any(gid == guild_id for (gid, _uid) in self._pending_listen_requests.keys())
-                or any(gid == guild_id for (gid, _uid) in self._voice_command_tasks.keys())
-                or guild_id in self.voice_receivers
-            )
-            if has_guild_state:
-                self._invalidate_guild_listen(guild_id)
-                await self._cancel_voice_command_tasks(guild_id)
-                if guild_id in self.voice_receivers:
+            if found:
+                for (gid, uid), sg in list(stop_gens.items()):
+                    if gid == guild_id and self._listen_gen.get((gid, uid), 0) <= sg:
+                        if gid in self.voice_receivers:
+                            await self.voice_receivers[gid].stop_recording(uid)
+                        await self._cancel_voice_command_tasks(gid, uid)
+                if not self._has_active_or_pending_listeners(guild_id) and guild_id in self.voice_receivers:
                     receiver = self.voice_receivers.pop(guild_id, None)
                     if receiver is not None:
                         await receiver.cleanup()
                 return "Modo de comandos por voz desactivado para todo el servidor."
             return "El servidor no tenía activado el modo de comandos por voz."
 
-        had_session = self._invalidate_user_listen(guild_id, user_id)
-        if had_session:
-            if guild_id in self.voice_receivers:
-                await self.voice_receivers[guild_id].stop_recording(user_id)
-            await self._cancel_voice_command_tasks(guild_id, user_id)
-            if not self._has_active_or_pending_listeners(guild_id) and guild_id in self.voice_receivers:
-                receiver = self.voice_receivers.pop(guild_id, None)
-                if receiver is not None:
-                    await receiver.cleanup()
+        if found:
+            key = (guild_id, user_id)
+            sg = stop_gens.get(key)
+            if sg is None or self._listen_gen.get(key, 0) <= sg:
+                if guild_id in self.voice_receivers:
+                    await self.voice_receivers[guild_id].stop_recording(user_id)
+                await self._cancel_voice_command_tasks(guild_id, user_id)
+                if not self._has_active_or_pending_listeners(guild_id) and guild_id in self.voice_receivers:
+                    receiver = self.voice_receivers.pop(guild_id, None)
+                    if receiver is not None:
+                        await receiver.cleanup()
             return "🎤 Modo de comandos por voz desactivado."
 
         return "No estabas en modo de comandos por voz."
@@ -1602,6 +1761,15 @@ class MusicPlayer:
                 if not member or not member.voice or not member.voice.channel:
                     logger.info(
                         f"Usuario {user_id} ya no está en un canal de voz. Desactivando modo de voz."
+                    )
+                    if _still_owner():
+                        self.voice_command_mode[guild_id][user_id] = False
+                    break
+                cur_vc = self.voice_clients.get(guild_id)
+                vc_ch = getattr(cur_vc, "channel", None) if cur_vc is not None else None
+                if vc_ch is not None and getattr(vc_ch, "id", None) != member.voice.channel.id:
+                    logger.info(
+                        f"Usuario {user_id} cambió de canal de voz en guild {guild_id}. Desactivando modo de voz."
                     )
                     if _still_owner():
                         self.voice_command_mode[guild_id][user_id] = False
