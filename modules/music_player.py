@@ -1383,15 +1383,25 @@ class MusicPlayer:
         prev_ticket = self._pending_listen_requests.pop(key, None)
         if prev_ticket is not None:
             prev_ticket.cancelled = True
+        receiver = self.voice_receivers.get(guild_id)
+        was_allowed = receiver is not None and user_id in receiver._allowed_users
         had_session = (
             bool(self.voice_command_mode.get(guild_id, {}).get(user_id, False))
             or prev_ticket is not None
             or key in self._voice_command_tasks
+            or was_allowed
         )
         self._listen_gen[key] = self._listen_gen.get(key, 0) + 1
         self._listen_initial_join_tickets.pop(key, None)
         if guild_id in self.voice_command_mode and user_id in self.voice_command_mode[guild_id]:
             self.voice_command_mode[guild_id][user_id] = False
+        # Revocación síncrona inmediata e independiente de Discord (P0.6):
+        # expulsa al usuario del sink, descarta su buffer PCM y cancela su tarea.
+        if receiver is not None:
+            receiver.revoke_user(user_id)
+        task = self._voice_command_tasks.get(key)
+        if task is not None and not task.done():
+            task.cancel()
         return had_session
 
     def _invalidate_guild_listen(

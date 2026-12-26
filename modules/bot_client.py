@@ -3,6 +3,7 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 from discord.ui import View, Button
+import asyncio
 import logging
 import subprocess
 import config #cargamos las configuraciones que definimos en confing.py
@@ -409,11 +410,12 @@ async def slash_listen(interaction: discord.Interaction):
 @bot.tree.command(name="stop_listen", description="Detiene el modo de escucha para comandos de voz")
 async def slash_stop_listen(interaction: discord.Interaction):
     """Comando slash para detener escucha de voz"""
+    had_session, stop_gens = music_player.mark_stop_listen_request(
+        guild_id=interaction.guild_id,
+        user_id=interaction.user.id,
+    )
+    cleanup_done = False
     try:
-        had_session, stop_gens = music_player.mark_stop_listen_request(
-            guild_id=interaction.guild_id,
-            user_id=interaction.user.id,
-        )
         await interaction.response.defer(thinking=True)
         response = await music_player.stop_voice_command_mode(
             guild_id=interaction.guild_id,
@@ -421,10 +423,30 @@ async def slash_stop_listen(interaction: discord.Interaction):
             pre_invalidated=had_session,
             stop_gens=stop_gens,
         )
+        cleanup_done = True
         await interaction.followup.send(response)
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         log_exception("Error en comando slash stop_listen", e)
-        await interaction.followup.send("Ocurrió un error al detener el modo de escucha.", ephemeral=True)
+        if interaction.response.is_done():
+            try:
+                await interaction.followup.send(
+                    "Ocurrió un error al detener el modo de escucha.", ephemeral=True
+                )
+            except Exception:
+                pass
+    finally:
+        # Limpieza asíncrona independiente de Discord (P0.6), acotada a stop_gens
+        if had_session and not cleanup_done:
+            await asyncio.shield(
+                music_player.stop_voice_command_mode(
+                    guild_id=interaction.guild_id,
+                    user_id=interaction.user.id,
+                    pre_invalidated=True,
+                    stop_gens=stop_gens,
+                )
+            )
 
 @bot.tree.command(name="recommend", description="Obtiene recomendaciones basadas en tu historial de escucha")
 async def slash_recommend(interaction: discord.Interaction):
