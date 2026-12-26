@@ -17,6 +17,7 @@ import asyncio
 import tempfile
 import threading
 import logging
+from typing import Literal
 import numpy as np
 import discord
 
@@ -169,16 +170,26 @@ class VoiceReceiver:
         self.temp_dir = tempfile.gettempdir()
         self._sink: DiscordAudioSink | None = None
         self._session_token: int | None = None
+        self._state: Literal["IDLE", "INITIALIZING", "ACTIVE", "CANCELLED", "FAILED"] = "IDLE"
         self._on_revoked = on_revoked
         self._allowed_users: set[int] = set(allowed_users) if allowed_users is not None else set()
         self._max_buffer_bytes: int = max(4, int(max_buffer_bytes))
         self._vsm: VoiceSessionManager = session_manager or voice_session_manager
 
+    @property
+    def is_ready(self) -> bool:
+        """True únicamente cuando el sink está instalado y activo."""
+        return (
+            self._state == "ACTIVE"
+            and self._sink is not None
+            and self._session_token is not None
+        )
+
     # ── Ciclo de vida ──────────────────────────────────────────
 
     def authorize_user(self, user_id: int) -> None:
         self._allowed_users.add(user_id)
-        if self._sink is not None:
+        if self.is_ready and self._sink is not None:
             self._sink.authorize_user(user_id)
 
     def revoke_user(self, user_id: int) -> None:
@@ -187,8 +198,16 @@ class VoiceReceiver:
             self._sink.revoke_user(user_id)
 
     async def setup_receiver(self):
-        """Instala el AudioSink en el VoiceRecvClient activo via VoiceSessionManager."""
+        """Instala el AudioSink en el VoiceRecvClient activo via VoiceSessionManager.
+
+        No publica self._sink ni self._session_token hasta confirmar que
+        acquire_sink() completó y que el receptor no fue cancelado/revocado
+        durante la espera.
+        """
+        if self.is_ready:
+            return
         if not HAS_VOICE_RECV:
+            self._state = "FAILED"
             raise VoiceReceiveUnavailableError(
                 "discord-ext-voice-recv no está disponible; recepción de audio deshabilitada."
             )
@@ -198,31 +217,57 @@ class VoiceReceiver:
 
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
         if guild_id is None:
+            self._state = "FAILED"
             raise VoiceClientUnavailableError(
                 "No se puede instalar AudioSink sin un guild_id válido."
             )
-        self._sink = DiscordAudioSink(
-            allowed_users=self._allowed_users,
+
+        self._state = "INITIALIZING"
+        candidate_sink = DiscordAudioSink(
+            allowed_users=set(self._allowed_users),
             max_buffer_bytes=self._max_buffer_bytes,
         )
         try:
-            self._session_token = await self._vsm.acquire_sink(
+            token = await self._vsm.acquire_sink(
                 guild_id=guild_id,
                 voice_client=self.voice_client,
                 owner_mode="voice_commands",
-                sink=self._sink,
+                sink=candidate_sink,
                 on_revoked=self._handle_revoked,
             )
-            logger.info("AudioSink instalado correctamente en el VoiceClient.")
-        except Exception as e:
-            logger.error(f"No se pudo instalar el AudioSink: {e}")
-            self._sink.cleanup()
+        except asyncio.CancelledError:
+            candidate_sink.cleanup()
             self._sink = None
             self._session_token = None
+            self._state = "CANCELLED"
             raise
+        except Exception as e:
+            logger.error(f"No se pudo instalar el AudioSink: {e}")
+            candidate_sink.cleanup()
+            self._sink = None
+            self._session_token = None
+            self._state = "FAILED"
+            raise
+
+        if self._state != "INITIALIZING":
+            try:
+                self._vsm.release_sink(guild_id, token, self.voice_client)
+            except Exception:
+                pass
+            candidate_sink.cleanup()
+            self._sink = None
+            self._session_token = None
+            raise asyncio.CancelledError("VoiceReceiver cancelado durante la inicialización.")
+
+        candidate_sink.set_allowed_users(self._allowed_users)
+        self._sink = candidate_sink
+        self._session_token = token
+        self._state = "ACTIVE"
+        logger.info("AudioSink instalado correctamente en el VoiceClient.")
 
     def _handle_revoked(self):
         """Llamado por VoiceSessionManager si otra sesión (ej. /translate) toma el sink."""
+        self._state = "CANCELLED"
         self._session_token = None
         if self._sink:
             self._sink.cleanup()
@@ -232,6 +277,8 @@ class VoiceReceiver:
 
     async def cleanup(self):
         """Detiene la captura y libera recursos de forma aislada e idempotente."""
+        self._state = "CANCELLED"
+        self._allowed_users.clear()
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
         if guild_id is not None and self._session_token is not None:
             token = self._session_token
