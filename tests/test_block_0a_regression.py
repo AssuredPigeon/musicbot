@@ -390,6 +390,13 @@ def _probe_or_stub_deps():
         sys.modules["discord.ext.voice_recv"] = voice_recv_mod
         STUBBED_MODULES.extend(["discord", "discord.ext.voice_recv"])
 
+    # 4b. davey (DAVE E2EE de voz)
+    try:
+        import davey  # noqa: F401
+        REAL_MODULES.append("davey")
+    except ImportError:
+        pass
+
     # 5. Resto de módulos opcionales solo si faltan (ej. noisereduce, soundfile, yt_dlp, spotipy, tortoise, aiosqlite)
     for mod_name in ("soundfile", "noisereduce", "yt_dlp", "spotipy", "requests"):
         try:
@@ -1109,7 +1116,44 @@ class TestSTTQueueManager(unittest.IsolatedAsyncioTestCase):
 # 2. Tests de VoiceSessionManager, Sinks, Música vs TTS
 # ──────────────────────────────────────────────────────────────
 
+class _DummyFFmpegPCMAudio:
+    """Double ligero en memoria para aislar tests unitarios del subproceso ffmpeg."""
+
+    def __init__(self, source, **kwargs):
+        self.src = source
+        self.kwargs = kwargs
+
+    def cleanup(self):
+        pass
+
+
+class _DummyPCMVolumeTransformer:
+    """Double ligero en memoria para aislar tests unitarios de discord.PCMVolumeTransformer."""
+
+    def __init__(self, source, volume=0.5):
+        self.source = source
+        self.volume = volume
+
+    def cleanup(self):
+        cleanup_fn = getattr(self.source, "cleanup", None)
+        if callable(cleanup_fn):
+            cleanup_fn()
+
+
+def _install_audio_source_doubles(testcase: unittest.TestCase) -> None:
+    """Reemplaza FFmpegPCMAudio/PCMVolumeTransformer solo durante la vida del test."""
+    p_ffmpeg = patch("discord.FFmpegPCMAudio", _DummyFFmpegPCMAudio)
+    p_vol = patch("discord.PCMVolumeTransformer", _DummyPCMVolumeTransformer)
+    p_ffmpeg.start()
+    p_vol.start()
+    testcase.addCleanup(p_vol.stop)
+    testcase.addCleanup(p_ffmpeg.stop)
+
+
 class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        _install_audio_source_doubles(self)
+
     async def test_sinks_super_init_and_data_pcm_and_idempotent_cleanup(self):
         d_sink = DiscordAudioSink(allowed_users={42})
         t_sink = TranslatorAudioSink(on_speech=lambda uid, pcm: asyncio.sleep(0))
@@ -1912,6 +1956,9 @@ def _instrument_vsm_locks(vsm: VoiceSessionManager) -> dict:
 
 
 class TestGate0AConcurrencyAndLifecycle(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        _install_audio_source_doubles(self)
+
     def _make_dummy_mp3(self, content: bytes = b"ID3dummy" * 200) -> str:
         tf = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False)
         tf.write(content)

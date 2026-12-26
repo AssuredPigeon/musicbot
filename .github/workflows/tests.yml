@@ -72,7 +72,7 @@ jobs:
           )
 
           for required in ("aiosqlite", "flask", "discord", "davey"):
-              if required not in gate0a_mod.REAL_MODULES and required != "davey":
+              if required not in gate0a_mod.REAL_MODULES:
                   print(
                       f"ERROR: '{required}' no se cargo como dependencia real en CI.",
                       file=sys.stderr,
