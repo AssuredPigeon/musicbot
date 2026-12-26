@@ -117,6 +117,50 @@ def _probe_or_stub_deps():
     try:
         import discord  # noqa: F401
         REAL_MODULES.append("discord")
+        # Si discord.py real está instalado (ej. CI 2.7.1) pero falta el extra opcional
+        # discord-ext-voice-recv, inyectar solo el test double compatible con DAVE
+        # para las pruebas de ciclo de vida/ownership de Gate 0A.
+        try:
+            importlib.import_module("discord.ext.voice_recv")
+            REAL_MODULES.append("discord.ext.voice_recv")
+        except ImportError:
+            vr_stub = types.ModuleType("discord.ext.voice_recv")
+            vr_stub.__version__ = "0.0.0-stub"
+
+            class _FakeAudioSinkReal:
+                def __init__(self, destination=None, /):
+                    self._child = destination
+
+            class _FakeVoiceDataReal:
+                pcm: bytes = b""
+
+            class _FakeVoiceRecvClientReal(discord.VoiceClient):
+                def listen(self, sink):
+                    pass
+
+                def is_listening(self):
+                    return False
+
+                def stop_listening(self):
+                    pass
+
+            class _FakePacketDecoder:
+                def _dave_decrypt_inner(self, packet):
+                    return True
+
+            vr_opus_stub = types.ModuleType("discord.ext.voice_recv.opus")
+            vr_opus_stub.PacketDecoder = _FakePacketDecoder
+            vr_stub.AudioSink = _FakeAudioSinkReal
+            vr_stub.VoiceData = _FakeVoiceDataReal
+            vr_stub.VoiceRecvClient = _FakeVoiceRecvClientReal
+            vr_stub.opus = vr_opus_stub
+
+            import discord.ext as _discord_ext  # type: ignore
+
+            _discord_ext.voice_recv = vr_stub
+            sys.modules["discord.ext.voice_recv"] = vr_stub
+            sys.modules["discord.ext.voice_recv.opus"] = vr_opus_stub
+            STUBBED_MODULES.append("discord.ext.voice_recv")
     except ImportError:
         discord_mod = types.ModuleType("discord")
 
