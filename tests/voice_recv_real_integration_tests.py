@@ -98,9 +98,10 @@ class TestRealVoiceRecvPR65Integration(unittest.TestCase):
             ),
             _get_id_from_ssrc=lambda ssrc: (ssrc_map if ssrc_map is not None else {77: 42}).get(ssrc),
         )
-        sink = types.SimpleNamespace(voice_client=vc, wants_opus=lambda: False)
+        sink = types.SimpleNamespace(voice_client=vc, wants_opus=lambda: True)
         router = types.SimpleNamespace(sink=sink)
         dec = vr_opus.PacketDecoder(router, 77)
+        sink.wants_opus = lambda: False
         spy = _SpyOpusDecoder()
         dec._decoder = spy
         dec._get_cached_member = lambda: types.SimpleNamespace(id=42)

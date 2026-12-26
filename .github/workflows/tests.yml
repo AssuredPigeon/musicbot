@@ -131,7 +131,7 @@ jobs:
           PY
 
   regression-voice-recv-real:
-    name: Voice Recv Real PR #65 Integration (Python ${{ matrix.python-version }})
+    name: "Voice Recv Real PR #65 Integration (Python ${{ matrix.python-version }})"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -148,13 +148,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install base CI dependencies + real discord-ext-voice-recv PR #65
+      - name: "Install base CI dependencies + real discord-ext-voice-recv PR #65"
         run: |
           python -m pip install --upgrade pip
           python -m pip install "flask>=3.0,<4" "aiosqlite>=0.20,<1" "discord.py[voice]==2.7.1" "davey==0.1.7"
           python -m pip install -r requirements-voice-recv.txt
 
-      - name: Run full suite + real PR #65 offline integration with strict guards
+      - name: "Run full suite + real PR #65 offline integration with strict guards"
         shell: bash
         env:
           PYTHONPATH: .
