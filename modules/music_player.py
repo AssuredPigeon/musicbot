@@ -24,6 +24,7 @@ from modules.recommendation import RecommendationSystem
 from modules.voice_processor import capture_and_process_voice
 from modules.voice_receiver import VoiceReceiver
 from utils.cookie_manager import is_cookie_error
+from utils.dave_guard import DaveNotReadyError
 from utils.error_handler import log_exception
 from utils.spotify_utils import get_spotify_token, search_spotify_track
 from utils.stt_queue import stt_queue_manager
@@ -514,24 +515,22 @@ class MusicPlayer:
                 if not guild:
                     return "No se pudo determinar a qué servidor perteneces."
             else:
-                fallback_guild = None
-                fallback_member = None
+                # Fail closed if the user is connected to voice in more than one guild
+                voice_matches: list[tuple[Any, Any]] = []
                 for g in self.bot.guilds:
                     m = g.get_member(user_id)
-                    if m:
-                        if getattr(m, "voice", None) is not None:
-                            guild = g
-                            member = m
-                            break
-                        if fallback_guild is None:
-                            fallback_guild = g
-                            fallback_member = m
-                if guild is None:
-                    guild = fallback_guild
-                    member = fallback_member
-                if not guild:
-                    return "No se pudo determinar a qué servidor perteneces."
-                guild_id = guild.id
+                    if m and getattr(m, "voice", None) is not None and getattr(m.voice, "channel", None) is not None:
+                        voice_matches.append((g, m))
+                if len(voice_matches) > 1:
+                    return (
+                        "Estás conectado a canales de voz en varios servidores; "
+                        "indica explícitamente el servidor donde quieres reproducir."
+                    )
+                if len(voice_matches) == 1:
+                    guild, member = voice_matches[0]
+                    guild_id = guild.id
+                else:
+                    return "No se pudo determinar un único servidor con canal de voz activo."
 
             if not self.is_connected(guild_id):
                 if not member or not member.voice or not member.voice.channel:
@@ -1220,25 +1219,57 @@ class MusicPlayer:
                 self.voice_command_mode[guild_id][uid] = False
         logger.info(f"[Guild {guild_id}] Modo comandos de voz cedido al nuevo propietario del sink.")
 
-    async def start_voice_command_mode(self, user_id: int) -> str:
+    async def start_voice_command_mode(
+        self,
+        user_id: int,
+        guild_id: int | None = None,
+        voice_channel: Any | None = None,
+    ) -> str:
         guild = None
         member = None
-        for g in self.bot.guilds:
-            m = g.get_member(user_id)
-            if m:
-                guild = g
-                member = m
-                break
-        if not guild or not member:
-            return "No se pudo determinar a qué servidor perteneces."
+        if guild_id is not None:
+            guild = self.bot.get_guild(guild_id)
+            if not guild:
+                return "No se pudo encontrar el servidor indicado."
+            member = guild.get_member(user_id)
+            if not member:
+                return "No perteneces al servidor indicado."
+        else:
+            # Fail closed on legacy callers without guild_id when ambiguous across guilds
+            voice_matches: list[tuple[Any, Any]] = []
+            for g in self.bot.guilds:
+                m = g.get_member(user_id)
+                if m and getattr(m, "voice", None) is not None and getattr(m.voice, "channel", None) is not None:
+                    voice_matches.append((g, m))
+            if len(voice_matches) > 1:
+                return (
+                    "No se puede iniciar escucha sin especificar el servidor porque estás "
+                    "conectado a voz en varios servidores."
+                )
+            if len(voice_matches) == 1:
+                guild, member = voice_matches[0]
+                guild_id = guild.id
+            else:
+                return "Necesitas estar en un canal de voz en un servidor para usar comandos de voz."
 
-        guild_id = guild.id
         if not member.voice or not member.voice.channel:
             return "Necesitas estar en un canal de voz para usar comandos de voz."
 
+        member_vc = member.voice.channel
+        member_vc_guild = getattr(member_vc, "guild", None)
+        if member_vc_guild is not None and member_vc_guild.id != guild_id:
+            return "Tu canal de voz no pertenece al servidor indicado."
+
+        if voice_channel is not None:
+            arg_vc_guild = getattr(voice_channel, "guild", None)
+            if arg_vc_guild is not None and arg_vc_guild.id != guild_id:
+                return "El canal de voz indicado no pertenece a este servidor."
+            if member_vc.id != voice_channel.id:
+                return "No estás conectado al mismo canal de voz indicado."
+
         try:
-            join_success = await self.join_voice_channel(member.voice.channel, require_receive=True)
-        except (VoiceReceiveUnavailableError, VoiceClientUpgradeBlockedError) as e:
+            join_success = await self.join_voice_channel(member_vc, require_receive=True)
+        except (VoiceReceiveUnavailableError, VoiceClientUpgradeBlockedError, DaveNotReadyError) as e:
             return f"❌ {e}"
         if not join_success:
             return "No pude unirme a tu canal de voz."
@@ -1261,7 +1292,12 @@ class MusicPlayer:
                     session_manager=self._vsm,
                 )
                 await self.voice_receivers[guild_id].setup_receiver()
-        except (VoiceReceiveUnavailableError, VoiceClientUpgradeBlockedError, VoiceClientUnavailableError) as e:
+        except (
+            VoiceReceiveUnavailableError,
+            VoiceClientUpgradeBlockedError,
+            VoiceClientUnavailableError,
+            DaveNotReadyError,
+        ) as e:
             return f"❌ {e}"
 
         self.voice_receivers[guild_id].authorize_user(user_id)

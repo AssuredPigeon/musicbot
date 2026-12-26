@@ -182,8 +182,15 @@ async def listen(ctx):
             await ctx.send("Necesitas estar en un canal de voz primero.")
             return
             
+        if not ctx.guild:
+            await ctx.send("Este comando solo funciona dentro de un servidor.")
+            return
         guild_id = ctx.guild.id
         voice_channel = ctx.author.voice.channel
+        vc_guild = getattr(voice_channel, "guild", None)
+        if vc_guild is not None and vc_guild.id != guild_id:
+            await ctx.send("Tu canal de voz no pertenece a este servidor.")
+            return
 
         # Unirse al canal si no lo está ya
         if not music_player.is_connected(guild_id):
@@ -192,8 +199,12 @@ async def listen(ctx):
         # Guardar el canal de texto donde se activó la escucha (para responder aquí)
         music_player.set_voice_text_channel(guild_id, ctx.channel.id)
 
-        # Activar modo escucha
-        response = await music_player.start_voice_command_mode(ctx.author.id)
+        # Activar modo escucha propagando guild_id explícito
+        response = await music_player.start_voice_command_mode(
+            ctx.author.id,
+            guild_id=guild_id,
+            voice_channel=voice_channel,
+        )
         if response and not response.startswith("No") and not response.startswith("❌"):
             await ctx.send(response)
         else:
@@ -366,6 +377,13 @@ async def slash_listen(interaction: discord.Interaction):
             
         voice_channel = interaction.user.voice.channel
         guild_id = interaction.guild_id
+        if guild_id is None:
+            await interaction.response.send_message("Este comando solo funciona dentro de un servidor.", ephemeral=True)
+            return
+        vc_guild = getattr(voice_channel, "guild", None)
+        if vc_guild is not None and vc_guild.id != guild_id:
+            await interaction.response.send_message("Tu canal de voz no pertenece a este servidor.", ephemeral=True)
+            return
         await interaction.response.defer(thinking=True)
 
         # Unirse al canal si no lo está ya
@@ -375,8 +393,12 @@ async def slash_listen(interaction: discord.Interaction):
         # Guardar el canal de texto donde se activó la escucha (para responder aquí)
         music_player.set_voice_text_channel(guild_id, interaction.channel_id)
 
-        # Activar modo escucha
-        response = await music_player.start_voice_command_mode(interaction.user.id)
+        # Activar modo escucha propagando guild_id explícito
+        response = await music_player.start_voice_command_mode(
+            interaction.user.id,
+            guild_id=guild_id,
+            voice_channel=voice_channel,
+        )
         if response and not response.startswith("No") and not response.startswith("❌"):
             await interaction.followup.send(response)
         else:
@@ -1637,20 +1659,31 @@ async def automsg_trigger_error(interaction: discord.Interaction, error):
 # Más comandos aquí...
 
 # Función para manejar comandos de voz recibidos
-async def handle_voice_command(user_id, transcription, intent, entities):
-    """Procesa comandos recibidos por voz"""
+async def handle_voice_command(user_id, transcription, intent, entities, guild_id=None):
+    """Procesa comandos recibidos por voz de forma aislada por servidor."""
     try:
-        # Obtener el guild del usuario
         guild = None
-        for g in bot.guilds:
-            member = g.get_member(user_id)
-            if member:
-                guild = g
-                break
-                
-        if not guild:
-            logger.warning(f"No se pudo encontrar guild para el usuario {user_id}")
-            return
+        if guild_id is not None:
+            guild = bot.get_guild(guild_id)
+            if not guild:
+                logger.warning(f"No se pudo encontrar el guild {guild_id} para el usuario {user_id}")
+                return
+            if not guild.get_member(user_id):
+                logger.warning(f"El usuario {user_id} no pertenece al guild {guild_id}")
+                return
+        else:
+            # Fail closed si el usuario está en voz en múltiples servidores
+            matches = []
+            for g in bot.guilds:
+                member = g.get_member(user_id)
+                if member and getattr(member, "voice", None) is not None and getattr(member.voice, "channel", None) is not None:
+                    matches.append(g)
+            if len(matches) != 1:
+                logger.warning(
+                    f"Resolución de guild ambigua o vacía ({len(matches)}) para el usuario {user_id}"
+                )
+                return
+            guild = matches[0]
             
         # Crear un contexto similar para procesar el comando
         if intent == "reproducir_cancion":
@@ -1665,7 +1698,8 @@ async def handle_voice_command(user_id, transcription, intent, entities):
             if query:
                 response = await music_player.play_song(query, user_id, guild_id=guild.id)
                 # Enviar respuesta al canal de texto asociado con el canal de voz
-                if music_player.voice_client and music_player.voice_client.channel:
+                vc = music_player.voice_clients.get(guild.id)
+                if vc and getattr(vc, "channel", None):
                     text_channels = guild.text_channels
                     if text_channels:
                         await text_channels[0].send(f"Comando de voz: {response}")
