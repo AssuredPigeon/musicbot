@@ -16,25 +16,48 @@ from typing import Any, Callable, Literal
 
 import discord
 
+from utils.dave_guard import (
+    DaveNotReadyError,
+    check_voice_recv_compatibility,
+    ensure_dave_ready_for_receive,
+    install_dave_fail_closed_guard,
+    is_dave_ready,
+)
+
 logger = logging.getLogger("musicbot.voice_session")
 
 CONNECT_INTERNAL_TIMEOUT_S = 10.0
 CONNECT_OUTER_TIMEOUT_S = 12.0
 MOVE_TIMEOUT_S = 10.0
+DAVE_READY_TIMEOUT_S = 5.0
 
-try:
-    from discord.ext import voice_recv  # type: ignore
+_VR_COMPAT = check_voice_recv_compatibility()
+VOICE_RECV_INCOMPATIBLE_REASON: str = _VR_COMPAT.reason
+if _VR_COMPAT.compatible:
+    try:
+        from discord.ext import voice_recv  # type: ignore
 
-    HAS_VOICE_RECV = True
-    AudioSinkBase = voice_recv.AudioSink
-    VoiceDataType = voice_recv.VoiceData
-    VoiceRecvClientCls = voice_recv.VoiceRecvClient
-except Exception as _exc:  # pragma: no cover - fallback defensivo
+        HAS_VOICE_RECV = True
+        AudioSinkBase = voice_recv.AudioSink
+        VoiceDataType = voice_recv.VoiceData
+        VoiceRecvClientCls = voice_recv.VoiceRecvClient
+        install_dave_fail_closed_guard()
+    except Exception as _exc:  # pragma: no cover - fallback defensivo
+        HAS_VOICE_RECV = False
+        AudioSinkBase = object
+        VoiceDataType = Any
+        VoiceRecvClientCls = None
+        VOICE_RECV_INCOMPATIBLE_REASON = f"Error importando discord-ext-voice-recv: {type(_exc).__name__}"
+        logger.warning("discord-ext-voice-recv no disponible (%s). Captura de voz deshabilitada.", _exc)
+else:
     HAS_VOICE_RECV = False
     AudioSinkBase = object
     VoiceDataType = Any
     VoiceRecvClientCls = None
-    logger.warning("discord-ext-voice-recv no disponible (%s). Captura de voz deshabilitada.", _exc)
+    logger.warning(
+        "Recepción de voz deshabilitada (%s). La reproducción musical estándar sigue disponible.",
+        VOICE_RECV_INCOMPATIBLE_REASON,
+    )
 
 
 class VoiceReceiveUnavailableError(RuntimeError):
@@ -647,9 +670,61 @@ class VoiceSessionManager:
         owner_mode: str,
         sink: Any,
         on_revoked: Callable[[], None] | None = None,
+        *,
+        dave_ready_timeout_s: float = DAVE_READY_TIMEOUT_S,
+        require_dave_transport: bool = False,
     ) -> int:
         self._bind_or_assert_loop_thread()
         guild_id = self._require_guild_id(guild_id)
+
+        if not HAS_VOICE_RECV:
+            raise VoiceReceiveUnavailableError(
+                f"La extensión de recepción de audio no está disponible o es incompatible ({VOICE_RECV_INCOMPATIBLE_REASON}). "
+                "La música funciona, pero `/listen` y `/translate` están deshabilitados."
+            )
+
+        # Pre-check rápido bajo lock para preservar errores exactos de Gate 0A (sin mantener lock durante espera DAVE)
+        async with self._get_lock(guild_id):
+            assert self._get_lock(guild_id).locked()
+            if self._closing or self._voice_transitioning.get(guild_id, False):
+                raise VoiceClientUnavailableError(
+                    f"[Guild {guild_id}] VoiceClient no disponible para instalar AudioSink."
+                )
+            rec = self._deferred_disconnect_tasks.get(guild_id)
+            if rec is not None and rec.state == "RUNNING":
+                if rec.aborted_event.is_set() or rec.done_event.is_set():
+                    self._reconcile_aborted_record_locked(guild_id, rec)
+                else:
+                    raise VoiceClientUnavailableError(
+                        f"[Guild {guild_id}] Desconexión RUNNING en progreso."
+                    )
+            vc_state = _probe_vc_connected(voice_client)
+            if (
+                guild_id in self._unreconciled_voice_clients
+                or self.voice_clients.get(guild_id) is not voice_client
+                or vc_state is not True
+            ):
+                if voice_client is self.voice_clients.get(guild_id) and vc_state is None:
+                    self._register_unreconciled_locked(
+                        guild_id, voice_client, "CANCELLED_OR_INDETERMINATE"
+                    )
+                    self._emit_vc_lifecycle_change(
+                        guild_id, vc=voice_client, physically_disconnected=False
+                    )
+                raise VoiceClientUnavailableError(
+                    f"[Guild {guild_id}] VoiceClient inválido, desconectado o pendiente de reconciliación."
+                )
+            if not self.supports_voice_receive(voice_client):
+                raise VoiceReceiveUnavailableError(
+                    "El VoiceClient conectado no soporta recepción de audio (`VoiceRecvClient`)."
+                )
+
+        # Esperar negociación/renegociación DAVE FUERA de _get_lock(guild_id)
+        await ensure_dave_ready_for_receive(
+            voice_client,
+            timeout_s=dave_ready_timeout_s,
+            require_transport=require_dave_transport,
+        )
 
         async with self._get_lock(guild_id):
             assert self._get_lock(guild_id).locked()
@@ -689,6 +764,12 @@ class VoiceSessionManager:
             if not self.supports_voice_receive(voice_client):
                 raise VoiceReceiveUnavailableError(
                     "El VoiceClient conectado no soporta recepción de audio (`VoiceRecvClient`)."
+                )
+
+            # Re-verificar DAVE bajo lock justo antes de listen() (bloqueo fail-closed ante cambios de estado)
+            if not is_dave_ready(voice_client, require_transport=require_dave_transport):
+                raise DaveNotReadyError(
+                    f"[Guild {guild_id}] Sesión DAVE dejó de estar lista antes de instalar AudioSink."
                 )
 
             if (

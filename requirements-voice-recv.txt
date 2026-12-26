@@ -1,0 +1,22 @@
+# ============================================================
+#  MusicBot - Dependencia OPCIONAL de recepción de voz (DAVE)
+# ============================================================
+#
+# Procedencia:
+#   PR #65 (aún no publicado en PyPI), licencia MIT.
+#   Fijado por commit SHA completo de 40 caracteres para reproducibilidad.
+#   Probado junto con: discord.py[voice]==2.7.1 y davey==0.1.7.
+#
+# Instalación recomendada (evita sobreescribir pines de requirements.txt):
+#   pip install -r requirements.txt
+#   pip install --no-deps -r requirements-voice-recv.txt
+#
+# Limitaciones conocidas:
+#   - Depende de un commit en GitHub fuera de PyPI; si el fork se elimina o
+#     cambia incompatibilidades, utils/dave_guard.py deshabilita la recepción
+#     de forma segura manteniendo la reproducción musical con discord.VoiceClient.
+#   - Incluye un guard fail-closed en runtime (utils/dave_guard.py) para
+#     descartar paquetes no cifrados (UnencryptedWhenPassthroughDisabled) en
+#     lugar de pasarlos al decodificador Opus.
+
+discord-ext-voice-recv @ git+https://github.com/idoldange/discord-ext-voice-recv.git@4da8413355893ed93798be9b4f3a07bc083875f6

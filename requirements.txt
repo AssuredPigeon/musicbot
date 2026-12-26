@@ -3,9 +3,15 @@
 #  Instalar con: pip install -r requirements.txt
 # ============================================================
 
-# ── Discord ─────────────────────────────────────────────────
-discord.py[voice]==2.5.2        # discord.py fijado y probado
-discord-ext-voice-recv==0.4.2a145  # Extensión AudioSink / VoiceRecvClient fijada (ARM64 probado)
+# ── Discord (con soporte DAVE obligatorio desde 2026) ───────
+discord.py[voice]==2.7.1        # discord.py 2.7+ incorpora soporte DAVE (E2EE de voz)
+davey==0.1.7                    # Fijado: davey 0.2.1 rompe handshake DAVE con discord.py 2.7.1
+
+# Nota sobre recepción de voz (/listen y /translate):
+#   discord-ext-voice-recv es OPCIONAL y se instala aparte desde:
+#     pip install --no-deps -r requirements-voice-recv.txt
+#   Si no está instalado o es incompatible con DAVE, la reproducción musical
+#   sigue funcionando usando discord.VoiceClient estándar.
 
 # ── Transcripción de voz ─────────────────────────────────────
 openai-whisper>=20231117        # Whisper local (motor principal, gratis)
