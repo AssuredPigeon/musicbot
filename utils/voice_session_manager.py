@@ -18,6 +18,7 @@ import discord
 
 from utils.dave_guard import (
     DaveNotReadyError,
+    VoiceReceiveCapability,
     check_voice_recv_compatibility,
     ensure_dave_ready_for_receive,
     install_dave_fail_closed_guard,
@@ -31,31 +32,98 @@ CONNECT_OUTER_TIMEOUT_S = 12.0
 MOVE_TIMEOUT_S = 10.0
 DAVE_READY_TIMEOUT_S = 5.0
 
-_VR_COMPAT = check_voice_recv_compatibility()
-VOICE_RECV_INCOMPATIBLE_REASON: str = _VR_COMPAT.reason
-if _VR_COMPAT.compatible:
-    try:
-        from discord.ext import voice_recv  # type: ignore
 
-        HAS_VOICE_RECV = True
-        AudioSinkBase = voice_recv.AudioSink
-        VoiceDataType = voice_recv.VoiceData
-        VoiceRecvClientCls = voice_recv.VoiceRecvClient
-        install_dave_fail_closed_guard()
-    except Exception as _exc:  # pragma: no cover - fallback defensivo
-        HAS_VOICE_RECV = False
-        AudioSinkBase = object
-        VoiceDataType = Any
-        VoiceRecvClientCls = None
-        VOICE_RECV_INCOMPATIBLE_REASON = f"Error importando discord-ext-voice-recv: {type(_exc).__name__}"
-        logger.warning("discord-ext-voice-recv no disponible (%s). Captura de voz deshabilitada.", _exc)
-else:
-    HAS_VOICE_RECV = False
-    AudioSinkBase = object
-    VoiceDataType = Any
-    VoiceRecvClientCls = None
+def initialize_voice_recv_support(
+    *,
+    voice_recv_mod: Any = None,
+    opus_mod: Any = None,
+    discord_mod: Any = None,
+    davey_mod: Any = None,
+    guard_installer: Callable[..., bool] | None = None,
+) -> tuple[bool, VoiceReceiveCapability, str, Any, Any, Any]:
+    """Verifica disponibilidad, compatibilidad e instalación efectiva del guard fail-closed."""
+    compat = check_voice_recv_compatibility(
+        voice_recv_mod=voice_recv_mod,
+        opus_mod=opus_mod,
+        discord_mod=discord_mod,
+    )
+    if not compat.available:
+        return False, VoiceReceiveCapability.EXTENSION_MISSING, compat.reason, object, Any, None
+    if not compat.compatible:
+        return (
+            False,
+            VoiceReceiveCapability.EXTENSION_INCOMPATIBLE,
+            compat.reason,
+            object,
+            Any,
+            None,
+        )
+
+    vr = voice_recv_mod
+    if vr is None:
+        try:
+            from discord.ext import voice_recv as _vr  # type: ignore
+
+            vr = _vr
+        except Exception as exc:
+            return (
+                False,
+                VoiceReceiveCapability.EXTENSION_MISSING,
+                f"Error importando discord-ext-voice-recv: {type(exc).__name__}",
+                object,
+                Any,
+                None,
+            )
+
+    installer = guard_installer or install_dave_fail_closed_guard
+    try:
+        if guard_installer is None:
+            installed = bool(installer(opus_mod=opus_mod, davey_mod=davey_mod))
+        else:
+            installed = bool(installer())
+    except Exception as exc:
+        return (
+            False,
+            VoiceReceiveCapability.GUARD_NOT_INSTALLED,
+            f"Error instalando protección DAVE fail-closed: {type(exc).__name__}",
+            object,
+            Any,
+            None,
+        )
+
+    if not installed:
+        return (
+            False,
+            VoiceReceiveCapability.GUARD_NOT_INSTALLED,
+            "No se pudo instalar la protección DAVE fail-closed en PacketDecoder._dave_decrypt_inner.",
+            object,
+            Any,
+            None,
+        )
+
+    return (
+        True,
+        VoiceReceiveCapability.AVAILABLE,
+        "compatible",
+        vr.AudioSink,
+        vr.VoiceData,
+        vr.VoiceRecvClient,
+    )
+
+
+(
+    HAS_VOICE_RECV,
+    VOICE_RECV_STATUS,
+    VOICE_RECV_INCOMPATIBLE_REASON,
+    AudioSinkBase,
+    VoiceDataType,
+    VoiceRecvClientCls,
+) = initialize_voice_recv_support()
+
+if not HAS_VOICE_RECV:
     logger.warning(
-        "Recepción de voz deshabilitada (%s). La reproducción musical estándar sigue disponible.",
+        "Recepción de voz deshabilitada [status=%s] (%s). La reproducción musical estándar sigue disponible.",
+        VOICE_RECV_STATUS.value,
         VOICE_RECV_INCOMPATIBLE_REASON,
     )
 
@@ -672,7 +740,7 @@ class VoiceSessionManager:
         on_revoked: Callable[[], None] | None = None,
         *,
         dave_ready_timeout_s: float = DAVE_READY_TIMEOUT_S,
-        require_dave_transport: bool = False,
+        require_dave_transport: bool = True,
     ) -> int:
         self._bind_or_assert_loop_thread()
         guild_id = self._require_guild_id(guild_id)

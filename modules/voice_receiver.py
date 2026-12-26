@@ -24,6 +24,7 @@ from utils.audio_utils import detect_voice_activity, save_audio_to_file
 from utils.voice_session_manager import (
     AudioSinkBase,
     HAS_VOICE_RECV,
+    VoiceClientUnavailableError,
     VoiceDataType,
     VoiceReceiveUnavailableError,
     VoiceSessionManager,
@@ -196,21 +197,22 @@ class VoiceReceiver:
             return
 
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
+        if guild_id is None:
+            raise VoiceClientUnavailableError(
+                "No se puede instalar AudioSink sin un guild_id válido."
+            )
         self._sink = DiscordAudioSink(
             allowed_users=self._allowed_users,
             max_buffer_bytes=self._max_buffer_bytes,
         )
         try:
-            if guild_id is not None:
-                self._session_token = await self._vsm.acquire_sink(
-                    guild_id=guild_id,
-                    voice_client=self.voice_client,
-                    owner_mode="voice_commands",
-                    sink=self._sink,
-                    on_revoked=self._handle_revoked,
-                )
-            else:
-                self.voice_client.listen(self._sink)
+            self._session_token = await self._vsm.acquire_sink(
+                guild_id=guild_id,
+                voice_client=self.voice_client,
+                owner_mode="voice_commands",
+                sink=self._sink,
+                on_revoked=self._handle_revoked,
+            )
             logger.info("AudioSink instalado correctamente en el VoiceClient.")
         except Exception as e:
             logger.error(f"No se pudo instalar el AudioSink: {e}")
