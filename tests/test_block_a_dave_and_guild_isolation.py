@@ -1004,5 +1004,550 @@ class TestBlockAMultiGuildIsolation(unittest.IsolatedAsyncioTestCase):
                 await vsm.aclose()
 
 
+def _unwrap_cmd_cb(cmd):
+    return getattr(cmd, "callback", cmd)
+
+
+class _FakeInteractionResponse:
+    def __init__(self, defer_entered: asyncio.Event | None = None, defer_release: asyncio.Event | None = None):
+        self._done = False
+        self.messages: list[tuple[str, bool]] = []
+        self._defer_entered = defer_entered
+        self._defer_release = defer_release
+
+    def is_done(self) -> bool:
+        return self._done
+
+    async def defer(self, *, thinking: bool = False):
+        if self._defer_entered is not None:
+            self._defer_entered.set()
+        if self._defer_release is not None:
+            await self._defer_release.wait()
+        self._done = True
+
+    async def send_message(self, content: str, *, ephemeral: bool = False):
+        self._done = True
+        self.messages.append((content, ephemeral))
+
+
+class _FakeFollowup:
+    def __init__(self):
+        self.messages: list[tuple[str, bool]] = []
+
+    async def send(self, content: str, *, ephemeral: bool = False):
+        self.messages.append((content, ephemeral))
+
+
+class _FakeInteraction:
+    def __init__(
+        self,
+        guild_id: int,
+        channel_id: int,
+        user: _FakeMember,
+        *,
+        defer_entered: asyncio.Event | None = None,
+        defer_release: asyncio.Event | None = None,
+    ):
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.user = user
+        self.response = _FakeInteractionResponse(defer_entered, defer_release)
+        self.followup = _FakeFollowup()
+
+
+class _FakeCtx:
+    def __init__(self, guild: _FakeGuild, channel_id: int, author: _FakeMember):
+        self.guild = guild
+        self.channel = types.SimpleNamespace(id=channel_id)
+        self.author = author
+        self.messages: list[str] = []
+
+    async def send(self, content: str):
+        self.messages.append(content)
+
+
+class TestBlockARound3BotHandlersP04(unittest.IsolatedAsyncioTestCase):
+    def _build_env(self):
+        import modules.bot_client as bc
+
+        g = _FakeGuild(700, "HandlersGuild")
+        ch = _FakeVoiceChannel(
+            g, 7000, "VC-Handlers", vc_factory=lambda c, cls=None: base_reg.FakeVoiceRecvClient(c, hold_play=True)
+        )
+        member = _FakeMember(7, ch)
+        g._members[7] = member
+        bot = _FakeBot([g])
+        vsm = VoiceSessionManager()
+        mp = MusicPlayer(bot, session_manager=vsm)
+        return bc, mp, vsm, g, ch, member
+
+    async def test_p04_slash_listen_stop_during_join_single_join_and_no_text_channel_leak(self):
+        bc, mp, vsm, g, ch, member = self._build_env()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        join_calls = 0
+        orig_join = mp.join_voice_channel
+
+        async def _gated_join(*args, **kwargs):
+            nonlocal join_calls
+            join_calls += 1
+            entered.set()
+            await release.wait()
+            return await orig_join(*args, **kwargs)
+
+        slash_listen_cb = _unwrap_cmd_cb(bc.slash_listen)
+        slash_stop_cb = _unwrap_cmd_cb(bc.slash_stop_listen)
+
+        inter_start = _FakeInteraction(g.id, 9001, member)
+        inter_stop = _FakeInteraction(g.id, 9002, member)
+
+        with patch.object(bc, "music_player", mp), patch(
+            "utils.voice_session_manager.HAS_VOICE_RECV", True
+        ), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(mp, "join_voice_channel", side_effect=_gated_join), patch.object(
+            MusicPlayer, "_voice_command_loop", return_value=None
+        ):
+            t_start = asyncio.create_task(slash_listen_cb(inter_start))
+            await entered.wait()
+            await slash_stop_cb(inter_stop)
+            self.assertIn("desactivado", inter_stop.followup.messages[0][0])
+
+            release.set()
+            await t_start
+            self.assertEqual(join_calls, 1)
+            self.assertIn("cancelada", inter_start.followup.messages[0][0])
+            self.assertFalse(mp.voice_command_mode.get(g.id, {}).get(7, False))
+            self.assertNotIn(g.id, mp._voice_text_channels)
+            self.assertEqual(mp._pending_listen_requests, {})
+        await vsm.aclose()
+
+    async def test_p04_slash_listen_stop_during_defer_skips_join(self):
+        bc, mp, vsm, g, _ch, member = self._build_env()
+        defer_entered = asyncio.Event()
+        defer_release = asyncio.Event()
+        join_calls = 0
+
+        async def _spy_join(*args, **kwargs):
+            nonlocal join_calls
+            join_calls += 1
+            return True
+
+        slash_listen_cb = _unwrap_cmd_cb(bc.slash_listen)
+        slash_stop_cb = _unwrap_cmd_cb(bc.slash_stop_listen)
+        inter_start = _FakeInteraction(
+            g.id, 9001, member, defer_entered=defer_entered, defer_release=defer_release
+        )
+        inter_stop = _FakeInteraction(g.id, 9002, member)
+
+        with patch.object(bc, "music_player", mp), patch.object(
+            mp, "join_voice_channel", side_effect=_spy_join
+        ):
+            t_start = asyncio.create_task(slash_listen_cb(inter_start))
+            await defer_entered.wait()
+            await slash_stop_cb(inter_stop)
+            self.assertIn("desactivado", inter_stop.followup.messages[0][0])
+
+            defer_release.set()
+            await t_start
+            self.assertEqual(join_calls, 0)
+            self.assertIn("cancelada", inter_start.followup.messages[0][0])
+            self.assertFalse(mp.voice_command_mode.get(g.id, {}).get(7, False))
+            self.assertNotIn(g.id, mp._voice_text_channels)
+            self.assertEqual(mp._pending_listen_requests, {})
+        await vsm.aclose()
+
+    async def test_p04_prefix_listen_stop_during_join_single_join(self):
+        bc, mp, vsm, g, _ch, member = self._build_env()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        join_calls = 0
+        orig_join = mp.join_voice_channel
+
+        async def _gated_join(*args, **kwargs):
+            nonlocal join_calls
+            join_calls += 1
+            entered.set()
+            await release.wait()
+            return await orig_join(*args, **kwargs)
+
+        prefix_listen_cb = _unwrap_cmd_cb(bc.listen)
+        prefix_stop_cb = _unwrap_cmd_cb(bc.stop_listen)
+        ctx_start = _FakeCtx(g, 9003, member)
+        ctx_stop = _FakeCtx(g, 9004, member)
+
+        with patch.object(bc, "music_player", mp), patch(
+            "utils.voice_session_manager.HAS_VOICE_RECV", True
+        ), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(mp, "join_voice_channel", side_effect=_gated_join), patch.object(
+            MusicPlayer, "_voice_command_loop", return_value=None
+        ):
+            t_start = asyncio.create_task(prefix_listen_cb(ctx_start))
+            await entered.wait()
+            await prefix_stop_cb(ctx_stop)
+            self.assertIn("desactivado", ctx_stop.messages[0])
+
+            release.set()
+            await t_start
+            self.assertEqual(join_calls, 1)
+            self.assertIn("cancelada", ctx_start.messages[0])
+            self.assertFalse(mp.voice_command_mode.get(g.id, {}).get(7, False))
+            self.assertNotIn(g.id, mp._voice_text_channels)
+            self.assertEqual(mp._pending_listen_requests, {})
+        await vsm.aclose()
+
+    async def test_p04_stale_slash_stop_suspended_in_defer_does_not_kill_newer_listen(self):
+        bc, mp, vsm, g, _ch, member = self._build_env()
+        stop_defer_entered = asyncio.Event()
+        stop_defer_release = asyncio.Event()
+        slash_listen_cb = _unwrap_cmd_cb(bc.slash_listen)
+        slash_stop_cb = _unwrap_cmd_cb(bc.slash_stop_listen)
+
+        with patch.object(bc, "music_player", mp), patch(
+            "utils.voice_session_manager.HAS_VOICE_RECV", True
+        ), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(MusicPlayer, "_voice_command_loop", return_value=None):
+            inter_1 = _FakeInteraction(g.id, 9101, member)
+            await slash_listen_cb(inter_1)
+            self.assertTrue(mp.voice_command_mode[g.id][7])
+
+            inter_stop = _FakeInteraction(
+                g.id, 9102, member, defer_entered=stop_defer_entered, defer_release=stop_defer_release
+            )
+            t_stop = asyncio.create_task(slash_stop_cb(inter_stop))
+            await stop_defer_entered.wait()
+
+            # Mientras /stop_listen espera su defer(), llega un nuevo /listen legítimo
+            inter_2 = _FakeInteraction(g.id, 9103, member)
+            await slash_listen_cb(inter_2)
+            gen_after_new = mp._listen_gen[(g.id, 7)]
+            self.assertTrue(mp.voice_command_mode[g.id][7])
+            self.assertIn(g.id, mp.voice_receivers)
+
+            # Reanudar /stop_listen antiguo -> NO debe desactivar la sesión nueva
+            stop_defer_release.set()
+            await t_stop
+            self.assertEqual(mp._listen_gen[(g.id, 7)], gen_after_new)
+            self.assertTrue(mp.voice_command_mode[g.id][7])
+            self.assertIn(g.id, mp.voice_receivers)
+
+            await mp.stop_voice_command_mode(guild_id=g.id, user_id=7)
+        await vsm.aclose()
+
+
+class TestBlockARound3SinkOwnerProtectionP05(unittest.IsolatedAsyncioTestCase):
+    async def test_p05_cancelled_listen_preserves_translator_owner_and_deferred_disconnect(self):
+        g = _FakeGuild(800, "OwnerGuild")
+        vc_cls = base_reg.FakeVoiceRecvClient
+        conn = _FakeConnection(proto=1, can_encrypt=False, session=_FakeDaveSession(ready=False, epoch=0))
+
+        def _factory(c, cls=None):
+            obj = vc_cls(c, hold_play=True, dave_conn=conn)
+            obj.listen_calls = 0
+            orig_listen = obj.listen
+
+            def _spy_listen(sink):
+                obj.listen_calls += 1
+                return orig_listen(sink)
+
+            obj.listen = _spy_listen
+            return obj
+
+        ch = _FakeVoiceChannel(g, 8000, "VC-Owner", vc_factory=_factory)
+        g._members[7] = _FakeMember(7, ch)
+        bot = _FakeBot([g])
+        vsm = VoiceSessionManager()
+        mp = MusicPlayer(bot, session_manager=vsm)
+
+        revoked_calls = 0
+
+        def _on_tr_revoked():
+            nonlocal revoked_calls
+            revoked_calls += 1
+
+        tr_sink = types.SimpleNamespace(cleanup=lambda: None)
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", vc_cls
+        ), patch.object(MusicPlayer, "_voice_command_loop", return_value=None):
+            vc = await vsm.ensure_voice_client(ch, require_receive=True)
+            # Translator adquiere inicialmente con DAVE listo
+            conn.dave_session.ready = True
+            conn.can_encrypt = True
+            tr_tok = await vsm.acquire_sink(g.id, vc, "translator", tr_sink, on_revoked=_on_tr_revoked)
+            self.assertEqual(vc.listen_calls, 1)
+
+            # Poner DAVE en renegociación para retener /listen en ensure_dave_ready_for_receive
+            conn.dave_session.ready = False
+            conn.can_encrypt = False
+            dave_entered = asyncio.Event()
+            dave_release = asyncio.Event()
+
+            import utils.voice_session_manager as vsm_mod
+
+            orig_ensure_dave = vsm_mod.ensure_dave_ready_for_receive
+
+            async def _gated_ensure_dave(*args, **kwargs):
+                # Registrar desconexión diferida pendiente una vez pasada la conexión inicial
+                # para verificar que la revalidación bajo lock en acquire_sink() NO la cancela.
+                vsm._deferred_disconnects[g.id] = (999, vc, lambda _c: None)
+                dave_entered.set()
+                await dave_release.wait()
+                return await orig_ensure_dave(*args, **kwargs)
+
+            with patch.object(vsm_mod, "ensure_dave_ready_for_receive", side_effect=_gated_ensure_dave):
+                t_listen = asyncio.create_task(
+                    mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch)
+                )
+                await dave_entered.wait()
+
+                # Cancelar /listen mientras espera DAVE
+                stop_msg = await mp.stop_voice_command_mode(guild_id=g.id, user_id=7)
+                self.assertIn("desactivado", stop_msg)
+
+                # Terminar espera DAVE con sesión lista -> NO debe revocar al traductor
+                conn.dave_session.ready = True
+                conn.can_encrypt = True
+                dave_release.set()
+                listen_msg = await t_listen
+
+            self.assertIn("cancelada", listen_msg)
+            self.assertEqual(revoked_calls, 0)
+            self.assertEqual(vc.listen_calls, 1)
+            self.assertEqual(vc.stop_listening_calls, 0)
+            self.assertEqual(vsm.get_active_owner(g.id), "translator")
+            self.assertEqual(vsm.get_active_token(g.id), tr_tok)
+            self.assertIn(g.id, vsm._deferred_disconnects)
+
+            vsm._deferred_disconnects.pop(g.id, None)
+            vsm.release_sink(g.id, tr_tok, vc)
+        await vsm.aclose()
+
+    async def test_p05_cancelled_translator_start_preserves_voice_commands_owner(self):
+        g = _FakeGuild(801, "OwnerGuildTr")
+        vc_cls = base_reg.FakeVoiceRecvClient
+        ch = _FakeVoiceChannel(g, 8010, "VC-OwnerTr", vc_factory=lambda c, cls=None: vc_cls(c, hold_play=True))
+        bot = _FakeBot([g])
+        vsm = VoiceSessionManager()
+
+        vc_revoked = 0
+
+        def _on_vc_revoked():
+            nonlocal vc_revoked
+            vc_revoked += 1
+
+        vc_sink = DiscordAudioSink(allowed_users={99})
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", vc_cls
+        ):
+            vc = await vsm.ensure_voice_client(ch, require_receive=True)
+            vc_tok = await vsm.acquire_sink(
+                g.id, vc, "voice_commands", vc_sink, on_revoked=_on_vc_revoked
+            )
+            sess = TranslatorSession(g.id, bot, session_manager=vsm)
+
+            dave_entered = asyncio.Event()
+            dave_release = asyncio.Event()
+            import utils.voice_session_manager as vsm_mod
+
+            orig_ensure_dave = vsm_mod.ensure_dave_ready_for_receive
+
+            async def _gated_ensure_dave(*args, **kwargs):
+                dave_entered.set()
+                await dave_release.wait()
+                return await orig_ensure_dave(*args, **kwargs)
+
+            with patch.object(vsm_mod, "ensure_dave_ready_for_receive", side_effect=_gated_ensure_dave):
+                t_tr = asyncio.create_task(sess.start(ch, text_channel_id=555))
+                await dave_entered.wait()
+                await sess.stop()
+                dave_release.set()
+                with self.assertRaises(vsm_mod.SinkAcquisitionCancelledError):
+                    await t_tr
+
+            self.assertEqual(vc_revoked, 0)
+            self.assertEqual(vsm.get_active_owner(g.id), "voice_commands")
+            self.assertEqual(vsm.get_active_token(g.id), vc_tok)
+            self.assertFalse(sess._listening_active)
+            self.assertIsNone(sess._tts_task)
+            self.assertIsNone(sess._text_channel_id)
+            vsm.release_sink(g.id, vc_tok, vc)
+        await vsm.aclose()
+
+
+class TestBlockARound3RepeatedListenP14(unittest.IsolatedAsyncioTestCase):
+    def _build_env(self):
+        g = _FakeGuild(900, "RepeatGuild")
+        ch1 = _FakeVoiceChannel(
+            g, 9001, "VC-1", vc_factory=lambda c, cls=None: base_reg.FakeVoiceRecvClient(c, hold_play=True)
+        )
+        ch2 = _FakeVoiceChannel(
+            g, 9002, "VC-2", vc_factory=lambda c, cls=None: base_reg.FakeVoiceRecvClient(c, hold_play=True)
+        )
+        member = _FakeMember(7, ch1)
+        g._members[7] = member
+        bot = _FakeBot([g])
+        vsm = VoiceSessionManager()
+        mp = MusicPlayer(bot, session_manager=vsm)
+        return mp, vsm, g, ch1, ch2, member
+
+    async def _hold_loop(self, _gid, _uid, *, listen_gen=None):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise
+
+    async def test_p14_repeated_listen_same_channel_is_idempotent(self):
+        mp, vsm, g, ch1, _ch2, _m = self._build_env()
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(MusicPlayer, "_voice_command_loop", side_effect=self._hold_loop):
+            r1 = await mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch1, text_channel_id=101)
+            self.assertIn("activado", r1)
+            gen1 = mp._listen_gen[(g.id, 7)]
+            task1 = mp._voice_command_tasks[(g.id, 7)]
+            rec1 = mp.voice_receivers[g.id]
+            tok1 = vsm.get_active_token(g.id)
+
+            join_spy_calls = 0
+            acq_spy_calls = 0
+
+            async def _no_join(*a, **k):
+                nonlocal join_spy_calls
+                join_spy_calls += 1
+                return True
+
+            async def _no_acq(*a, **k):
+                nonlocal acq_spy_calls
+                acq_spy_calls += 1
+                return 999
+
+            with patch.object(mp, "join_voice_channel", side_effect=_no_join), patch.object(
+                vsm, "acquire_sink", side_effect=_no_acq
+            ):
+                r2 = await mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch1, text_channel_id=101)
+                self.assertIn("ya está activado", r2)
+
+            self.assertEqual(join_spy_calls, 0)
+            self.assertEqual(acq_spy_calls, 0)
+            self.assertEqual(mp._listen_gen[(g.id, 7)], gen1)
+            self.assertIs(mp._voice_command_tasks[(g.id, 7)], task1)
+            self.assertFalse(task1.done())
+            self.assertIs(mp.voice_receivers[g.id], rec1)
+            self.assertTrue(mp.voice_command_mode[g.id][7])
+            self.assertEqual(rec1._sink.get_allowed_users(), {7})
+            self.assertEqual(vsm.get_active_owner(g.id), "voice_commands")
+            self.assertEqual(vsm.get_active_token(g.id), tok1)
+            self.assertEqual(mp._pending_listen_requests, {})
+
+            await mp.stop_voice_command_mode(guild_id=g.id, user_id=7)
+        await vsm.aclose()
+
+    async def test_p14_second_listen_failure_or_cancel_keeps_prior_active_session(self):
+        mp, vsm, g, ch1, _ch2, _m = self._build_env()
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(MusicPlayer, "_voice_command_loop", side_effect=self._hold_loop):
+            await mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch1, text_channel_id=201)
+            gen1 = mp._listen_gen[(g.id, 7)]
+            task1 = mp._voice_command_tasks[(g.id, 7)]
+            tok1 = vsm.get_active_token(g.id)
+
+            # Forzar fallo de conexión en una segunda solicitud simulando receptor no listo para saltar fast-path
+            orig_has_active = mp._has_active_valid_listen_session
+            with patch.object(mp, "_has_active_valid_listen_session", return_value=False), patch.object(
+                mp, "join_voice_channel", side_effect=DaveNotReadyError("reconnect fail")
+            ):
+                r_fail = await mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch1, text_channel_id=202)
+                self.assertIn("reconnect fail", r_fail)
+
+            self.assertEqual(mp._listen_gen[(g.id, 7)], gen1)
+            self.assertIs(mp._voice_command_tasks[(g.id, 7)], task1)
+            self.assertFalse(task1.done())
+            self.assertTrue(mp.voice_command_mode[g.id][7])
+            self.assertEqual(mp._voice_text_channels[g.id], 201)
+            self.assertEqual(vsm.get_active_token(g.id), tok1)
+            self.assertEqual(mp._pending_listen_requests, {})
+
+            # Segunda solicitud cancelada durante inicialización sin tocar la primera
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _slow_join(*a, **k):
+                entered.set()
+                await release.wait()
+                return True
+
+            with patch.object(mp, "_has_active_valid_listen_session", return_value=False), patch.object(
+                mp, "join_voice_channel", side_effect=_slow_join
+            ):
+                t2 = asyncio.create_task(
+                    mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch1, text_channel_id=203)
+                )
+                await entered.wait()
+                # Reemplazar por un ticket nuevo que se libera sin activar -> cancela t2 sin subir gen1
+                ticket_prev = mp._pending_listen_requests[(g.id, 7)]
+                ticket_prev.cancelled = True
+                release.set()
+                r_cancel = await t2
+                self.assertIn("cancelada", r_cancel)
+
+            self.assertEqual(mp._listen_gen[(g.id, 7)], gen1)
+            self.assertTrue(orig_has_active(g.id, 7, ch1.id))
+            self.assertEqual(mp._voice_text_channels[g.id], 201)
+            self.assertEqual(mp._pending_listen_requests, {})
+            await mp.stop_voice_command_mode(guild_id=g.id, user_id=7)
+        await vsm.aclose()
+
+    async def test_p14_channel_switch_sink_fail_disconnect_and_cleanup(self):
+        # (a) Cambio de canal durante solicitud pendiente -> cancelada fail-closed
+        mp, vsm, g, ch1, ch2, member = self._build_env()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        orig_join = mp.join_voice_channel
+
+        async def _gated_join(*a, **k):
+            entered.set()
+            await release.wait()
+            return await orig_join(*a, **k)
+
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(mp, "join_voice_channel", side_effect=_gated_join), patch.object(
+            MusicPlayer, "_voice_command_loop", side_effect=self._hold_loop
+        ):
+            t = asyncio.create_task(mp.start_voice_command_mode(7, guild_id=g.id, voice_channel=ch1))
+            await entered.wait()
+            member.voice.channel = ch2
+            release.set()
+            res = await t
+            self.assertIn("cancelada", res)
+            self.assertFalse(mp.voice_command_mode.get(g.id, {}).get(7, False))
+            self.assertEqual(mp._pending_listen_requests, {})
+        await vsm.aclose()
+
+        # (b) Fallo de instalación del sink existiendo receptor previo -> sin estados huérfanos
+        mp2, vsm2, g2, ch1_b, _ch2_b, _m2 = self._build_env()
+        with patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ), patch.object(MusicPlayer, "_voice_command_loop", side_effect=self._hold_loop):
+            await mp2.start_voice_command_mode(7, guild_id=g2.id, voice_channel=ch1_b)
+            # Invalidar receptor simulado y fallar acquire_sink
+            mp2.voice_receivers[g2.id]._state = "FAILED"
+            with patch.object(vsm2, "acquire_sink", side_effect=DaveNotReadyError("sink boom")):
+                r_err = await mp2.start_voice_command_mode(7, guild_id=g2.id, voice_channel=ch1_b)
+                self.assertIn("sink boom", r_err)
+            self.assertEqual(mp2._pending_listen_requests, {})
+            self.assertNotIn(g2.id, mp2.voice_receivers)
+            # Limpieza final por desconexión y cleanup
+            await mp2.cleanup()
+            self.assertEqual(mp2._pending_listen_requests, {})
+            self.assertEqual(mp2._voice_command_tasks, {})
+            self.assertFalse(mp2.voice_command_mode.get(g2.id, {}).get(7, False))
+            self.assertIsNone(vsm2.get_active_owner(g2.id))
+        await vsm2.aclose()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
