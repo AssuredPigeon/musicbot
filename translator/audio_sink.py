@@ -49,9 +49,12 @@ class TranslatorAudioSink(AudioSinkBase):
         loop: asyncio.AbstractEventLoop | None = None,
         max_buffer_bytes: int = DEFAULT_MAX_BUFFER_BYTES,
         endpointing_config: EndpointingConfig | None = None,
+        *,
+        pass_generation: bool = False,
     ):
         super().__init__()
         self.on_speech = on_speech
+        self._pass_generation: bool = bool(pass_generation)
         self.active_users: set[int] | None = set(active_users) if active_users is not None else None
         self.max_buffer_bytes: int = max(4, int(max_buffer_bytes))
         base_cfg = endpointing_config or TRANSLATOR_ENDPOINTING_CONFIG
@@ -62,6 +65,7 @@ class TranslatorAudioSink(AudioSinkBase):
         self._endpointing_config: EndpointingConfig = cfg
         self._segmenter = AudioSegmenter(cfg)
         self.dropped_bytes: int = 0
+        self._pending_callback_bytes: dict[int, int] = {}
         if loop is not None:
             self._loop: asyncio.AbstractEventLoop | None = loop
         else:
@@ -106,6 +110,32 @@ class TranslatorAudioSink(AudioSinkBase):
                     self._buffers.pop(uid, None)
                     self._buffer_bytes.pop(uid, None)
                     self._silence_frames.pop(uid, None)
+
+    def get_user_generation(self, user_id: int) -> int:
+        with self._lock:
+            return self._segmenter.get_user_generation(user_id)
+
+    def sync_user_generation(self, user_id: int, consent_gen: int) -> int:
+        with self._lock:
+            return self._segmenter.sync_user_generation(user_id, consent_gen)
+
+    def get_pending_callback_bytes(self, user_id: int | None = None) -> int:
+        with self._lock:
+            if user_id is None:
+                return sum(self._pending_callback_bytes.values())
+            return self._pending_callback_bytes.get(user_id, 0)
+
+    def get_user_buffer_breakdown(self, user_id: int) -> dict[str, int]:
+        with self._lock:
+            active_b = self._segmenter.active_buffered_bytes(user_id)
+            pending_b = self._segmenter.pending_utterance_bytes(user_id)
+            cb_b = self._pending_callback_bytes.get(user_id, 0)
+            return {
+                "active_buffered_bytes": active_b,
+                "pending_utterance_bytes": pending_b,
+                "pending_callback_bytes": cb_b,
+                "total_bytes": active_b + pending_b + cb_b,
+            }
 
     def remove_user(self, user_id: int) -> None:
         with self._lock:
@@ -180,7 +210,10 @@ class TranslatorAudioSink(AudioSinkBase):
 
     def get_stats(self) -> dict[str, Any]:
         with self._lock:
-            return self._segmenter.get_stats()
+            stats = self._segmenter.get_stats()
+            stats["pending_callback_bytes"] = sum(self._pending_callback_bytes.values())
+            stats["total_tracked_bytes"] = stats["buffered_bytes"] + stats["pending_callback_bytes"]
+            return stats
 
     def cleanup(self):
         with self._lock:
@@ -215,6 +248,7 @@ class TranslatorAudioSink(AudioSinkBase):
         user_id = utt.user_id
         expected_gen = utt.generation
         pcm_payload = utt.pcm_data
+        payload_len = len(pcm_payload)
 
         loop = self._loop
         if loop is None:
@@ -236,15 +270,37 @@ class TranslatorAudioSink(AudioSinkBase):
             )
             return
 
+        cb_released = False
+
+        def _release_cb_bytes_locked() -> None:
+            nonlocal cb_released
+            if cb_released:
+                return
+            cb_released = True
+            rem = self._pending_callback_bytes.get(user_id, 0) - payload_len
+            if rem > 0:
+                self._pending_callback_bytes[user_id] = rem
+            else:
+                self._pending_callback_bytes.pop(user_id, None)
+
         def _schedule_task():
-            if self._cleaned_up or (
-                self.active_users is not None and user_id not in self.active_users
-            ) or self._segmenter.get_user_generation(user_id) != expected_gen:
+            with self._lock:
+                _release_cb_bytes_locked()
+                is_valid = (
+                    not self._cleaned_up
+                    and (self.active_users is None or user_id in self.active_users)
+                    and self._segmenter.get_user_generation(user_id) == expected_gen
+                )
+            if not is_valid:
                 zero_bytearray(pcm_payload)
                 pcm_payload.clear()
                 return
             try:
-                loop.create_task(self.on_speech(user_id, pcm_payload))
+                if self._pass_generation:
+                    coro = self.on_speech(user_id, pcm_payload, consent_gen=expected_gen)
+                else:
+                    coro = self.on_speech(user_id, pcm_payload)
+                loop.create_task(coro)
             except Exception as exc:
                 zero_bytearray(pcm_payload)
                 pcm_payload.clear()
@@ -254,9 +310,23 @@ class TranslatorAudioSink(AudioSinkBase):
                     exc,
                 )
 
+        with self._lock:
+            if (
+                self._cleaned_up
+                or (self.active_users is not None and user_id not in self.active_users)
+                or self._segmenter.get_user_generation(user_id) != expected_gen
+            ):
+                utt.wipe()
+                return
+            self._pending_callback_bytes[user_id] = (
+                self._pending_callback_bytes.get(user_id, 0) + payload_len
+            )
+
         try:
             loop.call_soon_threadsafe(_schedule_task)
         except RuntimeError as exc:
+            with self._lock:
+                _release_cb_bytes_locked()
             utt.wipe()
             voice_session_manager.record_dropped_after_on_closed_loop(
                 0, user_id, None, reason=f"sink_runtime_error:{exc}"

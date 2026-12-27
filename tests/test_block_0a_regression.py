@@ -1361,8 +1361,8 @@ class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
         try:
             with patch("discord.FFmpegPCMAudio", side_effect=spy_ffmpeg):
                 # Poner uno ya vencido (>60s) y uno vigente en cola mientras música está activa
-                await sess._tts_queue.put((tmp_expired, 1, time.monotonic() - 70.0, 1))
-                await sess._tts_queue.put((tmp_mp3, 1, time.monotonic(), 1))
+                await sess._tts_queue.put((tmp_expired, 1, time.monotonic() - 70.0, 1, sess.get_user_consent_generation(1)))
+                await sess._tts_queue.put((tmp_mp3, 1, time.monotonic(), 1, sess.get_user_consent_generation(1)))
 
                 loop_task = asyncio.create_task(sess._tts_player_loop())
                 await asyncio.sleep(0.1)
@@ -1514,7 +1514,7 @@ class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
 
         loop_task = asyncio.create_task(sess._tts_player_loop())
         try:
-            await sess._tts_queue.put((tts_mp3, 1, time.monotonic(), 1))
+            await sess._tts_queue.put((tts_mp3, 1, time.monotonic(), 1, sess.get_user_consent_generation(1)))
             await asyncio.sleep(0.1)
 
             # TTS está reproduciéndose activamente
@@ -3209,7 +3209,7 @@ class TestGate0AReviewRegressions(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(vsm, "acquire_tts_playback", side_effect=_blocked_acquire):
             tts_task = asyncio.create_task(sess._tts_player_loop())
-            await sess._tts_queue.put((tts_path, 42, time.monotonic(), 77))
+            await sess._tts_queue.put((tts_path, 42, time.monotonic(), 77, sess.get_user_consent_generation(42)))
             await asyncio.wait_for(acquire_called.wait(), timeout=1.0)
             tts_task.cancel()
             await tts_task
