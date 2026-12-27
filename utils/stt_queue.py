@@ -2,19 +2,23 @@
 #
 # Administrador centralizado de cola e instancia única de Speech-to-Text (STT).
 #
-# Objetivos (Bloque 0A v3.1):
+# Objetivos (Gate 0A + Bloque C):
 #   1. Único punto de entrada para comandos de voz (musicbot) y traductor.
-#   2. Única instancia lazy de Whisper en memoria (evita cargar ~348+ MB duplicados).
+#   2. Única instancia lazy del backend STT en memoria (openai_whisper o faster_whisper).
 #   3. Ejecución estrictamente serializada (asyncio.Queue + 1 worker en ThreadPoolExecutor(max_workers=1)).
 #   4. Ciclo de vida explícito (STOPPED -> RUNNING -> STOPPING / SHUTDOWN_PENDING).
 #   5. Prioridad musical y control de admisión con ventana de observación e histéresis.
 #   6. Verificación de antigüedad/cancelación pre y post inferencia con estados explícitos.
+#   7. Propiedad thread-safe de buffers numpy (sin data race ni use-after-wipe ante CancelledError).
+#   8. Distinción explícita entre cancelación lógica y ejecución nativa no interrumpible en hilo.
+#   9. Separación de métricas de tiempo (model_load_s, queue_wait_s, inference_s, total_s).
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import statistics
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +26,20 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable
 
+import numpy as np
+
 import config
+from utils.audio_utils import zero_numpy_array
+from utils.stt_backends import (
+    OpenAIWhisperBackend,
+    STTBackend,
+    STTBackendConfig,
+    STTBackendRequest,
+    STTBackendResponse,
+    STTBackendUnavailableError,
+    create_stt_backend,
+    resolve_stt_backend_name,
+)
 
 logger = logging.getLogger("musicbot.stt_queue")
 
@@ -46,6 +63,11 @@ class STTResult:
     latency_s: float = 0.0
     queue_wait_s: float = 0.0
     error: str | None = None
+    model_load_s: float = 0.0
+    inference_s: float = 0.0
+    total_s: float = 0.0
+    backend: str = ""
+    language_probability: float | None = None
 
 
 @dataclass
@@ -68,11 +90,13 @@ class _STTJob:
     future: asyncio.Future
     is_cancelled_cb: Callable[[], bool] | None = None
     caller_cancelled: bool = False
+    owns_audio_buffer: bool = False
+    vad_filter: bool | None = None
 
 
 class STTQueueManager:
     """
-    Cola centralizada de STT con worker único y ciclo de vida explícito.
+    Cola centralizada de STT con worker único, backend configurable y ciclo de vida explícito.
     """
 
     def __init__(
@@ -85,6 +109,8 @@ class STTQueueManager:
         overload_cooldown_s: float = 3.0,
         torch_num_threads: int = 1,
         model_loader: Callable[[], Any] | None = None,
+        backend: STTBackend | None = None,
+        backend_config: STTBackendConfig | None = None,
     ):
         self.max_queue_size = max_queue_size
         self.max_queue_wait_s = max_queue_wait_s
@@ -95,6 +121,20 @@ class STTQueueManager:
         self.torch_num_threads = torch_num_threads
         self._custom_model_loader = model_loader
 
+        self._backend_config: STTBackendConfig = (
+            backend_config
+            if backend_config is not None
+            else STTBackendConfig.from_config(config, torch_num_threads=torch_num_threads)
+        )
+        self._backend_lock = threading.Lock()
+        self._backend_injected: bool = backend is not None or model_loader is not None
+        if backend is not None:
+            self._backend: STTBackend | None = backend
+        elif model_loader is not None:
+            self._backend = OpenAIWhisperBackend(self._backend_config, model_loader=model_loader)
+        else:
+            self._backend = None
+
         self._state: str = "STOPPED"
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[_STTJob | None] | None = None
@@ -103,9 +143,9 @@ class STTQueueManager:
         self._lag_task: asyncio.Task | None = None
         self._active_exec_future: asyncio.Future | None = None
 
-        self._whisper_model: Any = None
-        self._threads_configured: bool = False
         self._completed_count: int = 0
+        self._last_model_load_s: float = 0.0
+        self._compute_type_effective: str | None = None
 
         # Ventana de observación e histéresis de sobrecarga
         self._rtf_window: deque[float] = deque(maxlen=3)
@@ -115,6 +155,8 @@ class STTQueueManager:
 
         # Colecciones puramente observacionales (no modifican umbrales ni decisiones)
         self._rtf_history: deque[float] = deque(maxlen=200)
+        self._inference_history_s: deque[float] = deque(maxlen=200)
+        self._queue_wait_history_s: deque[float] = deque(maxlen=200)
         self._lag_history_ms: deque[float] = deque(maxlen=500)
         self._recovery_durations_s: deque[float] = deque(maxlen=50)
         self._last_recovery_duration_s: float = 0.0
@@ -157,7 +199,13 @@ class STTQueueManager:
 
     @property
     def model_loaded(self) -> bool:
-        return self._whisper_model is not None
+        return bool(self._backend is not None and self._backend.is_loaded)
+
+    @property
+    def backend_name(self) -> str:
+        if self._backend is not None:
+            return self._backend.name
+        return resolve_stt_backend_name(self._backend_config.backend)
 
     def set_music_active_callback(self, cb: Callable[[], bool] | None) -> None:
         self._is_music_active_cb = cb
@@ -225,6 +273,32 @@ class STTQueueManager:
         self._lag_buckets[bucket].append(lag_ms)
         return bucket
 
+    # ── Propiedad y limpieza segura de buffers de audio ────────
+
+    @staticmethod
+    def _prepare_owned_audio(audio_input: Any, take_buffer_ownership: bool) -> tuple[Any, bool]:
+        """
+        Aísla la propiedad del numpy.ndarray destinado al hilo worker.
+
+        - Si `take_buffer_ownership=True`, el llamador cedió el buffer exclusivo.
+        - Si `take_buffer_ownership=False` (default), se realiza una copia privada
+          para impedir que un `finally: zero_numpy_array(audio)` en el event loop
+          tras CancelledError borre memoria que el hilo nativo todavía lee.
+        """
+        if isinstance(audio_input, np.ndarray):
+            if take_buffer_ownership:
+                return audio_input, True
+            return np.array(audio_input, copy=True), True
+        return audio_input, False
+
+    @staticmethod
+    def _wipe_job_audio(job: _STTJob) -> None:
+        """Sobrescribe best-effort con 0x00 el buffer propio del job y suelta la referencia."""
+        if job.owns_audio_buffer and job.audio_input is not None:
+            zero_numpy_array(job.audio_input)
+        job.audio_input = None
+        job.owns_audio_buffer = False
+
     # ── Ciclo de vida explícito ────────────────────────────────
 
     def start(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
@@ -256,7 +330,11 @@ class STTQueueManager:
         self._state = "RUNNING"
         self._worker_task = running_loop.create_task(self._worker_loop(), name="stt-queue-worker")
         self._lag_task = running_loop.create_task(self._loop_lag_sampler(), name="stt-lag-sampler")
-        logger.info("STTQueueManager iniciado (worker único, max_queue=%d).", self.max_queue_size)
+        logger.info(
+            "STTQueueManager iniciado (worker único, max_queue=%d, backend=%s).",
+            self.max_queue_size,
+            self.backend_name,
+        )
 
     async def _loop_lag_sampler(self) -> None:
         """Mide atraso real del event loop sobre time.monotonic() y lo clasifica por solapamiento."""
@@ -282,6 +360,7 @@ class STTQueueManager:
             except asyncio.QueueEmpty:
                 break
             if item is not None:
+                self._wipe_job_audio(item)
                 if not item.future.done():
                     item.future.set_result(
                         STTResult(
@@ -362,55 +441,51 @@ class STTQueueManager:
             try:
                 self._executor.shutdown(wait=False)
             except Exception as exc:
-                logger.warning("Error cerrando executor STT: %s", exc)
+                logger.warning("Error cerrando executor STT: %s", type(exc).__name__)
             self._executor = None
-        self._whisper_model = None
+        if self._backend is not None:
+            try:
+                self._backend.unload()
+            except Exception as exc:
+                logger.warning("Error descargando backend STT: %s", type(exc).__name__)
+            if not self._backend_injected:
+                self._backend = None
+        self._compute_type_effective = None
         self._worker_task = None
         self._queue = None
         self._loop = None
         self._state = "STOPPED"
         logger.info("STTQueueManager detenido completamente y memoria liberada.")
 
-    # ── Carga lazy de Whisper y ejecución síncrona en worker ───
+    # ── Resolución lazy de backend y ejecución en worker ───────
 
-    def _load_model_sync(self) -> Any:
-        if self._whisper_model is not None:
-            return self._whisper_model
+    def _get_or_create_backend(self) -> STTBackend:
+        if self._backend is not None:
+            return self._backend
+        with self._backend_lock:
+            if self._backend is None:
+                self._backend = create_stt_backend(self._backend_config)
+            return self._backend
 
-        if not self._threads_configured:
-            try:
-                import torch
-                torch.set_num_threads(self.torch_num_threads)
-                logger.info("PyTorch num_threads fijado a %d para STT.", self.torch_num_threads)
-            except Exception as exc:
-                logger.debug("No se pudo configurar torch.set_num_threads: %s", exc)
-            self._threads_configured = True
+    def _run_backend_sync(self, job: _STTJob) -> STTBackendResponse:
+        """
+        Ejecuta la inferencia de forma síncrona en el hilo worker.
 
-        if self._custom_model_loader is not None:
-            self._whisper_model = self._custom_model_loader()
-            return self._whisper_model
-
-        import whisper
-        model_size = getattr(config, "WHISPER_MODEL_SIZE", "base")
-        logger.info("Cargando instancia única de Whisper '%s' (lazy load)...", model_size)
-        self._whisper_model = whisper.load_model(model_size)
-        logger.info("Instancia única de Whisper '%s' lista.", model_size)
-        return self._whisper_model
-
-    def _run_whisper_sync(self, job: _STTJob) -> dict[str, Any]:
-        model = self._load_model_sync()
-        kwargs: dict[str, Any] = {
-            "task": job.task,
-            "fp16": False,
-            "verbose": False,
-        }
-        if job.language is not None:
-            kwargs["language"] = job.language
-        if job.initial_prompt:
-            kwargs["initial_prompt"] = job.initial_prompt
-
-        result = model.transcribe(job.audio_input, **kwargs)
-        return result or {}
+        Garantiza que el buffer numpy propiedad del job se sobrescriba con 0x00
+        estrictamente DESPUÉS de que la inferencia nativa haya regresado o fallado.
+        """
+        try:
+            backend = self._get_or_create_backend()
+            request = STTBackendRequest(
+                audio_input=job.audio_input,
+                language=job.language,
+                task=job.task,
+                initial_prompt=job.initial_prompt,
+                vad_filter=job.vad_filter,
+            )
+            return backend.transcribe(request)
+        finally:
+            self._wipe_job_audio(job)
 
     # ── Histéresis de sobrecarga ───────────────────────────────
 
@@ -474,7 +549,7 @@ class STTQueueManager:
     def get_observability_metrics(self) -> dict[str, Any]:
         """
         Devuelve métricas puramente observacionales de RTF, lag del event loop,
-        atribución por intervalos monotónicos, tiempos de recuperación y contadores.
+        atribución por intervalos monotónicos, tiempos separados y contadores.
         No altera umbrales ni admisión.
         """
         lag_attribution = {
@@ -506,6 +581,27 @@ class STTQueueManager:
                 "recoveries_count": len(self._recovery_durations_s),
                 "max_recovery_s": max(self._recovery_durations_s) if self._recovery_durations_s else 0.0,
             },
+            "backend": {
+                "name": self.backend_name,
+                "model_loaded": self.model_loaded,
+                "compute_type_effective": self._compute_type_effective,
+                "last_model_load_s": self._last_model_load_s,
+            },
+            "timings": {
+                "inference_s": {
+                    "samples": len(self._inference_history_s),
+                    "p50": self._compute_percentile(self._inference_history_s, 50.0),
+                    "p95": self._compute_percentile(self._inference_history_s, 95.0),
+                    "max": max(self._inference_history_s) if self._inference_history_s else None,
+                },
+                "queue_wait_s": {
+                    "samples": len(self._queue_wait_history_s),
+                    "p50": self._compute_percentile(self._queue_wait_history_s, 50.0),
+                    "p95": self._compute_percentile(self._queue_wait_history_s, 95.0),
+                    "max": max(self._queue_wait_history_s) if self._queue_wait_history_s else None,
+                },
+                "last_model_load_s": self._last_model_load_s,
+            },
             "counts": dict(self.metrics),
         }
 
@@ -522,6 +618,7 @@ class STTQueueManager:
                 self._queue.task_done()
                 break
 
+            dispatched_to_executor = False
             try:
                 now = time.monotonic()
                 queue_wait_s = max(0.0, now - job.enqueued_at)
@@ -529,55 +626,76 @@ class STTQueueManager:
                 if self._state in ("STOPPING", "SHUTDOWN_PENDING") or job.caller_cancelled or (
                     job.is_cancelled_cb is not None and job.is_cancelled_cb()
                 ):
+                    self._wipe_job_audio(job)
                     self.metrics["dropped_cancelled"] += 1
+                    self._queue_wait_history_s.append(queue_wait_s)
                     if not job.future.done():
                         job.future.set_result(
-                            STTResult(status=STTStatus.DROPPED_CANCELLED, queue_wait_s=queue_wait_s)
+                            STTResult(
+                                status=STTStatus.DROPPED_CANCELLED,
+                                queue_wait_s=queue_wait_s,
+                                total_s=queue_wait_s,
+                            )
                         )
                     continue
 
                 if queue_wait_s > self.max_queue_wait_s:
+                    self._wipe_job_audio(job)
                     self.metrics["dropped_stale"] += 1
+                    self._queue_wait_history_s.append(queue_wait_s)
                     if not job.future.done():
                         job.future.set_result(
                             STTResult(
                                 status=STTStatus.DROPPED_STALE,
                                 queue_wait_s=queue_wait_s,
+                                total_s=queue_wait_s,
                                 error=f"Expirado en cola ({queue_wait_s:.2f}s > {self.max_queue_wait_s:.2f}s)",
                             )
                         )
                     continue
 
-                # Ejecutar una única inferencia a la vez dentro del executor
-                t0 = time.perf_counter()
-                t_inf_start = time.monotonic()
-                self._active_inference_start = t_inf_start
-                exec_future = self._loop.run_in_executor(self._executor, self._run_whisper_sync, job)
-                self._active_exec_future = exec_future
-                try:
-                    raw = await exec_future
-                finally:
-                    self._active_inference_start = None
-                    self.record_inference_interval(t_inf_start, time.monotonic())
-                    self._active_exec_future = None
-
-                latency_s = time.perf_counter() - t0
-
-                # Registrar RTF solo si conocemos duración de audio y tras warm-up
+                # Calcular duración antes de despachar porque el worker limpiará job.audio_input.
                 dur = job.audio_duration_s
                 if dur is None and hasattr(job.audio_input, "shape"):
                     try:
                         dur = float(len(job.audio_input)) / 16000.0
                     except Exception:
                         dur = None
+
+                # Ejecutar una única inferencia a la vez dentro del executor
+                t_inf_start = time.monotonic()
+                self._active_inference_start = t_inf_start
+                exec_future = self._loop.run_in_executor(self._executor, self._run_backend_sync, job)
+                dispatched_to_executor = True
+                self._active_exec_future = exec_future
+                try:
+                    resp: STTBackendResponse = await exec_future
+                finally:
+                    self._active_inference_start = None
+                    self.record_inference_interval(t_inf_start, time.monotonic())
+                    self._active_exec_future = None
+
+                model_load_s = max(0.0, float(resp.model_load_s))
+                inference_s = max(0.0, float(resp.inference_s))
+                latency_s = inference_s
+                total_s = queue_wait_s + model_load_s + inference_s
+
+                if model_load_s > 0.0:
+                    self._last_model_load_s = model_load_s
+                if resp.compute_type_effective is not None:
+                    self._compute_type_effective = resp.compute_type_effective
+                self._inference_history_s.append(inference_s)
+                self._queue_wait_history_s.append(queue_wait_s)
+
+                # Registrar RTF solo si conocemos duración de audio y tras warm-up
                 if self._completed_count >= 1 and dur and dur > 0:
-                    rtf = latency_s / dur
+                    rtf = inference_s / dur
                     self._rtf_window.append(rtf)
                     self._rtf_history.append(rtf)
                 self._completed_count += 1
                 self._update_overload_state(time.monotonic())
 
-                # Comprobar cancelación posterior a la inferencia para jamás ejecutar comandos atrasados
+                # Comprobar cancelación posterior a la inferencia para jamás entregar resultados tardíos
                 if self._state in ("STOPPING", "SHUTDOWN_PENDING") or job.caller_cancelled or (
                     job.is_cancelled_cb is not None and job.is_cancelled_cb()
                 ):
@@ -588,12 +706,16 @@ class STTQueueManager:
                                 status=STTStatus.DROPPED_CANCELLED,
                                 latency_s=latency_s,
                                 queue_wait_s=queue_wait_s,
+                                model_load_s=model_load_s,
+                                inference_s=inference_s,
+                                total_s=total_s,
+                                backend=resp.backend_name,
                             )
                         )
                     continue
 
-                text = str(raw.get("text", "")).strip()
-                lang = str(raw.get("language", job.language or "unknown"))
+                text = str(resp.text or "").strip()
+                lang = str(resp.language or job.language or "unknown")
                 cleaned = text.lower().strip(" .,!?")
                 if not text or len(cleaned) < job.min_chars or cleaned in job.hallucination_set:
                     if not job.future.done():
@@ -605,16 +727,14 @@ class STTQueueManager:
                                 confidence=0.0,
                                 latency_s=latency_s,
                                 queue_wait_s=queue_wait_s,
+                                model_load_s=model_load_s,
+                                inference_s=inference_s,
+                                total_s=total_s,
+                                backend=resp.backend_name,
+                                language_probability=resp.language_probability,
                             )
                         )
                     continue
-
-                segments = raw.get("segments") or []
-                if segments:
-                    avg_logprob = sum(s.get("avg_logprob", -1.0) for s in segments) / len(segments)
-                    confidence = max(0.0, min(1.0, 1.0 + avg_logprob))
-                else:
-                    confidence = 0.7
 
                 self.metrics["completed_ok"] += 1
                 if not job.future.done():
@@ -623,20 +743,42 @@ class STTQueueManager:
                             status=STTStatus.OK,
                             text=text,
                             language=lang,
-                            confidence=confidence,
+                            confidence=resp.confidence,
                             latency_s=latency_s,
                             queue_wait_s=queue_wait_s,
+                            model_load_s=model_load_s,
+                            inference_s=inference_s,
+                            total_s=total_s,
+                            backend=resp.backend_name,
+                            language_probability=resp.language_probability,
                         )
                     )
 
-            except Exception as exc:
+            except STTBackendUnavailableError as exc:
                 self.metrics["errors"] += 1
-                logger.error("Error en inferencia STT: %s", exc, exc_info=True)
+                logger.error("Backend STT no disponible: %s", exc)
                 if not job.future.done():
                     job.future.set_result(
-                        STTResult(status=STTStatus.ERROR, error=f"{type(exc).__name__}: {exc}")
+                        STTResult(
+                            status=STTStatus.ERROR,
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
+                    )
+            except Exception as exc:
+                self.metrics["errors"] += 1
+                logger.error("Error en inferencia STT (%s): %s", self.backend_name, type(exc).__name__)
+                if not job.future.done():
+                    job.future.set_result(
+                        STTResult(
+                            status=STTStatus.ERROR,
+                            error=f"{type(exc).__name__}: {exc}",
+                        )
                     )
             finally:
+                if not dispatched_to_executor or (
+                    self._active_exec_future is None or self._active_exec_future.done()
+                ):
+                    self._wipe_job_audio(job)
                 self._queue.task_done()
 
     # ── Punto de entrada único público ─────────────────────────
@@ -652,9 +794,26 @@ class STTQueueManager:
         min_chars: int = 2,
         audio_duration_s: float | None = None,
         is_cancelled_cb: Callable[[], bool] | None = None,
+        vad_filter: bool | None = None,
+        take_buffer_ownership: bool = False,
     ) -> STTResult:
-        """Encola una petición de transcripción y espera su STTResult tipado."""
+        """
+        Encola una petición de transcripción y espera su STTResult tipado.
+
+        Propiedad de buffers:
+          - Por defecto (`take_buffer_ownership=False`), si `audio_input` es un
+            `numpy.ndarray`, se crea una copia privada propiedad del worker para
+            garantizar ausencia de data race si el llamador limpia su buffer tras
+            recibir `CancelledError`.
+          - Si `take_buffer_ownership=True`, el llamador cede la propiedad exclusiva
+            del array y este manager lo sobrescribe con 0x00 en todos los caminos.
+        """
+        def _release_if_owned() -> None:
+            if take_buffer_ownership and isinstance(audio_input, np.ndarray):
+                zero_numpy_array(audio_input)
+
         if self._state in ("STOPPING", "SHUTDOWN_PENDING"):
+            _release_if_owned()
             self.metrics["dropped_cancelled"] += 1
             return STTResult(
                 status=STTStatus.DROPPED_CANCELLED,
@@ -668,21 +827,33 @@ class STTQueueManager:
         assert self._queue is not None
 
         if is_cancelled_cb is not None and is_cancelled_cb():
+            _release_if_owned()
             self.metrics["dropped_cancelled"] += 1
             return STTResult(status=STTStatus.DROPPED_CANCELLED)
 
         now = time.monotonic()
         self._update_overload_state(now)
         if self._overloaded:
+            _release_if_owned()
             self.metrics["dropped_overload"] += 1
             return STTResult(
                 status=STTStatus.DROPPED_OVERLOAD,
                 error="Cola STT en protección por sobrecarga durante reproducción musical",
             )
 
+        if self._queue.full():
+            _release_if_owned()
+            self.metrics["submitted"] += 1
+            self.metrics["dropped_full"] += 1
+            return STTResult(
+                status=STTStatus.DROPPED_QUEUE_FULL,
+                error=f"Cola STT llena (máximo {self.max_queue_size})",
+            )
+
+        owned_audio, owns_buf = self._prepare_owned_audio(audio_input, take_buffer_ownership)
         job_future = running_loop.create_future()
         job = _STTJob(
-            audio_input=audio_input,
+            audio_input=owned_audio,
             language=language,
             task=task,
             initial_prompt=initial_prompt,
@@ -692,12 +863,15 @@ class STTQueueManager:
             enqueued_at=now,
             future=job_future,
             is_cancelled_cb=is_cancelled_cb,
+            owns_audio_buffer=owns_buf,
+            vad_filter=vad_filter,
         )
 
         self.metrics["submitted"] += 1
         try:
             self._queue.put_nowait(job)
         except asyncio.QueueFull:
+            self._wipe_job_audio(job)
             self.metrics["dropped_full"] += 1
             return STTResult(
                 status=STTStatus.DROPPED_QUEUE_FULL,
@@ -707,7 +881,8 @@ class STTQueueManager:
         try:
             return await asyncio.shield(job_future)
         except asyncio.CancelledError:
-            # La cancelación de la corrutina NO detiene el worker; marca el trabajo para descartar resultado
+            # Cancelación lógica: no interrumpe la ejecución nativa en el hilo worker,
+            # pero descarta el resultado al finalizar y evita race sobre el buffer del llamador.
             job.caller_cancelled = True
             raise
 

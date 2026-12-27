@@ -57,6 +57,11 @@ async def transcribe(
             "language": result.language,
             "confidence": result.confidence,
             "status": result.status.value,
+            "backend": result.backend,
+            "model_load_s": result.model_load_s,
+            "inference_s": result.inference_s,
+            "queue_wait_s": result.queue_wait_s,
+            "total_s": result.total_s,
         }
 
     if result.status in (
@@ -72,6 +77,11 @@ async def transcribe(
         "language": result.language,
         "confidence": 0.0,
         "status": result.status.value,
+        "backend": result.backend,
+        "model_load_s": result.model_load_s,
+        "inference_s": result.inference_s,
+        "queue_wait_s": result.queue_wait_s,
+        "total_s": result.total_s,
     }
 
 

@@ -29,7 +29,11 @@ logger = logging.getLogger('musicbot.voice')
 
 intent_processor = IntentProcessor()
 
-_VOICE_COMMANDS_PROMPT = "Reproduce, pausa, salta, detén, volumen, cola, ayuda."
+# Prompt musical en español validado para mejorar vocabulario de comandos de voz
+_VOICE_COMMANDS_PROMPT = (
+    "Comandos de música en español: pausa, pausa la música, detén, continúa la música, "
+    "reanuda, salta, siguiente canción, volumen cincuenta, reproduce música relajante, cola, ayuda."
+)
 
 _INVALID_TRANSCRIPTIONS = {
     "", "gracias", "thank you", "thanks", "música", "music",
@@ -122,9 +126,9 @@ async def transcribe_audio(
     is_cancelled_cb: Callable[[], bool] | None = None,
 ) -> str | None:
     """
-    Selecciona el motor de transcripción según configuración:
-      - WHISPER_USE_API=false -> STTQueueManager (Whisper local único)
-      - WHISPER_USE_API=true  -> OpenAI API (con fallback a STTQueueManager local si falla)
+    Selecciona el motor de transcripción según configuración explícita:
+      - WHISPER_USE_API=false -> STTQueueManager local (NUNCA hace fallback a API externa)
+      - WHISPER_USE_API=true  -> OpenAI API explícita (fallback API -> local si falla)
     """
     if not os.path.exists(audio_path):
         logger.warning(f"Archivo de audio no encontrado: {audio_path}")
