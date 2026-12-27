@@ -251,6 +251,7 @@ class TranslatorSession:
                 active_users=set(self._active_users),
                 loop=loop,
                 pass_generation=True,
+                owner_tracks_inflight=True,
             )
             for uid, gen in self._user_consent_gen.items():
                 candidate_sink.sync_user_generation(uid, gen)
@@ -513,8 +514,20 @@ class TranslatorSession:
     def get_user_consent_generation(self, user_id: int) -> int:
         return self._user_consent_gen.get(user_id, 0)
 
+    @staticmethod
+    def _array_nbytes(arr: Any) -> int:
+        nbytes = getattr(arr, "nbytes", None)
+        if isinstance(nbytes, int) and nbytes >= 0:
+            return nbytes
+        return 0
+
     def get_memory_stats(self, user_id: int | None = None) -> dict[str, int]:
-        """Presupuesto agregado de memoria del traductor (sink + callback + cola + en vuelo)."""
+        """Contabilidad de buffers de audio gestionados por el traductor.
+
+        Incluye segmentador (activo + pendiente), cola de despacho/handoff del sink,
+        cola interna _pending_speech y payload en vuelo (PCM bytearray o ndarray.nbytes).
+        No representa el RSS total del proceso CPython.
+        """
         sink_active = 0
         sink_pending = 0
         cb_pending = 0
@@ -688,7 +701,11 @@ class TranslatorSession:
                     audio_array = await asyncio.to_thread(stt.preprocess_audio, current_pcm)
                     zero_bytearray(current_pcm)
                     current_pcm = None
-                    self._inflight_speech_bytes.pop(wkey, None)
+                    arr_bytes = self._array_nbytes(audio_array)
+                    if arr_bytes > 0:
+                        self._inflight_speech_bytes[wkey] = arr_bytes
+                    else:
+                        self._inflight_speech_bytes.pop(wkey, None)
                     whisper_prompt = await build_whisper_prompt(user_id) if save_history_enabled else ""
                     if not self._is_current(user_id, job_token, effective_gen):
                         self._wipe_pending_speech(exact_key=wkey)
@@ -701,6 +718,7 @@ class TranslatorSession:
                     )
                     zero_numpy_array(audio_array)
                     audio_array = None
+                    self._inflight_speech_bytes.pop(wkey, None)
                     if not self._is_current(user_id, job_token, effective_gen):
                         self._wipe_pending_speech(exact_key=wkey)
                         return
