@@ -57,6 +57,12 @@ async def main():
         try:
             shutdown_res = await stt_queue_manager.shutdown(timeout=10.0)
             logger.info("Resultado de cierre STTQueueManager: %s", shutdown_res)
+            if shutdown_res.pending_inference:
+                logger.warning(
+                    "STTQueueManager permanece en %s: el buffer activo y la descarga del modelo "
+                    "se liberarán de forma diferida al terminar el hilo nativo.",
+                    shutdown_res.state,
+                )
         except Exception as e:
             log_exception("Error cerrando STTQueueManager", e)
 

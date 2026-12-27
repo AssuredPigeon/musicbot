@@ -808,12 +808,12 @@ class TranslatorSession:
                     raise
                 except Exception as e:
                     # Error recuperable aislado a esta emisión: preserva FIFO para las pendientes (P1.7)
+                    # Sanitizado (P0.12): no registrar str(e) ni traceback que puedan contener transcripciones.
                     logger.error(
                         "Error en pipeline de traduccion para %s (gen=%s): %s",
                         user_id,
                         effective_gen,
-                        e,
-                        exc_info=True,
+                        type(e).__name__,
                     )
                 finally:
                     zero_bytearray(current_pcm)

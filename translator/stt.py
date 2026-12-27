@@ -71,6 +71,8 @@ async def transcribe(
         STTStatus.DROPPED_OVERLOAD,
     ):
         logger.info("STT traductor descartado (%s): %s", result.status.value, result.error or "")
+    elif result.status == STTStatus.ERROR:
+        logger.error("STT traductor error (%s): %s", result.status.value, result.error or "")
 
     return {
         "text": "",

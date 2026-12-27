@@ -2,27 +2,29 @@
 #
 # Administrador centralizado de cola e instancia única de Speech-to-Text (STT).
 #
-# Objetivos (Gate 0A + Bloque C):
+# Objetivos (Gate 0A + Bloque C + Ronda 2):
 #   1. Único punto de entrada para comandos de voz (musicbot) y traductor.
 #   2. Única instancia lazy del backend STT en memoria (openai_whisper o faster_whisper).
 #   3. Ejecución estrictamente serializada (asyncio.Queue + 1 worker en ThreadPoolExecutor(max_workers=1)).
 #   4. Ciclo de vida explícito (STOPPED -> RUNNING -> STOPPING / SHUTDOWN_PENDING).
 #   5. Prioridad musical y control de admisión con ventana de observación e histéresis.
-#   6. Verificación de antigüedad/cancelación pre y post inferencia con estados explícitos.
-#   7. Propiedad thread-safe de buffers numpy (sin data race ni use-after-wipe ante CancelledError).
-#   8. Distinción explícita entre cancelación lógica y ejecución nativa no interrumpible en hilo.
+#   6. Barrera de cancelación/revocación entre load() e inferencia respetando afinidad del event loop (P0.10).
+#   7. Propiedad exclusiva thread-safe de buffers numpy; finalización real ligada al hilo nativo,
+#      jamás a la cancelación de un asyncio.Future (P0.11).
+#   8. Errores controlados y sanitizados extremo a extremo sin filtrar transcripciones (P0.12).
 #   9. Separación de métricas de tiempo (model_load_s, queue_wait_s, inference_s, total_s).
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import statistics
 import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable
 
@@ -37,8 +39,11 @@ from utils.stt_backends import (
     STTBackendRequest,
     STTBackendResponse,
     STTBackendUnavailableError,
+    STTErrorCode,
+    STTInferenceCancelledError,
     create_stt_backend,
     resolve_stt_backend_name,
+    sanitize_stt_error,
 )
 
 logger = logging.getLogger("musicbot.stt_queue")
@@ -92,6 +97,7 @@ class _STTJob:
     caller_cancelled: bool = False
     owns_audio_buffer: bool = False
     vad_filter: bool | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
 class STTQueueManager:
@@ -135,13 +141,21 @@ class STTQueueManager:
         else:
             self._backend = None
 
+        self._lifecycle_lock = threading.Lock()
         self._state: str = "STOPPED"
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[_STTJob | None] | None = None
         self._executor: ThreadPoolExecutor | None = None
         self._worker_task: asyncio.Task | None = None
         self._lag_task: asyncio.Task | None = None
-        self._active_exec_future: asyncio.Future | None = None
+        self._current_job: _STTJob | None = None
+
+        # Seguimiento real de trabajo nativo en el hilo executor (independiente de asyncio.Future)
+        self._native_active: bool = False
+        self._native_work_seq: int = 0
+        self._active_native_future: concurrent.futures.Future | None = None
+        self._native_done_event = threading.Event()
+        self._native_done_event.set()
 
         self._completed_count: int = 0
         self._last_model_load_s: float = 0.0
@@ -206,6 +220,12 @@ class STTQueueManager:
         if self._backend is not None:
             return self._backend.name
         return resolve_stt_backend_name(self._backend_config.backend)
+
+    def wait_for_native_completion(self, timeout: float | None = None) -> bool:
+        """Espera de forma síncrona a que concluya realmente el trabajo nativo en el executor."""
+        self._native_done_event.wait(timeout=timeout)
+        with self._lifecycle_lock:
+            return not self._native_active
 
     def set_music_active_callback(self, cb: Callable[[], bool] | None) -> None:
         self._is_music_active_cb = cb
@@ -299,42 +319,146 @@ class STTQueueManager:
         job.audio_input = None
         job.owns_audio_buffer = False
 
+    def _is_job_cancelled(self, job: _STTJob) -> bool:
+        """Debe invocarse en el hilo del event loop para respetar afinidad de callbacks asyncio."""
+        return (
+            self._state in ("STOPPING", "SHUTDOWN_PENDING")
+            or job.caller_cancelled
+            or job.cancel_event.is_set()
+            or (job.is_cancelled_cb is not None and job.is_cancelled_cb())
+        )
+
+    def _cancel_active_job(self) -> None:
+        """Señalización thread-safe al job actualmente en curso (p. ej. durante load())."""
+        job = self._current_job
+        if job is not None:
+            job.cancel_event.set()
+
+    # ── Ejecución nativa controlada en ThreadPoolExecutor ──────
+
+    def _on_native_finished(self, work_seq: int) -> None:
+        """Se ejecuta en el hilo nativo estrictamente después de que fn y su finally terminen."""
+        should_finalize = False
+        loop_ref: asyncio.AbstractEventLoop | None = None
+        with self._lifecycle_lock:
+            if work_seq == self._native_work_seq:
+                self._native_active = False
+                self._active_native_future = None
+                self._native_done_event.set()
+                if self._state == "SHUTDOWN_PENDING":
+                    should_finalize = True
+                    loop_ref = self._loop
+
+        if should_finalize:
+            if loop_ref is not None and not loop_ref.is_closed():
+                try:
+                    loop_ref.call_soon_threadsafe(self._finalize_shutdown_if_ready)
+                    return
+                except RuntimeError:
+                    pass
+            self._finalize_shutdown_if_ready()
+
+    def _submit_native(self, fn: Callable[..., Any], *args: Any) -> asyncio.Future:
+        """
+        Despacha trabajo síncrono al executor único manteniendo seguimiento real
+        independiente del estado de cancelación de asyncio.Future.
+        """
+        assert self._loop is not None
+        assert self._executor is not None
+        loop = self._loop
+        executor = self._executor
+
+        with self._lifecycle_lock:
+            self._native_work_seq += 1
+            work_seq = self._native_work_seq
+            self._native_active = True
+            self._native_done_event.clear()
+
+        def _runner() -> Any:
+            try:
+                return fn(*args)
+            finally:
+                self._on_native_finished(work_seq)
+
+        try:
+            cf_future = executor.submit(_runner)
+        except Exception:
+            with self._lifecycle_lock:
+                if work_seq == self._native_work_seq:
+                    self._native_active = False
+                    self._active_native_future = None
+                    self._native_done_event.set()
+            raise
+
+        with self._lifecycle_lock:
+            if work_seq == self._native_work_seq:
+                self._active_native_future = cf_future
+
+        loop_future = loop.create_future()
+
+        def _relay_result(done_cf: concurrent.futures.Future) -> None:
+            if loop.is_closed():
+                return
+
+            def _apply() -> None:
+                if loop_future.done():
+                    return
+                if done_cf.cancelled():
+                    loop_future.cancel()
+                    return
+                exc = done_cf.exception()
+                if exc is not None:
+                    loop_future.set_exception(exc)
+                else:
+                    loop_future.set_result(done_cf.result())
+
+            try:
+                loop.call_soon_threadsafe(_apply)
+            except RuntimeError:
+                pass
+
+        cf_future.add_done_callback(_relay_result)
+        return loop_future
+
     # ── Ciclo de vida explícito ────────────────────────────────
 
     def start(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """Inicializa la cola, el executor único y el worker en el event loop activo."""
-        if self._state in ("STOPPING", "SHUTDOWN_PENDING"):
-            raise RuntimeError(
-                f"No se puede iniciar STTQueueManager mientras el estado es '{self._state}'."
+        with self._lifecycle_lock:
+            if self._state in ("STOPPING", "SHUTDOWN_PENDING"):
+                raise RuntimeError(
+                    f"No se puede iniciar STTQueueManager mientras el estado es '{self._state}'."
+                )
+
+            running_loop = loop or asyncio.get_running_loop()
+
+            if self._state == "RUNNING":
+                if (
+                    self._loop is running_loop
+                    and not self._loop.is_closed()
+                    and self._worker_task is not None
+                    and not self._worker_task.done()
+                ):
+                    return
+                raise RuntimeError(
+                    "STTQueueManager ya tiene un worker activo; ejecuta shutdown() antes de reiniciar."
+                )
+
+            self._loop = running_loop
+            self._queue = asyncio.Queue(maxsize=self.max_queue_size)
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt-worker")
+            self._active_native_future = None
+            self._native_active = False
+            self._native_done_event.set()
+            self._current_job = None
+            self._state = "RUNNING"
+            self._worker_task = running_loop.create_task(self._worker_loop(), name="stt-queue-worker")
+            self._lag_task = running_loop.create_task(self._loop_lag_sampler(), name="stt-lag-sampler")
+            logger.info(
+                "STTQueueManager iniciado (worker único, max_queue=%d, backend=%s).",
+                self.max_queue_size,
+                self.backend_name,
             )
-
-        running_loop = loop or asyncio.get_running_loop()
-
-        if self._state == "RUNNING":
-            # Mismo loop y worker vivo -> idempotente (no duplicar workers)
-            if (
-                self._loop is running_loop
-                and not self._loop.is_closed()
-                and self._worker_task is not None
-                and not self._worker_task.done()
-            ):
-                return
-            raise RuntimeError(
-                "STTQueueManager ya tiene un worker activo; ejecuta shutdown() antes de reiniciar."
-            )
-
-        self._loop = running_loop
-        self._queue = asyncio.Queue(maxsize=self.max_queue_size)
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt-worker")
-        self._active_exec_future = None
-        self._state = "RUNNING"
-        self._worker_task = running_loop.create_task(self._worker_loop(), name="stt-queue-worker")
-        self._lag_task = running_loop.create_task(self._loop_lag_sampler(), name="stt-lag-sampler")
-        logger.info(
-            "STTQueueManager iniciado (worker único, max_queue=%d, backend=%s).",
-            self.max_queue_size,
-            self.backend_name,
-        )
 
     async def _loop_lag_sampler(self) -> None:
         """Mide atraso real del event loop sobre time.monotonic() y lo clasifica por solapamiento."""
@@ -354,18 +478,20 @@ class STTQueueManager:
     def _drain_pending_queue(self) -> None:
         if self._queue is None:
             return
+        loop_open = self._loop is not None and not self._loop.is_closed()
         while not self._queue.empty():
             try:
                 item = self._queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
             if item is not None:
+                item.cancel_event.set()
                 self._wipe_job_audio(item)
-                if not item.future.done():
+                if loop_open and not item.future.done():
                     item.future.set_result(
                         STTResult(
                             status=STTStatus.DROPPED_CANCELLED,
-                            error="STTQueueManager en cierre",
+                            error=STTErrorCode.SHUTDOWN.value,
                         )
                     )
                 self.metrics["dropped_cancelled"] += 1
@@ -375,17 +501,18 @@ class STTQueueManager:
         """
         Cierra ordenadamente la cola y el executor.
 
-        Si una inferencia nativa ya está corriendo en el hilo y supera `timeout`,
-        pasa a estado SHUTDOWN_PENDING y NO libera la referencia del modelo ni
-        declara STOPPED hasta que el hilo finalice realmente.
+        Si una carga o inferencia nativa ya está corriendo en el hilo y supera `timeout`,
+        pasa a estado SHUTDOWN_PENDING y NO descarga el modelo, NO sobrescribe el buffer
+        activo ni declara STOPPED hasta que el hilo nativo finalice realmente.
         """
-        if self._state == "STOPPED":
-            return ShutdownResult(completed=True, pending_inference=False, state="STOPPED")
+        with self._lifecycle_lock:
+            if self._state == "STOPPED":
+                return ShutdownResult(completed=True, pending_inference=False, state="STOPPED")
+            if self._state == "SHUTDOWN_PENDING":
+                return ShutdownResult(completed=False, pending_inference=True, state="SHUTDOWN_PENDING")
+            self._state = "STOPPING"
 
-        if self._state == "SHUTDOWN_PENDING":
-            return ShutdownResult(completed=False, pending_inference=True, state="SHUTDOWN_PENDING")
-
-        self._state = "STOPPING"
+        self._cancel_active_job()
         self._drain_pending_queue()
 
         if self._lag_task is not None and not self._lag_task.done():
@@ -404,58 +531,108 @@ class STTQueueManager:
                 self._drain_pending_queue()
                 self._queue.put_nowait(None)
 
-        if self._worker_task is not None and not self._worker_task.done():
+        worker_task = self._worker_task
+        if worker_task is not None and not worker_task.done():
             try:
-                await asyncio.wait_for(asyncio.shield(self._worker_task), timeout=timeout)
+                await asyncio.wait_for(asyncio.shield(worker_task), timeout=timeout)
             except asyncio.TimeoutError:
-                # Hay una inferencia nativa bloqueante en el hilo único
-                self._state = "SHUTDOWN_PENDING"
+                with self._lifecycle_lock:
+                    if self._state == "STOPPED":
+                        return ShutdownResult(completed=True, pending_inference=False, state="STOPPED")
+                    self._state = "SHUTDOWN_PENDING"
                 logger.warning(
-                    "Cierre de STTQueueManager pendiente: inferencia activa en hilo nativo "
+                    "Cierre de STTQueueManager pendiente: trabajo nativo activo "
                     "tras esperar %.1fs.",
                     timeout,
                 )
                 self._attach_deferred_cleanup()
+                self._finalize_shutdown_if_ready()
+                is_done = self._state == "STOPPED"
                 return ShutdownResult(
-                    completed=False,
-                    pending_inference=True,
+                    completed=is_done,
+                    pending_inference=not is_done,
                     state=self._state,
                 )
 
-        self._finalize_shutdown()
-        return ShutdownResult(completed=True, pending_inference=False, state=self._state)
+        # Si el worker terminó pero el trabajo nativo sigue activo (p. ej. cancelación directa)
+        with self._lifecycle_lock:
+            if self._native_active and self._state != "STOPPED":
+                self._state = "SHUTDOWN_PENDING"
+                still_native = True
+            else:
+                still_native = False
+
+        if still_native:
+            self._attach_deferred_cleanup()
+            self._finalize_shutdown_if_ready()
+            is_done = self._state == "STOPPED"
+            return ShutdownResult(
+                completed=is_done,
+                pending_inference=not is_done,
+                state=self._state,
+            )
+
+        self._finalize_shutdown_if_ready()
+        is_done = self._state == "STOPPED"
+        return ShutdownResult(
+            completed=is_done,
+            pending_inference=not is_done,
+            state=self._state,
+        )
 
     def _attach_deferred_cleanup(self) -> None:
-        """Programa la limpieza real cuando la inferencia pendiente termine."""
-        if self._worker_task is not None and not self._worker_task.done():
-            self._worker_task.add_done_callback(lambda _t: self._finalize_shutdown())
-        elif self._active_exec_future is not None and not self._active_exec_future.done():
-            self._active_exec_future.add_done_callback(lambda _f: self._finalize_shutdown())
-        else:
-            self._finalize_shutdown()
+        """Programa la limpieza real cuando el worker y el hilo nativo hayan terminado."""
+        worker_task = self._worker_task
+        if worker_task is not None and not worker_task.done():
+            worker_task.add_done_callback(lambda _t: self._finalize_shutdown_if_ready())
 
-    def _finalize_shutdown(self) -> None:
-        if self._active_exec_future is not None and not self._active_exec_future.done():
-            return
-        if self._executor is not None:
+    def _finalize_shutdown_if_ready(self) -> bool:
+        """
+        Finaliza el cierre de forma idempotente y thread-safe.
+
+        Jamás descarga el modelo ni marca STOPPED mientras `self._native_active` sea True.
+        """
+        with self._lifecycle_lock:
+            if self._state == "STOPPED":
+                return True
+            if self._native_active:
+                return False
+            if self._state not in ("STOPPING", "SHUTDOWN_PENDING"):
+                return False
+
+            loop_open = self._loop is not None and not self._loop.is_closed()
+            if loop_open and self._worker_task is not None and not self._worker_task.done():
+                return False
+
+            executor = self._executor
+            backend = self._backend
+            injected = self._backend_injected
+
+            self._executor = None
+            if not injected:
+                self._backend = None
+            self._compute_type_effective = None
+            self._worker_task = None
+            self._queue = None
+            self._loop = None
+            self._current_job = None
+            self._state = "STOPPED"
+
+        if executor is not None:
             try:
-                self._executor.shutdown(wait=False)
+                executor.shutdown(wait=False)
             except Exception as exc:
                 logger.warning("Error cerrando executor STT: %s", type(exc).__name__)
-            self._executor = None
-        if self._backend is not None:
+        if backend is not None:
             try:
-                self._backend.unload()
+                backend.unload()
             except Exception as exc:
                 logger.warning("Error descargando backend STT: %s", type(exc).__name__)
-            if not self._backend_injected:
-                self._backend = None
-        self._compute_type_effective = None
-        self._worker_task = None
-        self._queue = None
-        self._loop = None
-        self._state = "STOPPED"
         logger.info("STTQueueManager detenido completamente y memoria liberada.")
+        return True
+
+    def _finalize_shutdown(self) -> bool:
+        return self._finalize_shutdown_if_ready()
 
     # ── Resolución lazy de backend y ejecución en worker ───────
 
@@ -467,7 +644,7 @@ class STTQueueManager:
                 self._backend = create_stt_backend(self._backend_config)
             return self._backend
 
-    def _run_backend_sync(self, job: _STTJob) -> STTBackendResponse:
+    def _run_backend_sync(self, backend: STTBackend, job: _STTJob) -> STTBackendResponse:
         """
         Ejecuta la inferencia de forma síncrona en el hilo worker.
 
@@ -475,13 +652,13 @@ class STTQueueManager:
         estrictamente DESPUÉS de que la inferencia nativa haya regresado o fallado.
         """
         try:
-            backend = self._get_or_create_backend()
             request = STTBackendRequest(
                 audio_input=job.audio_input,
                 language=job.language,
                 task=job.task,
                 initial_prompt=job.initial_prompt,
                 vad_filter=job.vad_filter,
+                cancel_event=job.cancel_event,
             )
             return backend.transcribe(request)
         finally:
@@ -515,9 +692,8 @@ class STTQueueManager:
                 )
         else:
             queue_empty = self._queue is None or self._queue.empty()
-            no_active_inference = (
-                self._active_exec_future is None or self._active_exec_future.done()
-            )
+            with self._lifecycle_lock:
+                no_active_inference = not self._native_active
             lag_ok = (
                 not self._lag_window_ms
                 or statistics.median(self._lag_window_ms) < self.loop_lag_recover_ms
@@ -613,19 +789,29 @@ class STTQueueManager:
         assert self._executor is not None
 
         while True:
-            job = await self._queue.get()
+            try:
+                job = await self._queue.get()
+            except asyncio.CancelledError:
+                with self._lifecycle_lock:
+                    if self._native_active and self._state == "RUNNING":
+                        self._state = "SHUTDOWN_PENDING"
+                self._drain_pending_queue()
+                raise
+
             if job is None:
                 self._queue.task_done()
                 break
 
+            self._current_job = job
             dispatched_to_executor = False
+            stage = "load"
+            model_load_s = 0.0
             try:
                 now = time.monotonic()
                 queue_wait_s = max(0.0, now - job.enqueued_at)
 
-                if self._state in ("STOPPING", "SHUTDOWN_PENDING") or job.caller_cancelled or (
-                    job.is_cancelled_cb is not None and job.is_cancelled_cb()
-                ):
+                if self._is_job_cancelled(job):
+                    job.cancel_event.set()
                     self._wipe_job_audio(job)
                     self.metrics["dropped_cancelled"] += 1
                     self._queue_wait_history_s.append(queue_wait_s)
@@ -635,6 +821,7 @@ class STTQueueManager:
                                 status=STTStatus.DROPPED_CANCELLED,
                                 queue_wait_s=queue_wait_s,
                                 total_s=queue_wait_s,
+                                error=STTErrorCode.CANCELLED.value,
                             )
                         )
                     continue
@@ -649,7 +836,34 @@ class STTQueueManager:
                                 status=STTStatus.DROPPED_STALE,
                                 queue_wait_s=queue_wait_s,
                                 total_s=queue_wait_s,
-                                error=f"Expirado en cola ({queue_wait_s:.2f}s > {self.max_queue_wait_s:.2f}s)",
+                                error=STTErrorCode.QUEUE_STALE.value,
+                            )
+                        )
+                    continue
+
+                # Fase 1: resolución y carga lazy separadas del despacho de inferencia (P0.10)
+                backend = self._get_or_create_backend()
+                if not backend.is_loaded:
+                    load_future = self._submit_native(backend.load)
+                    model_load_s = max(0.0, float(await load_future))
+                    if model_load_s > 0.0:
+                        self._last_model_load_s = model_load_s
+
+                # Barrera obligatoria post-carga / pre-inferencia en el hilo del event loop (P0.10)
+                if self._is_job_cancelled(job):
+                    job.cancel_event.set()
+                    self._wipe_job_audio(job)
+                    self.metrics["dropped_cancelled"] += 1
+                    self._queue_wait_history_s.append(queue_wait_s)
+                    if not job.future.done():
+                        job.future.set_result(
+                            STTResult(
+                                status=STTStatus.DROPPED_CANCELLED,
+                                queue_wait_s=queue_wait_s,
+                                model_load_s=model_load_s,
+                                total_s=queue_wait_s + model_load_s,
+                                backend=backend.name,
+                                error=STTErrorCode.CANCELLED.value,
                             )
                         )
                     continue
@@ -662,26 +876,25 @@ class STTQueueManager:
                     except Exception:
                         dur = None
 
-                # Ejecutar una única inferencia a la vez dentro del executor
+                # Fase 2: inferencia con propiedad exclusiva del buffer en el hilo nativo (P0.11)
+                stage = "inference"
                 t_inf_start = time.monotonic()
                 self._active_inference_start = t_inf_start
-                exec_future = self._loop.run_in_executor(self._executor, self._run_backend_sync, job)
+                exec_future = self._submit_native(self._run_backend_sync, backend, job)
                 dispatched_to_executor = True
-                self._active_exec_future = exec_future
                 try:
                     resp: STTBackendResponse = await exec_future
                 finally:
                     self._active_inference_start = None
                     self.record_inference_interval(t_inf_start, time.monotonic())
-                    self._active_exec_future = None
 
-                model_load_s = max(0.0, float(resp.model_load_s))
+                total_load_s = model_load_s + max(0.0, float(resp.model_load_s))
                 inference_s = max(0.0, float(resp.inference_s))
                 latency_s = inference_s
-                total_s = queue_wait_s + model_load_s + inference_s
+                total_s = queue_wait_s + total_load_s + inference_s
 
-                if model_load_s > 0.0:
-                    self._last_model_load_s = model_load_s
+                if total_load_s > 0.0:
+                    self._last_model_load_s = total_load_s
                 if resp.compute_type_effective is not None:
                     self._compute_type_effective = resp.compute_type_effective
                 self._inference_history_s.append(inference_s)
@@ -696,9 +909,7 @@ class STTQueueManager:
                 self._update_overload_state(time.monotonic())
 
                 # Comprobar cancelación posterior a la inferencia para jamás entregar resultados tardíos
-                if self._state in ("STOPPING", "SHUTDOWN_PENDING") or job.caller_cancelled or (
-                    job.is_cancelled_cb is not None and job.is_cancelled_cb()
-                ):
+                if self._is_job_cancelled(job):
                     self.metrics["dropped_cancelled"] += 1
                     if not job.future.done():
                         job.future.set_result(
@@ -706,10 +917,11 @@ class STTQueueManager:
                                 status=STTStatus.DROPPED_CANCELLED,
                                 latency_s=latency_s,
                                 queue_wait_s=queue_wait_s,
-                                model_load_s=model_load_s,
+                                model_load_s=total_load_s,
                                 inference_s=inference_s,
                                 total_s=total_s,
                                 backend=resp.backend_name,
+                                error=STTErrorCode.CANCELLED.value,
                             )
                         )
                     continue
@@ -727,7 +939,7 @@ class STTQueueManager:
                                 confidence=0.0,
                                 latency_s=latency_s,
                                 queue_wait_s=queue_wait_s,
-                                model_load_s=model_load_s,
+                                model_load_s=total_load_s,
                                 inference_s=inference_s,
                                 total_s=total_s,
                                 backend=resp.backend_name,
@@ -746,7 +958,7 @@ class STTQueueManager:
                             confidence=resp.confidence,
                             latency_s=latency_s,
                             queue_wait_s=queue_wait_s,
-                            model_load_s=model_load_s,
+                            model_load_s=total_load_s,
                             inference_s=inference_s,
                             total_s=total_s,
                             backend=resp.backend_name,
@@ -754,31 +966,63 @@ class STTQueueManager:
                         )
                     )
 
+            except asyncio.CancelledError:
+                job.cancel_event.set()
+                with self._lifecycle_lock:
+                    if self._native_active and self._state == "RUNNING":
+                        self._state = "SHUTDOWN_PENDING"
+                if self._loop is not None and not self._loop.is_closed() and not job.future.done():
+                    job.future.set_result(
+                        STTResult(
+                            status=STTStatus.DROPPED_CANCELLED,
+                            error=STTErrorCode.SHUTDOWN.value,
+                        )
+                    )
+                self._drain_pending_queue()
+                raise
+            except STTInferenceCancelledError:
+                self.metrics["dropped_cancelled"] += 1
+                if not job.future.done():
+                    job.future.set_result(
+                        STTResult(
+                            status=STTStatus.DROPPED_CANCELLED,
+                            queue_wait_s=queue_wait_s,
+                            model_load_s=model_load_s,
+                            total_s=queue_wait_s + model_load_s,
+                            error=STTErrorCode.CANCELLED.value,
+                        )
+                    )
             except STTBackendUnavailableError as exc:
                 self.metrics["errors"] += 1
-                logger.error("Backend STT no disponible: %s", exc)
+                safe_err = sanitize_stt_error(exc, stage=stage)
+                if exc.safe_hint:
+                    logger.error("Backend STT no disponible (%s): %s", safe_err, exc.safe_hint)
+                else:
+                    logger.error("Backend STT no disponible (%s).", safe_err)
                 if not job.future.done():
                     job.future.set_result(
                         STTResult(
                             status=STTStatus.ERROR,
-                            error=f"{type(exc).__name__}: {exc}",
+                            error=safe_err,
                         )
                     )
             except Exception as exc:
                 self.metrics["errors"] += 1
-                logger.error("Error en inferencia STT (%s): %s", self.backend_name, type(exc).__name__)
+                safe_err = sanitize_stt_error(exc, stage=stage)
+                logger.error("Error en STT (%s): %s", self.backend_name, safe_err)
                 if not job.future.done():
                     job.future.set_result(
                         STTResult(
                             status=STTStatus.ERROR,
-                            error=f"{type(exc).__name__}: {exc}",
+                            error=safe_err,
                         )
                     )
             finally:
-                if not dispatched_to_executor or (
-                    self._active_exec_future is None or self._active_exec_future.done()
-                ):
+                # REGLA ABSOLUTA DE PROPIEDAD (P0.11): tras despachar al executor,
+                # únicamente el hilo nativo (_run_backend_sync.finally) puede borrar el buffer.
+                if not dispatched_to_executor:
                     self._wipe_job_audio(job)
+                self._current_job = None
                 self._queue.task_done()
 
     # ── Punto de entrada único público ─────────────────────────
@@ -817,7 +1061,7 @@ class STTQueueManager:
             self.metrics["dropped_cancelled"] += 1
             return STTResult(
                 status=STTStatus.DROPPED_CANCELLED,
-                error=f"STTQueueManager no acepta trabajos en estado {self._state}",
+                error=STTErrorCode.SHUTDOWN.value,
             )
 
         running_loop = asyncio.get_running_loop()
@@ -829,7 +1073,7 @@ class STTQueueManager:
         if is_cancelled_cb is not None and is_cancelled_cb():
             _release_if_owned()
             self.metrics["dropped_cancelled"] += 1
-            return STTResult(status=STTStatus.DROPPED_CANCELLED)
+            return STTResult(status=STTStatus.DROPPED_CANCELLED, error=STTErrorCode.CANCELLED.value)
 
         now = time.monotonic()
         self._update_overload_state(now)
@@ -838,7 +1082,7 @@ class STTQueueManager:
             self.metrics["dropped_overload"] += 1
             return STTResult(
                 status=STTStatus.DROPPED_OVERLOAD,
-                error="Cola STT en protección por sobrecarga durante reproducción musical",
+                error=STTErrorCode.OVERLOADED.value,
             )
 
         if self._queue.full():
@@ -847,7 +1091,7 @@ class STTQueueManager:
             self.metrics["dropped_full"] += 1
             return STTResult(
                 status=STTStatus.DROPPED_QUEUE_FULL,
-                error=f"Cola STT llena (máximo {self.max_queue_size})",
+                error=STTErrorCode.QUEUE_FULL.value,
             )
 
         owned_audio, owns_buf = self._prepare_owned_audio(audio_input, take_buffer_ownership)
@@ -875,15 +1119,16 @@ class STTQueueManager:
             self.metrics["dropped_full"] += 1
             return STTResult(
                 status=STTStatus.DROPPED_QUEUE_FULL,
-                error=f"Cola STT llena (máximo {self.max_queue_size})",
+                error=STTErrorCode.QUEUE_FULL.value,
             )
 
         try:
             return await asyncio.shield(job_future)
         except asyncio.CancelledError:
-            # Cancelación lógica: no interrumpe la ejecución nativa en el hilo worker,
-            # pero descarta el resultado al finalizar y evita race sobre el buffer del llamador.
+            # Cancelación lógica thread-safe: evita iniciar inferencia si aún está cargando
+            # y descarta cualquier resultado tardío si la inferencia nativa ya comenzó.
             job.caller_cancelled = True
+            job.cancel_event.set()
             raise
 
 

@@ -21,7 +21,6 @@ import numpy as np
 
 import config
 from utils.audio_utils import save_audio_to_file, zero_numpy_array
-from utils.error_handler import log_exception
 from utils.stt_queue import STTStatus, stt_queue_manager
 from modules.intent_processor import IntentProcessor
 
@@ -116,7 +115,7 @@ async def _transcribe_with_api(audio_path: str, language: str = "es") -> str | N
         text = response.text.strip()
         return text if text else None
     except Exception as e:
-        log_exception("Error en transcripción via OpenAI API", e)
+        logger.error("Error en transcripción via OpenAI API (%s).", type(e).__name__)
         return None
 
 
@@ -205,7 +204,7 @@ async def process_audio_file(
         }
 
     except Exception as e:
-        log_exception(f"Error procesando audio para usuario {user_id}", e)
+        logger.error("Error procesando audio para usuario %s (%s).", user_id, type(e).__name__)
         return None
 
 
@@ -286,7 +285,7 @@ async def process_audio_array(
             "entities": intent_result["entities"],
         }
     except Exception as e:
-        log_exception(f"Error procesando audio en RAM para usuario {user_id}", e)
+        logger.error("Error procesando audio en RAM para usuario %s (%s).", user_id, type(e).__name__)
         return None
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -328,5 +327,5 @@ async def capture_and_process_voice(
         return result["transcription"], result["intent"], result["entities"]
 
     except Exception as e:
-        log_exception(f"Error capturando/procesando voz para usuario {user_id}", e)
+        logger.error("Error capturando/procesando voz para usuario %s (%s).", user_id, type(e).__name__)
         return None
