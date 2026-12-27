@@ -11,7 +11,7 @@ import asyncio
 import os
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("BOT_TOKEN", "test_token_placeholder")
 os.environ.setdefault("SPOTIFY_CLIENT_ID", "test_spotify_id")
@@ -30,6 +30,7 @@ from utils.dave_guard import (
     is_dave_ready,
 )
 from utils.voice_session_manager import (
+    SinkAcquisitionCancelledError,
     VoiceClientUnavailableError,
     VoiceReceiveUnavailableError,
     VoiceSessionManager,
@@ -37,6 +38,7 @@ from utils.voice_session_manager import (
 )
 from modules.music_player import MusicPlayer
 from modules.voice_receiver import DiscordAudioSink, VoiceReceiver
+from translator.audio_sink import TranslatorAudioSink
 from translator.manager import TranslatorSession
 
 
@@ -1702,11 +1704,6 @@ class TestBlockARound4RevocationAndTranslator(unittest.IsolatedAsyncioTestCase):
             release = asyncio.Event()
             vc_cls = base_reg.FakeVoiceRecvClient
 
-            async def _fake_get_or_create(gid, _bot):
-                if gid not in tr_mgr._sessions:
-                    tr_mgr._sessions[gid] = TranslatorSession(gid, _bot, session_manager=vsm)
-                return tr_mgr._sessions[gid]
-
             async def _prefs(uid):
                 if stage == "prefs":
                     entered.set()
@@ -1738,7 +1735,9 @@ class TestBlockARound4RevocationAndTranslator(unittest.IsolatedAsyncioTestCase):
             )
             inter_leave = _FakeInteraction(g.id, 5002, m1)
 
-            with patch.object(tr_mgr, "get_or_create_session", side_effect=_fake_get_or_create), patch.object(
+            with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+                tr_mgr, "init_db", new_callable=AsyncMock
+            ), patch.object(
                 tr_cmds, "get_user_settings", side_effect=_prefs
             ), patch.object(vsm, "ensure_voice_client", side_effect=_gated_ensure_vc), patch.object(
                 vsm, "acquire_sink", side_effect=_gated_acquire
@@ -1754,10 +1753,10 @@ class TestBlockARound4RevocationAndTranslator(unittest.IsolatedAsyncioTestCase):
             self.assertIn("cancelada", inter_join.followup.messages[0][0])
             self.assertEqual(tr_mgr._pending_translate_joins, {})
             self.assertIsNone(vsm.get_active_owner(g.id))
-            sess = tr_mgr._sessions.get(g.id)
-            if sess is not None:
-                self.assertFalse(sess.is_active)
-                self.assertNotIn(11, sess._active_users)
+            self.assertNotIn(g.id, tr_mgr._sessions)
+            self.assertNotIn(g.id, vsm._active_owners)
+            self.assertNotIn(g.id, vsm._active_tokens)
+            self.assertNotIn(g.id, vsm._active_sinks)
             await tr_mgr.close_all_sessions()
             await vsm.aclose()
 
@@ -1772,11 +1771,6 @@ class TestBlockARound4RevocationAndTranslator(unittest.IsolatedAsyncioTestCase):
         orig_ensure_vc = vsm.ensure_voice_client
         orig_acquire = vsm.acquire_sink
 
-        async def _fake_get_or_create(gid, _bot):
-            if gid not in tr_mgr._sessions:
-                tr_mgr._sessions[gid] = TranslatorSession(gid, _bot, session_manager=vsm)
-            return tr_mgr._sessions[gid]
-
         async def _gated_ensure(*a, **k):
             nonlocal ensure_calls
             ensure_calls += 1
@@ -1790,7 +1784,9 @@ class TestBlockARound4RevocationAndTranslator(unittest.IsolatedAsyncioTestCase):
             acquire_calls += 1
             return await orig_acquire(*a, **k)
 
-        with patch.object(tr_mgr, "get_or_create_session", side_effect=_fake_get_or_create), patch.object(
+        with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+            tr_mgr, "init_db", new_callable=AsyncMock
+        ), patch.object(
             tr_cmds, "get_user_settings", return_value={"target_lang": "en", "save_history": 0}
         ), patch.object(vsm, "ensure_voice_client", side_effect=_gated_ensure), patch.object(
             vsm, "acquire_sink", side_effect=_spy_acquire
@@ -1880,12 +1876,9 @@ class TestBlockARound4RevocationAndTranslator(unittest.IsolatedAsyncioTestCase):
         leave_cb = cog.translate_leave
         vc_cls = base_reg.FakeVoiceRecvClient
 
-        async def _fake_get_or_create(gid, _bot):
-            if gid not in tr_mgr._sessions:
-                tr_mgr._sessions[gid] = TranslatorSession(gid, _bot, session_manager=vsm)
-            return tr_mgr._sessions[gid]
-
-        with patch.object(tr_mgr, "get_or_create_session", side_effect=_fake_get_or_create), patch.object(
+        with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+            tr_mgr, "init_db", new_callable=AsyncMock
+        ), patch.object(
             tr_cmds, "get_user_settings", return_value={"target_lang": "en", "save_history": 0}
         ), patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
             "utils.voice_session_manager.VoiceRecvClientCls", vc_cls
@@ -1921,6 +1914,506 @@ class TestBlockARound4RevocationAndTranslator(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tr_mgr._pending_translate_joins, {})
 
         await vsm.aclose()
+
+
+class TestBlockARound5TranslatorLifecycleP08P16(unittest.IsolatedAsyncioTestCase):
+    """Regresiones determinísticas para P0.8 y P1.6 usando get_or_create_session REAL."""
+
+    def _build_env(self, gid: int = 2100):
+        from translator import commands as tr_cmds, manager as tr_mgr
+
+        g = _FakeGuild(gid, f"R5TrGuild-{gid}")
+        ch = _FakeVoiceChannel(
+            g,
+            gid * 10 + 1,
+            "VC-R5Tr",
+            vc_factory=lambda c, cls=None: base_reg.FakeVoiceRecvClient(c, hold_play=True),
+        )
+        m1 = _FakeMember(11, ch)
+        m2 = _FakeMember(22, ch)
+        m3 = _FakeMember(33, ch)
+        g._members[11] = m1
+        g._members[22] = m2
+        g._members[33] = m3
+        bot = _FakeBot([g])
+        vsm = VoiceSessionManager()
+        cog = tr_cmds.TranslatorCog(bot)
+        tr_mgr._sessions.clear()
+        tr_mgr._pending_translate_joins.clear()
+        tr_mgr._translate_user_gen.clear()
+        tr_mgr._guild_destroy_epoch.clear()
+        tr_mgr._closing_all_depth = 0
+        return tr_cmds, tr_mgr, cog, bot, vsm, g, ch, m1, m2, m3
+
+    def _assert_guild_clean(self, tr_mgr, vsm, gid: int):
+        self.assertNotIn(gid, tr_mgr._sessions)
+        self.assertEqual(tr_mgr._pending_translate_joins, {})
+        self.assertNotIn(gid, vsm._active_owners)
+        self.assertNotIn(gid, vsm._active_tokens)
+        self.assertNotIn(gid, vsm._active_sinks)
+        self.assertIsNone(vsm.get_active_owner(gid))
+        self.assertIsNone(vsm.get_active_token(gid))
+
+    async def test_p08_concurrent_initial_joins_both_completion_orders_single_session(self):
+        for idx, order in enumerate(("A_then_B", "B_then_A")):
+            tr_cmds, tr_mgr, cog, _bot, vsm, g, _ch, m1, m2, _m3 = self._build_env(2100 + idx)
+            entered_a = asyncio.Event()
+            entered_b = asyncio.Event()
+            release_a = asyncio.Event()
+            release_b = asyncio.Event()
+            init_calls = 0
+            acquire_calls = 0
+            orig_acquire = vsm.acquire_sink
+
+            async def _gated_init_db():
+                nonlocal init_calls
+                init_calls += 1
+                if init_calls == 1:
+                    entered_a.set()
+                    await release_a.wait()
+                else:
+                    entered_b.set()
+                    await release_b.wait()
+
+            async def _spy_acquire(*a, **k):
+                nonlocal acquire_calls
+                acquire_calls += 1
+                return await orig_acquire(*a, **k)
+
+            with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+                tr_mgr, "init_db", side_effect=_gated_init_db
+            ), patch.object(
+                tr_cmds, "get_user_settings", return_value={"target_lang": "en", "save_history": 0}
+            ), patch.object(vsm, "acquire_sink", side_effect=_spy_acquire), patch(
+                "utils.voice_session_manager.HAS_VOICE_RECV", True
+            ), patch("utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient):
+                t_a = asyncio.create_task(
+                    _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9101, m1))
+                )
+                await entered_a.wait()
+                t_b = asyncio.create_task(
+                    _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9102, m2))
+                )
+                await entered_b.wait()
+
+                if order == "A_then_B":
+                    release_a.set()
+                    await t_a
+                    sess_first = tr_mgr._sessions[g.id]
+                    tok_first = sess_first._session_token
+                    release_b.set()
+                    await t_b
+                else:
+                    release_b.set()
+                    await t_b
+                    sess_first = tr_mgr._sessions[g.id]
+                    tok_first = sess_first._session_token
+                    release_a.set()
+                    await t_a
+
+                sess_second = tr_mgr._sessions[g.id]
+                self.assertIs(sess_first, sess_second)
+                self.assertEqual(init_calls, 2)
+                self.assertEqual(acquire_calls, 1)
+                self.assertTrue(sess_second.is_active)
+                self.assertEqual(sess_second._active_users, {11, 22})
+                self.assertEqual(sess_second._session_token, tok_first)
+                self.assertEqual(vsm.get_active_owner(g.id), "translator")
+                self.assertEqual(vsm.get_active_token(g.id), tok_first)
+                self.assertIs(vsm._active_sinks[g.id], sess_second.sink)
+                self.assertEqual(tr_mgr._pending_translate_joins, {})
+
+            await tr_mgr.close_all_sessions()
+            await vsm.aclose()
+
+    async def test_p08_second_join_leaves_after_init_db_first_leave_revokes_pcm(self):
+        pcm_chunk = b"\x10\x20" * 1920  # 3840 bytes
+        tr_cmds, tr_mgr, cog, _bot, vsm, g, _ch, m1, m2, _m3 = self._build_env(2200)
+        entered_a = asyncio.Event()
+        entered_b = asyncio.Event()
+        release_a = asyncio.Event()
+        release_b = asyncio.Event()
+        init_calls = 0
+
+        async def _gated_init_db():
+            nonlocal init_calls
+            init_calls += 1
+            if init_calls == 1:
+                entered_a.set()
+                await release_a.wait()
+            else:
+                entered_b.set()
+                await release_b.wait()
+
+        with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+            tr_mgr, "init_db", side_effect=_gated_init_db
+        ), patch.object(
+            tr_cmds, "get_user_settings", return_value={"target_lang": "en", "save_history": 0}
+        ), patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ):
+            t_a = asyncio.create_task(
+                _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9201, m1))
+            )
+            await entered_a.wait()
+            t_b = asyncio.create_task(
+                _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9202, m2))
+            )
+            await entered_b.wait()
+
+            # A termina primero y activa sink
+            release_a.set()
+            await t_a
+            sess_a = tr_mgr._sessions[g.id]
+            sink_a = sess_a.sink
+            self.assertTrue(sess_a.is_active)
+            self.assertEqual(sess_a._active_users, {11})
+
+            # B sale del canal justo cuando termina init_db()
+            m2.voice = None
+            release_b.set()
+            await t_b
+
+            # La sesión autoritativa de A NO fue sobreescrita por B
+            self.assertIs(tr_mgr._sessions.get(g.id), sess_a)
+            self.assertEqual(sess_a._active_users, {11})
+            self.assertEqual(tr_mgr._pending_translate_joins, {})
+
+            # A ejecuta /translate leave -> cierra limpiamente y rechaza PCM
+            inter_leave_a = _FakeInteraction(g.id, 9203, m1)
+            await _call_cog_cb(cog.translate_leave, cog, inter_leave_a)
+            self.assertEqual(inter_leave_a.followup.messages[0][0], "Sesion de traduccion finalizada.")
+            self.assertFalse(sess_a.is_active)
+            self.assertEqual(sess_a._active_users, set())
+            self.assertIsNone(sess_a._session_token)
+            self.assertIsNone(sess_a.sink)
+            sink_a.write(types.SimpleNamespace(id=11), types.SimpleNamespace(pcm=pcm_chunk))
+            self.assertEqual(sink_a._buffer_bytes.get(11, 0), 0)
+            self._assert_guild_clean(tr_mgr, vsm, g.id)
+
+        await vsm.aclose()
+
+    async def test_p08_second_join_fails_after_first_activates_preserves_session(self):
+        pcm_chunk = b"\x10\x20" * 1920
+        tr_cmds, tr_mgr, cog, _bot, vsm, g, _ch, m1, m2, _m3 = self._build_env(2250)
+        entered_a = asyncio.Event()
+        entered_b = asyncio.Event()
+        release_a = asyncio.Event()
+        release_b = asyncio.Event()
+        init_calls = 0
+
+        async def _gated_init_db():
+            nonlocal init_calls
+            init_calls += 1
+            if init_calls == 1:
+                entered_a.set()
+                await release_a.wait()
+            else:
+                entered_b.set()
+                await release_b.wait()
+
+        with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+            tr_mgr, "init_db", side_effect=_gated_init_db
+        ), patch.object(
+            tr_cmds, "get_user_settings", return_value={"target_lang": "en", "save_history": 0}
+        ), patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ):
+            t_a = asyncio.create_task(
+                _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9251, m1))
+            )
+            await entered_a.wait()
+            inter_b = _FakeInteraction(g.id, 9252, m2)
+            t_b = asyncio.create_task(_call_cog_cb(cog.translate_join, cog, inter_b))
+            await entered_b.wait()
+
+            release_a.set()
+            await t_a
+            sess_a = tr_mgr._sessions[g.id]
+            sink_a = sess_a.sink
+            tok_a = sess_a._session_token
+
+            with patch.object(
+                sess_a, "start", side_effect=DaveNotReadyError("dave failed for B")
+            ):
+                release_b.set()
+                await t_b
+            self.assertIn("dave failed for B", inter_b.followup.messages[0][0])
+
+            self.assertIs(tr_mgr._sessions.get(g.id), sess_a)
+            self.assertTrue(sess_a.is_active)
+            self.assertIs(sess_a.sink, sink_a)
+            self.assertEqual(sess_a._session_token, tok_a)
+            self.assertEqual(sess_a._active_users, {11})
+            self.assertEqual(vsm.get_active_owner(g.id), "translator")
+            self.assertEqual(vsm.get_active_token(g.id), tok_a)
+            self.assertEqual(tr_mgr._pending_translate_joins, {})
+            sink_a.write(types.SimpleNamespace(id=11), types.SimpleNamespace(pcm=pcm_chunk))
+            self.assertEqual(sink_a._buffer_bytes.get(11, 0), len(pcm_chunk))
+
+        await tr_mgr.close_all_sessions()
+        await vsm.aclose()
+
+    async def test_p16_last_active_user_leaves_while_pending_join_fails_cancels_or_leaves_channel(self):
+        pcm_chunk = b"\x10\x20" * 1920
+        for idx, failure_mode in enumerate(("channel_leave", "settings_error", "task_cancelled")):
+            tr_cmds, tr_mgr, cog, _bot, vsm, g, _ch, m1, m2, _m3 = self._build_env(2300 + idx)
+            prefs_entered = asyncio.Event()
+            prefs_release = asyncio.Event()
+
+            async def _prefs(uid):
+                if uid == 22:
+                    prefs_entered.set()
+                    await prefs_release.wait()
+                    if failure_mode == "settings_error":
+                        raise RuntimeError("db error during join")
+                return {"target_lang": "en", "save_history": 0}
+
+            with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+                tr_mgr, "init_db", new_callable=AsyncMock
+            ), patch.object(tr_cmds, "get_user_settings", side_effect=_prefs), patch(
+                "utils.voice_session_manager.HAS_VOICE_RECV", True
+            ), patch("utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient):
+                await _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9301, m1))
+                sess_1 = tr_mgr._sessions[g.id]
+                sink_1 = sess_1.sink
+                self.assertTrue(sess_1.is_active)
+                self.assertEqual(sess_1._active_users, {11})
+
+                t_b = asyncio.create_task(
+                    _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9302, m2))
+                )
+                await prefs_entered.wait()
+
+                # A sale mientras B sigue pendiente: la sesión se mantiene temporalmente vacía
+                await _call_cog_cb(cog.translate_leave, cog, _FakeInteraction(g.id, 9303, m1))
+                self.assertIs(tr_mgr._sessions.get(g.id), sess_1)
+                self.assertEqual(sess_1._active_users, set())
+                self.assertTrue(tr_mgr.has_pending_translate_joins(g.id))
+
+                if failure_mode == "channel_leave":
+                    m2.voice = None
+                    prefs_release.set()
+                    await t_b
+                elif failure_mode == "settings_error":
+                    prefs_release.set()
+                    with self.assertRaises(RuntimeError):
+                        await t_b
+                else:
+                    t_b.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t_b
+
+                self.assertFalse(sess_1.is_active)
+                self.assertEqual(sess_1._active_users, set())
+                self.assertIsNone(sess_1._session_token)
+                self.assertIsNone(sess_1.sink)
+                sink_1.write(types.SimpleNamespace(id=11), types.SimpleNamespace(pcm=pcm_chunk))
+                self.assertEqual(sink_1._buffer_bytes.get(11, 0), 0)
+                self._assert_guild_clean(tr_mgr, vsm, g.id)
+
+            await vsm.aclose()
+
+    async def test_p16_pending_join_fails_during_defer_before_session_fetch_cleans_empty_session(self):
+        pcm_chunk = b"\x10\x20" * 1920
+        tr_cmds, tr_mgr, cog, _bot, vsm, g, _ch, m1, m2, _m3 = self._build_env(2400)
+        defer_entered = asyncio.Event()
+        defer_release = asyncio.Event()
+
+        class _GatedFailDefer(_FakeInteractionResponse):
+            async def defer(self, *, thinking: bool = False):
+                defer_entered.set()
+                await defer_release.wait()
+                raise RuntimeError("defer boom before session fetch")
+
+        with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+            tr_mgr, "init_db", new_callable=AsyncMock
+        ), patch.object(
+            tr_cmds, "get_user_settings", return_value={"target_lang": "en", "save_history": 0}
+        ), patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ):
+            await _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9401, m1))
+            sess_1 = tr_mgr._sessions[g.id]
+            sink_1 = sess_1.sink
+
+            inter_b = _FakeInteraction(g.id, 9402, m2)
+            inter_b.response = _GatedFailDefer()
+            t_b = asyncio.create_task(_call_cog_cb(cog.translate_join, cog, inter_b))
+            await defer_entered.wait()
+
+            # A sale mientras B sigue en defer() (session local de B es None)
+            await _call_cog_cb(cog.translate_leave, cog, _FakeInteraction(g.id, 9403, m1))
+            self.assertIs(tr_mgr._sessions.get(g.id), sess_1)
+
+            defer_release.set()
+            with self.assertRaises(RuntimeError):
+                await t_b
+
+            self.assertFalse(sess_1.is_active)
+            sink_1.write(types.SimpleNamespace(id=11), types.SimpleNamespace(pcm=pcm_chunk))
+            self.assertEqual(sink_1._buffer_bytes.get(11, 0), 0)
+            self._assert_guild_clean(tr_mgr, vsm, g.id)
+
+        await vsm.aclose()
+
+    async def test_p16_new_legitimate_join_during_stale_cleanup_not_destroyed_and_preserves_other_owners(self):
+        pcm_chunk = b"\x10\x20" * 1920
+        # (a) Nuevo join legítimo (C) llega mientras reconcile_empty_session ejecuta sess_1.stop()
+        tr_cmds, tr_mgr, cog, _bot, vsm, g, _ch, m1, m2, m3 = self._build_env(2500)
+        prefs_entered = asyncio.Event()
+        prefs_release = asyncio.Event()
+        stop_entered = asyncio.Event()
+        stop_release = asyncio.Event()
+
+        async def _prefs(uid):
+            if uid == 22:
+                prefs_entered.set()
+                await prefs_release.wait()
+            return {"target_lang": "en", "save_history": 0}
+
+        with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+            tr_mgr, "init_db", new_callable=AsyncMock
+        ), patch.object(tr_cmds, "get_user_settings", side_effect=_prefs), patch(
+            "utils.voice_session_manager.HAS_VOICE_RECV", True
+        ), patch("utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient):
+            await _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9501, m1))
+            sess_1 = tr_mgr._sessions[g.id]
+            orig_stop_1 = sess_1.stop
+
+            async def _gated_stop_1():
+                stop_entered.set()
+                await stop_release.wait()
+                return await orig_stop_1()
+
+            sess_1.stop = _gated_stop_1
+
+            t_b = asyncio.create_task(
+                _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9502, m2))
+            )
+            await prefs_entered.wait()
+            await _call_cog_cb(cog.translate_leave, cog, _FakeInteraction(g.id, 9503, m1))
+
+            # B abandona el canal -> reconcile_empty_session despublica sess_1 y entra en stop()
+            m2.voice = None
+            prefs_release.set()
+            await stop_entered.wait()
+
+            # Mientras sess_1.stop() está suspendido, C realiza un /translate join legítimo
+            await _call_cog_cb(cog.translate_join, cog, _FakeInteraction(g.id, 9504, m3))
+            sess_2 = tr_mgr._sessions[g.id]
+            tok_2 = sess_2._session_token
+            sink_2 = sess_2.sink
+            self.assertIsNot(sess_2, sess_1)
+            self.assertTrue(sess_2.is_active)
+
+            # Finaliza la limpieza obsoleta de sess_1
+            stop_release.set()
+            await t_b
+
+            # sess_2 permanece completamente intacta y sin desconexión diferida
+            self.assertIs(tr_mgr._sessions.get(g.id), sess_2)
+            self.assertTrue(sess_2.is_active)
+            self.assertEqual(sess_2._active_users, {33})
+            self.assertEqual(vsm.get_active_owner(g.id), "translator")
+            self.assertEqual(vsm.get_active_token(g.id), tok_2)
+            self.assertIs(vsm._active_sinks[g.id], sink_2)
+            self.assertNotIn(g.id, vsm._deferred_disconnects)
+            self.assertEqual(tr_mgr._pending_translate_joins, {})
+            sink_2.write(types.SimpleNamespace(id=33), types.SimpleNamespace(pcm=pcm_chunk))
+            self.assertEqual(sink_2._buffer_bytes.get(33, 0), len(pcm_chunk))
+
+        await tr_mgr.close_all_sessions()
+        await vsm.aclose()
+
+        # (b) Limpieza obsoleta con música activa u otro owner (voice_command) no desconecta ni revoca
+        tr_cmds_b, tr_mgr_b, cog_b, bot_b, vsm_b, g_b, ch_b, m1_b, _m2_b, _m3_b = self._build_env(2550)
+        mp_stub = types.SimpleNamespace(
+            is_music_active=lambda gid: gid == g_b.id,
+            can_play_auxiliary_audio=lambda _gid: False,
+        )
+        bot_b._music_player = mp_stub
+        with patch.object(tr_mgr_b, "voice_session_manager", vsm_b), patch.object(
+            tr_mgr_b, "init_db", new_callable=AsyncMock
+        ), patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+            "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+        ):
+            sess_old = await tr_mgr_b.get_or_create_session(g_b.id, bot_b)
+            vc_b = await vsm_b.ensure_voice_client(ch_b, require_receive=True)
+            other_sink = TranslatorAudioSink(on_speech=AsyncMock(), active_users={11})
+            other_token = await vsm_b.acquire_sink(
+                guild_id=g_b.id,
+                voice_client=vc_b,
+                owner_mode="voice_command",
+                sink=other_sink,
+                on_revoked=None,
+            )
+            cleaned = await tr_mgr_b.reconcile_empty_session(g_b.id, expected_session=sess_old)
+            self.assertTrue(cleaned)
+            self.assertNotIn(g_b.id, tr_mgr_b._sessions)
+            self.assertEqual(vsm_b.get_active_owner(g_b.id), "voice_command")
+            self.assertEqual(vsm_b.get_active_token(g_b.id), other_token)
+            self.assertIs(vsm_b._active_sinks[g_b.id], other_sink)
+            self.assertTrue(vc_b.is_connected())
+            self.assertNotIn(g_b.id, vsm_b._deferred_disconnects)
+
+        await vsm_b.aclose()
+
+    async def test_p08_concurrent_close_all_and_destroy_session_during_init_db_blocks_stale_publication(self):
+        for idx, close_mode in enumerate(("close_all_sessions", "destroy_session")):
+            # (a) Llamada directa a get_or_create_session()
+            tr_cmds, tr_mgr, cog, bot, vsm, g, _ch, m1, _m2, _m3 = self._build_env(2600 + idx)
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _gated_init_db():
+                entered.set()
+                await release.wait()
+
+            with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+                tr_mgr, "init_db", side_effect=_gated_init_db
+            ):
+                t_create = asyncio.create_task(tr_mgr.get_or_create_session(g.id, bot))
+                await entered.wait()
+                if close_mode == "close_all_sessions":
+                    await tr_mgr.close_all_sessions()
+                else:
+                    await tr_mgr.destroy_session(g.id)
+                release.set()
+                with self.assertRaises(SinkAcquisitionCancelledError):
+                    await t_create
+                self._assert_guild_clean(tr_mgr, vsm, g.id)
+
+            # (b) Vía comando /translate join
+            entered.clear()
+            release.clear()
+            inter = _FakeInteraction(g.id, 9600 + idx, m1)
+            with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+                tr_mgr, "init_db", side_effect=_gated_init_db
+            ), patch.object(
+                tr_cmds, "get_user_settings", return_value={"target_lang": "en", "save_history": 0}
+            ), patch("utils.voice_session_manager.HAS_VOICE_RECV", True), patch(
+                "utils.voice_session_manager.VoiceRecvClientCls", base_reg.FakeVoiceRecvClient
+            ):
+                t_cmd = asyncio.create_task(_call_cog_cb(cog.translate_join, cog, inter))
+                await entered.wait()
+                if close_mode == "close_all_sessions":
+                    await tr_mgr.close_all_sessions()
+                else:
+                    await tr_mgr.destroy_session(g.id)
+                release.set()
+                await t_cmd
+                self.assertIn("cancelada", inter.followup.messages[0][0])
+                self._assert_guild_clean(tr_mgr, vsm, g.id)
+
+            # Después de close_all_sessions(), una nueva creación legítima vuelve a funcionar
+            with patch.object(tr_mgr, "voice_session_manager", vsm), patch.object(
+                tr_mgr, "init_db", new_callable=AsyncMock
+            ):
+                fresh = await tr_mgr.get_or_create_session(g.id, bot)
+                self.assertIs(tr_mgr._sessions.get(g.id), fresh)
+            await tr_mgr.close_all_sessions()
+            await vsm.aclose()
 
 
 if __name__ == "__main__":
