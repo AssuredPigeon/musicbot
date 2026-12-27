@@ -597,5 +597,578 @@ class TestBlockBConcurrencyPrivacyAndIsolation(unittest.IsolatedAsyncioTestCase)
         await vsm.aclose()
 
 
+class TestBlockBRound2ConsentFIFOBudget(unittest.IsolatedAsyncioTestCase):
+    """Regresiones deterministas de Bloque B Ronda 2: P0.9, P1.7 y P1.8."""
+
+    def _make_session(
+        self,
+        gid: int,
+        *,
+        max_pending_count: int = MAX_PENDING_SPEECH_PER_USER,
+        max_pending_bytes: int = TRANSLATOR_ENDPOINTING_CONFIG.max_user_buffer_bytes,
+    ):
+        g = base_reg.FakeGuild(gid)
+        bot = types.SimpleNamespace(get_guild=lambda _gid: g, loop=asyncio.get_running_loop())
+        vsm = VoiceSessionManager()
+        sess = TranslatorSession(
+            gid,
+            bot,
+            session_manager=vsm,
+            max_pending_speech_per_user=max_pending_count,
+            max_pending_speech_bytes_per_user=max_pending_bytes,
+        )
+        sess._listening_active = True
+        sess._revoked = False
+        sess._session_token = 42
+        return g, bot, vsm, sess
+
+    async def test_p09_leave_and_rejoin_during_stt_with_second_user_preserves_session_but_blocks_revoked_utterance(self):
+        _g, _bot, vsm, sess = self._make_session(4101)
+        sess.add_user(101)
+        sess.add_user(202)
+        gen_old = sess.get_user_consent_generation(101)
+
+        stt_entered = asyncio.Event()
+        stt_release = asyncio.Event()
+        cancel_seen: list[bool] = []
+        tr_calls = 0
+
+        async def _slow_stt(_arr, *, initial_prompt="", is_cancelled_cb=None):
+            stt_entered.set()
+            await stt_release.wait()
+            if is_cancelled_cb is not None:
+                cancel_seen.append(bool(is_cancelled_cb()))
+            return {"text": "revoked phrase", "language": "en", "confidence": 0.95}
+
+        async def _spy_tr(**_kw):
+            nonlocal tr_calls
+            tr_calls += 1
+            return {"translated": "frase revocada"}
+
+        p_old = bytearray(_make_stereo_tone_frame(440.0, 0.3))
+        with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}), patch(
+            "translator.manager.stt.transcribe", side_effect=_slow_stt
+        ), patch("translator.manager.tr.translate_text", side_effect=_spy_tr), patch(
+            "translator.manager.tts.synthesize", new_callable=AsyncMock, return_value=None
+        ):
+            t_old = asyncio.create_task(sess._on_speech(101, p_old, consent_gen=gen_old))
+            await stt_entered.wait()
+
+            # A sale (B mantiene la sesión con el mismo _session_token=42) y A vuelve a entrar
+            sess.remove_user(101)
+            self.assertEqual(sess._session_token, 42)
+            self.assertIn(202, sess._active_users)
+            sess.add_user(101)
+            gen_new = sess.get_user_consent_generation(101)
+            self.assertGreater(gen_new, gen_old)
+
+            stt_release.set()
+            try:
+                await t_old
+            except asyncio.CancelledError:
+                pass
+
+            if cancel_seen:
+                self.assertEqual(cancel_seen, [True])
+            self.assertEqual(tr_calls, 0)
+            self.assertEqual(p_old, bytearray(len(p_old)))
+            self.assertIn(202, sess._active_users)
+            self.assertIn(101, sess._active_users)
+
+        await vsm.aclose()
+
+    async def test_p09_revoke_and_rejoin_between_sink_dispatch_and_callback_execution(self):
+        loop = asyncio.get_running_loop()
+        observed: list[tuple[int, int, int]] = []
+        cb_entered = asyncio.Event()
+
+        async def _on_speech(uid: int, pcm: bytearray, *, consent_gen: int):
+            observed.append((uid, len(pcm), consent_gen))
+            cb_entered.set()
+
+        sink = TranslatorAudioSink(on_speech=_on_speech, active_users={101, 202}, loop=loop, pass_generation=True)
+        sink.sync_user_generation(101, 1)
+
+        # Ventana 1: entre call_soon_threadsafe() y la ejecución de _schedule_task()
+        t = 0.0
+        for _ in range(28):  # 560 ms (> 500 ms min_speech translator)
+            sink.write(types.SimpleNamespace(id=101), types.SimpleNamespace(pcm=_make_stereo_tone_frame(440.0, 0.3)), now_ts=t)
+            t += 0.02
+        for _ in range(42):
+            sink.write(types.SimpleNamespace(id=101), types.SimpleNamespace(pcm=_silence_frame()), now_ts=t)
+            t += 0.02
+
+        # Antes de ceder el loop, revocar y reincorporar usuario 101 con generación nueva
+        sink.remove_user(101)
+        new_gen = sink.sync_user_generation(101, sink.get_user_generation(101) + 1)
+        sink.set_active_users({101, 202})
+        self.assertGreater(new_gen, 1)
+
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(observed, [])
+        self.assertEqual(sink.get_pending_callback_bytes(), 0)
+
+        # Ventana 2: tras create_task() antes de entrar efectivamente a _on_speech()
+        _g, _bot, vsm, sess = self._make_session(4102)
+        sess.add_user(101)
+        old_gen = sess.get_user_consent_generation(101)
+        p_stale = bytearray(_make_stereo_tone_frame(440.0, 0.3))
+        stt_calls = 0
+
+        async def _spy_stt(_arr, **_kw):
+            nonlocal stt_calls
+            stt_calls += 1
+            return {"text": "old", "language": "en", "confidence": 0.9}
+
+        with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}), patch(
+            "translator.manager.stt.transcribe", side_effect=_spy_stt
+        ):
+            t_cb = asyncio.create_task(sess._on_speech(101, p_stale, consent_gen=old_gen))
+            # Revocar y reincorporar antes de que t_cb ejecute su primera línea
+            sess.remove_user(101)
+            sess.add_user(101)
+            try:
+                await t_cb
+            except asyncio.CancelledError:
+                pass
+            self.assertEqual(stt_calls, 0)
+            self.assertEqual(p_stale, bytearray(len(p_stale)))
+
+        sink.cleanup()
+        await vsm.aclose()
+
+    async def test_p09_revoke_and_rejoin_during_translation_tts_and_queued_tts_playback(self):
+        for stage in ("translate", "tts"):
+            _g, _bot, vsm, sess = self._make_session(4103 + (0 if stage == "translate" else 1))
+            sess.add_user(101)
+            sess.add_user(202)
+            gen_old = sess.get_user_consent_generation(101)
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            tts_calls = 0
+            text_calls = 0
+            saved_calls = 0
+
+            async def _tr(**_kw):
+                if stage == "translate":
+                    entered.set()
+                    await release.wait()
+                return {"translated": "hola"}
+
+            async def _send_txt(*_a, **_kw):
+                nonlocal text_calls
+                text_calls += 1
+
+            async def _tts(*_a, **_kw):
+                nonlocal tts_calls
+                tts_calls += 1
+                if stage == "tts":
+                    entered.set()
+                    await release.wait()
+                return None
+
+            async def _save(**_kw):
+                nonlocal saved_calls
+                saved_calls += 1
+
+            with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 1}), patch(
+                "translator.manager.build_whisper_prompt", new_callable=AsyncMock, return_value=""
+            ), patch(
+                "translator.manager.stt.transcribe", new_callable=AsyncMock, return_value={"text": "hi", "language": "en", "confidence": 0.95}
+            ), patch("translator.manager.tr.translate_text", side_effect=_tr), patch.object(
+                sess, "_send_to_text_channel", side_effect=_send_txt
+            ), patch("translator.manager.tts.synthesize", side_effect=_tts), patch(
+                "translator.manager.save_translation", side_effect=_save
+            ):
+                t_old = asyncio.create_task(
+                    sess._on_speech(101, bytearray(_make_stereo_tone_frame(440.0, 0.3)), consent_gen=gen_old)
+                )
+                await entered.wait()
+                sess.remove_user(101)
+                sess.add_user(101)
+                release.set()
+                try:
+                    await t_old
+                except asyncio.CancelledError:
+                    pass
+
+                if stage == "translate":
+                    self.assertEqual(text_calls, 0)
+                    self.assertEqual(tts_calls, 0)
+                self.assertEqual(saved_calls, 0)
+                self.assertTrue(sess._tts_queue.empty())
+
+            await vsm.aclose()
+
+        # Clip TTS ya encolado con generación antigua -> descartado en _tts_player_loop tras leave+rejoin
+        import tempfile
+        import os
+
+        g, _bot, vsm, sess = self._make_session(4105)
+        vc = base_reg.FakeVoiceRecvClient(base_reg.FakeVoiceChannel(g, 1, "VC"))
+        vsm.voice_clients[4105] = vc
+        sess.voice_client = vc
+        sess.add_user(101)
+        old_gen = sess.get_user_consent_generation(101)
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp.write(b"fakewav")
+        tmp.close()
+        sess._enqueue_tts(tmp.name, 101, sess._session_token, old_gen)
+        sess.remove_user(101)
+        sess.add_user(101)
+        self.assertFalse(sess._is_current(101, sess._session_token, old_gen))
+        play_called = False
+        orig_play = vc.play
+
+        def _spy_play(*a, **k):
+            nonlocal play_called
+            play_called = True
+            return orig_play(*a, **k)
+
+        vc.play = _spy_play
+        loop_task = asyncio.create_task(sess._tts_player_loop())
+        await asyncio.sleep(0.05)
+        loop_task.cancel()
+        try:
+            await loop_task
+        except asyncio.CancelledError:
+            pass
+        self.assertFalse(play_called)
+        self.assertFalse(os.path.exists(tmp.name))
+        await vsm.aclose()
+
+    async def test_p09_old_generation_unwinding_does_not_block_or_wipe_new_generation_work(self):
+        _g, _bot, vsm, sess = self._make_session(4106)
+        sess.add_user(101)
+        gen_old = sess.get_user_consent_generation(101)
+        old_entered = asyncio.Event()
+        old_release = asyncio.Event()
+        results: list[str] = []
+
+        async def _stt_dispatch(_arr, *, is_cancelled_cb=None, **_kw):
+            if not old_entered.is_set():
+                old_entered.set()
+                try:
+                    await old_release.wait()
+                except asyncio.CancelledError:
+                    await old_release.wait()
+                return {"text": "old_text", "language": "en", "confidence": 0.95}
+            return {"text": "new_text", "language": "en", "confidence": 0.95}
+
+        async def _tr_dispatch(text="", **_kw):
+            results.append(text)
+            return {"translated": f"es:{text}"}
+
+        p_new = bytearray(_make_stereo_tone_frame(660.0, 0.3))
+        with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}), patch(
+            "translator.manager.stt.transcribe", side_effect=_stt_dispatch
+        ), patch("translator.manager.tr.translate_text", side_effect=_tr_dispatch), patch(
+            "translator.manager.tts.synthesize", new_callable=AsyncMock, return_value=None
+        ):
+            t_old = asyncio.create_task(
+                sess._on_speech(101, bytearray(_make_stereo_tone_frame(440.0, 0.3)), consent_gen=gen_old)
+            )
+            await old_entered.wait()
+
+            # Revoca gen_old (cancela t_old, que sigue unwinding) y reincorpora gen_new
+            sess.remove_user(101)
+            sess.add_user(101)
+            gen_new = sess.get_user_consent_generation(101)
+            self.assertGreater(gen_new, gen_old)
+
+            # gen_new completa SIN esperar ni ser limpiado por t_old
+            await sess._on_speech(101, p_new, consent_gen=gen_new)
+            old_release.set()
+            try:
+                await t_old
+            except asyncio.CancelledError:
+                pass
+
+            self.assertEqual(results, ["new_text"])
+            self.assertEqual(sess._pending_speech, {})
+            self.assertEqual(sess._active_workers, {})
+            self.assertEqual(sess._processing, set())
+
+        await vsm.aclose()
+
+    async def test_p17_exception_in_first_utterance_drains_pending_utterances_without_orphans(self):
+        _g, _bot, vsm, sess = self._make_session(4110)
+        sess.add_user(55)
+        gen = sess.get_user_consent_generation(55)
+        stt_entered = asyncio.Event()
+        stt_release = asyncio.Event()
+        calls = 0
+
+        async def _stt(_arr, **_kw):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                stt_entered.set()
+                await stt_release.wait()
+                raise RuntimeError("transient stt failure on utterance 1")
+            return {"text": "second ok", "language": "en", "confidence": 0.95}
+
+        p1 = bytearray(_make_constant_frame(1000))
+        p2 = bytearray(_make_constant_frame(2000))
+        tr_seen: list[str] = []
+        with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}), patch(
+            "translator.manager.stt.transcribe", side_effect=_stt
+        ), patch(
+            "translator.manager.tr.translate_text",
+            side_effect=lambda text="", **_kw: (tr_seen.append(text), {"translated": "ok"})[1],
+        ), patch("translator.manager.tts.synthesize", new_callable=AsyncMock, return_value=None):
+            t1 = asyncio.create_task(sess._on_speech(55, p1, consent_gen=gen))
+            await stt_entered.wait()
+            await sess._on_speech(55, p2, consent_gen=gen)
+            stt_release.set()
+            await t1
+
+        self.assertEqual(calls, 2)
+        self.assertEqual(tr_seen, ["second ok"])
+        self.assertEqual(sess._pending_speech, {})
+        self.assertEqual(sess._pending_speech_bytes, {})
+        self.assertEqual(sess._processing, set())
+        self.assertEqual(p1, bytearray(len(p1)))
+        self.assertEqual(p2, bytearray(len(p2)))
+        await vsm.aclose()
+
+    async def test_p17_fifo_order_preserved_1_2_3_after_recoverable_error_in_first(self):
+        _g, _bot, vsm, sess = self._make_session(4111)
+        sess.add_user(66)
+        gen = sess.get_user_consent_generation(66)
+        stt_entered_1 = asyncio.Event()
+        stt_release_1 = asyncio.Event()
+        stt_entered_2 = asyncio.Event()
+        stt_release_2 = asyncio.Event()
+        seen_order: list[int] = []
+
+        def _fake_preprocess(raw_pcm):
+            # Identificar emisión por valor de muestra constante (1000, 2000, 3000)
+            arr = np.frombuffer(raw_pcm[:4], dtype="<i2")
+            return np.full(8, float(arr[0]), dtype=np.float32)
+
+        async def _stt(arr, **_kw):
+            tag = int(round(float(arr[0])))
+            seen_order.append(tag)
+            if tag == 1000:
+                stt_entered_1.set()
+                await stt_release_1.wait()
+                raise RuntimeError("recoverable error on #1")
+            if tag == 2000:
+                stt_entered_2.set()
+                await stt_release_2.wait()
+            return {"text": f"msg_{tag}", "language": "en", "confidence": 0.95}
+
+        p1 = bytearray(_make_constant_frame(1000))
+        p2 = bytearray(_make_constant_frame(2000))
+        p3 = bytearray(_make_constant_frame(3000))
+        with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}), patch(
+            "translator.manager.stt.preprocess_audio", side_effect=_fake_preprocess
+        ), patch("translator.manager.stt.transcribe", side_effect=_stt), patch(
+            "translator.manager.tr.translate_text", new_callable=AsyncMock, return_value={"translated": "ok"}
+        ), patch("translator.manager.tts.synthesize", new_callable=AsyncMock, return_value=None):
+            t1 = asyncio.create_task(sess._on_speech(66, p1, consent_gen=gen))
+            await stt_entered_1.wait()
+            await sess._on_speech(66, p2, consent_gen=gen)
+            stt_release_1.set()
+
+            await stt_entered_2.wait()
+            # Llega la emisión 3 después del error de la 1 mientras la 2 está en curso
+            await sess._on_speech(66, p3, consent_gen=gen)
+            stt_release_2.set()
+            await t1
+
+        self.assertEqual(seen_order, [1000, 2000, 3000])
+        self.assertEqual(sess._pending_speech, {})
+        self.assertEqual(sess._processing, set())
+        await vsm.aclose()
+
+    async def test_p17_no_orphan_queues_and_zero_wipe_on_cancellation_and_revocation(self):
+        _g, _bot, vsm, sess = self._make_session(4112)
+        sess.add_user(77)
+        gen = sess.get_user_consent_generation(77)
+        entered = asyncio.Event()
+
+        async def _hold_stt(_arr, **_kw):
+            entered.set()
+            await asyncio.Event().wait()
+
+        p1 = bytearray(_make_constant_frame(1111))
+        p2 = bytearray(_make_constant_frame(2222))
+        p3 = bytearray(_make_constant_frame(3333))
+        with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}), patch(
+            "translator.manager.stt.transcribe", side_effect=_hold_stt
+        ):
+            task = asyncio.create_task(sess._on_speech(77, p1, consent_gen=gen))
+            await entered.wait()
+            await sess._on_speech(77, p2, consent_gen=gen)
+            await sess._on_speech(77, p3, consent_gen=gen)
+
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(sess._pending_speech, {})
+        self.assertEqual(sess._pending_speech_bytes, {})
+        self.assertEqual(sess._inflight_speech_bytes, {})
+        self.assertEqual(sess._processing, set())
+        for buf in (p1, p2, p3):
+            self.assertEqual(buf, bytearray(len(buf)))
+        await vsm.aclose()
+
+    async def test_p18_aggregate_user_memory_budget_with_long_utterances_and_consistent_voiced_bytes(self):
+        # Reproducción exacta: 4 emisiones de ~9.8 s sin consumir con presupuesto de 2,304,000 B
+        seg = AudioSegmenter(VOICE_COMMANDS_ENDPOINTING_CONFIG)
+        uid = 88
+        cap = VOICE_COMMANDS_ENDPOINTING_CONFIG.max_user_buffer_bytes
+        t = 0.0
+        for _ in range(4):
+            for _ in range(490):  # 9.8 s de voz
+                seg.push_pcm(uid, _make_stereo_tone_frame(440.0, 0.3), now_ts=t)
+                t += 0.02
+            for _ in range(40):  # 0.8 s de silencio para cerrar
+                seg.push_pcm(uid, _silence_frame(), now_ts=t)
+                t += 0.02
+            self.assertLessEqual(seg.buffered_bytes(uid), cap)
+            self.assertEqual(
+                seg.buffered_bytes(uid),
+                seg.active_buffered_bytes(uid) + seg.pending_utterance_bytes(uid),
+            )
+
+        stats = seg.get_stats()
+        self.assertEqual(stats["max_user_buffer_bytes"], cap)
+        self.assertLessEqual(stats["buffered_bytes"], cap)
+        self.assertEqual(
+            stats["buffered_bytes"],
+            stats["active_buffered_bytes"] + stats["pending_utterance_bytes"],
+        )
+        self.assertGreater(stats["dropped_bytes"], 0)
+        self.assertGreater(stats["dropped_utterances_overload"], 0)
+
+        while True:
+            utt = seg.pop_utterance(uid)
+            if utt is None:
+                break
+            self.assertGreaterEqual(utt.voiced_bytes, 0)
+            self.assertLessEqual(utt.voiced_bytes, len(utt.pcm_data))
+            utt.wipe()
+
+        # Verificar también truncado de active_packets con voz mantiene voiced_bytes <= active_bytes
+        cfg_tight = EndpointingConfig(
+            vad_threshold=0.0005,
+            onset_min_frames=2,
+            pre_roll_ms=100,
+            trailing_silence_ms=700,
+            min_speech_ms=200,
+            max_utterance_s=2.0,
+            max_user_buffer_bytes=FRAME_BYTES * 6,
+            overload_policy="drop_newest",
+        )
+        seg_tight = AudioSegmenter(cfg_tight)
+        for i in range(15):
+            seg_tight.push_pcm(uid, _make_stereo_tone_frame(440.0, 0.3), now_ts=i * 0.02)
+        self.assertLessEqual(seg_tight.buffered_bytes(uid), FRAME_BYTES * 6)
+        flushed = seg_tight.flush_user(uid, require_min_speech=False)
+        self.assertIsNotNone(flushed)
+        self.assertLessEqual(flushed.voiced_bytes, len(flushed.pcm_data))
+        flushed.wipe()
+
+        # Presupuesto agregado en TranslatorSession.get_memory_stats()
+        _g, _bot, vsm, sess = self._make_session(4120, max_pending_count=4, max_pending_bytes=FRAME_BYTES * 2)
+        sess.add_user(88)
+        gen = sess.get_user_consent_generation(88)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _hold(_arr, **_kw):
+            entered.set()
+            await release.wait()
+            return {"text": "", "language": "en", "confidence": 0.0}
+
+        b1 = bytearray(_make_constant_frame(100))
+        b2 = bytearray(_make_constant_frame(200))
+        b3 = bytearray(_make_constant_frame(300))
+        b4 = bytearray(_make_constant_frame(400))
+        with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}), patch(
+            "translator.manager.stt.transcribe", side_effect=_hold
+        ):
+            t_s = asyncio.create_task(sess._on_speech(88, b1, consent_gen=gen))
+            await entered.wait()
+            await sess._on_speech(88, b2, consent_gen=gen)
+            await sess._on_speech(88, b3, consent_gen=gen)
+            await sess._on_speech(88, b4, consent_gen=gen)
+            mem = sess.get_memory_stats(88)
+            self.assertLessEqual(mem["pending_queue_bytes"], FRAME_BYTES * 2)
+            self.assertGreater(sess.dropped_pending_bytes, 0)
+            self.assertEqual(b2, bytearray(len(b2)))  # desalojado y puesto en 0x00
+            release.set()
+            await t_s
+        await vsm.aclose()
+
+    async def test_p18_overload_drop_oldest_and_drop_newest_under_byte_and_count_caps(self):
+        for policy in ("drop_oldest", "drop_newest"):
+            cfg = EndpointingConfig(
+                vad_threshold=0.0005,
+                onset_min_frames=2,
+                pre_roll_ms=0,
+                trailing_silence_ms=100,
+                min_speech_ms=100,
+                max_utterance_s=1.0,
+                max_user_buffer_bytes=FRAME_BYTES * 16,
+                max_pending_utterances=4,
+                overload_policy=policy,
+            )
+            seg = AudioSegmenter(cfg)
+            uid = 90
+            t = 0.0
+            tags = (1000, 2000, 3000)
+            for tag in tags:
+                for _ in range(6):  # 6 frames * 3840 = 23040 B; 6+5=11 <= 16; 3*6=18 > 16 -> caben 2
+                    seg.push_pcm(uid, _make_constant_frame(tag), now_ts=t)
+                    t += 0.02
+                for _ in range(7):
+                    seg.push_pcm(uid, _silence_frame(), now_ts=t)
+                    t += 0.02
+
+            self.assertLessEqual(seg.buffered_bytes(uid), cfg.max_user_buffer_bytes)
+            kept_tags: list[int] = []
+            while True:
+                utt = seg.pop_utterance(uid)
+                if utt is None:
+                    break
+                kept_tags.append(int(np.frombuffer(utt.pcm_data[:2], dtype="<i2")[0]))
+                utt.wipe()
+
+            self.assertEqual(len(kept_tags), 2)
+            if policy == "drop_oldest":
+                self.assertEqual(kept_tags, [2000, 3000])
+            else:
+                self.assertEqual(kept_tags, [1000, 2000])
+
+    async def test_p09_p17_p18_multiuser_and_multiguild_isolation(self):
+        _g1, _b1, vsm1, sess1 = self._make_session(4201)
+        _g2, _b2, vsm2, sess2 = self._make_session(4202)
+        sess1.add_user(101)
+        sess1.add_user(202)
+        sess2.add_user(101)
+        g1_a = sess1.get_user_consent_generation(101)
+        g1_b = sess1.get_user_consent_generation(202)
+        g2_a = sess2.get_user_consent_generation(101)
+
+        # Revocar usuario 101 en Guild 1 NO afecta a usuario 202 en Guild 1 ni a usuario 101 en Guild 2
+        sess1.remove_user(101)
+        self.assertFalse(sess1._is_current(101, sess1._session_token, g1_a))
+        self.assertTrue(sess1._is_current(202, sess1._session_token, g1_b))
+        self.assertTrue(sess2._is_current(101, sess2._session_token, g2_a))
+
+        await sess1.stop()
+        self.assertFalse(sess1._is_current(202, sess1._session_token, g1_b))
+        self.assertTrue(sess2._is_current(101, sess2._session_token, g2_a))
+        await sess2.stop()
+        await vsm1.aclose()
+        await vsm2.aclose()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
