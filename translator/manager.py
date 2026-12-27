@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 from dataclasses import dataclass
 import logging
 import os
@@ -22,6 +23,7 @@ from translator.database import (
     save_translation,
 )
 from translator.profile import build_whisper_prompt, get_voice_for_lang
+from utils.audio_utils import zero_bytearray, zero_numpy_array
 from utils.voice_session_manager import (
     SinkAcquisitionCancelledError,
     VoiceSessionManager,
@@ -32,6 +34,8 @@ logger = logging.getLogger("musicbot.translator.manager")
 
 TTS_MAX_HOLD_S = 60.0
 MAX_DEFERRED_TTS = 5
+MAX_PENDING_SPEECH_PER_USER = 4
+DTX_POLL_INTERVAL_S = 0.10
 
 
 class TranslatorSession:
@@ -62,11 +66,14 @@ class TranslatorSession:
         self._start_lock: asyncio.Lock = asyncio.Lock()
         self._active_users: set[int] = set()
         self._processing: set[int] = set()
+        self._pending_speech: dict[int, collections.deque[bytearray]] = {}
+        self.dropped_pending_utterances: int = 0
         self._speech_tasks: set[asyncio.Task[Any]] = set()
         self._tts_queue: asyncio.Queue[tuple[str, int, float, int]] = asyncio.Queue(
             maxsize=MAX_DEFERRED_TTS
         )
         self._tts_task: asyncio.Task[Any] | None = None
+        self._dtx_poll_task: asyncio.Task[Any] | None = None
         self._text_channel_id: int | None = None
 
         # Métricas fail-closed thread-safe en cierre de loop
@@ -282,8 +289,33 @@ class TranslatorSession:
 
             if self._tts_task is None or self._tts_task.done():
                 self._tts_task = asyncio.create_task(self._tts_player_loop())
+            if self._dtx_poll_task is None or self._dtx_poll_task.done():
+                self._dtx_poll_task = asyncio.create_task(self._dtx_poll_loop())
 
         logger.info(f"[Guild {self.guild_id}] Sesion de traduccion iniciada en {voice_channel.name}")
+
+    async def _dtx_poll_loop(self) -> None:
+        """Cierra emisiones abiertas cuando DTX impide la llegada de nuevos paquetes."""
+        try:
+            while self._listening_active and not self._revoked:
+                await asyncio.sleep(DTX_POLL_INTERVAL_S)
+                if self._listening_active and not self._revoked and self.sink is not None:
+                    self.sink.poll_timeouts()
+        except asyncio.CancelledError:
+            return
+
+    def _wipe_pending_speech(self, user_id: int | None = None) -> None:
+        if user_id is None:
+            for uid in list(self._pending_speech.keys()):
+                q = self._pending_speech.pop(uid, None)
+                if q:
+                    while q:
+                        zero_bytearray(q.popleft())
+            return
+        q = self._pending_speech.pop(user_id, None)
+        if q:
+            while q:
+                zero_bytearray(q.popleft())
 
     def _handle_sink_revoked(self):
         """Llamado por VoiceSessionManager si /listen toma el control del sink."""
@@ -293,6 +325,10 @@ class TranslatorSession:
         self._listening_active = False
         self._active_op_id = None
         self._session_token = None
+        if self._dtx_poll_task and not self._dtx_poll_task.done():
+            self._dtx_poll_task.cancel()
+        self._dtx_poll_task = None
+        self._wipe_pending_speech()
         if self.sink:
             self.sink.cleanup()
             self.sink = None
@@ -308,8 +344,17 @@ class TranslatorSession:
         self._listening_active = False
         self._active_op_id = None
         self._active_users.clear()
+        self._wipe_pending_speech()
         if self.sink is not None:
             self.sink.set_active_users(set())
+
+        if self._dtx_poll_task and not self._dtx_poll_task.done():
+            self._dtx_poll_task.cancel()
+            try:
+                await self._dtx_poll_task
+            except asyncio.CancelledError:
+                pass
+        self._dtx_poll_task = None
 
         for stask in list(self._speech_tasks):
             if not stask.done():
@@ -336,6 +381,7 @@ class TranslatorSession:
 
         self.sink = None
         self._active_users.clear()
+        self._wipe_pending_speech()
 
         music_player = self._get_music_player()
         vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
@@ -374,6 +420,7 @@ class TranslatorSession:
 
     def remove_user(self, user_id: int):
         self._active_users.discard(user_id)
+        self._wipe_pending_speech(user_id)
         if self.sink:
             self.sink.remove_user(user_id)
             self.sink.set_active_users(self._active_users)
@@ -407,125 +454,167 @@ class TranslatorSession:
     def _is_user_cancelled(self, user_id: int) -> bool:
         return self._is_job_cancelled(user_id, self._session_token)
 
-    async def _on_speech(self, user_id: int, pcm_bytes: bytes):
-        """Callback del AudioSink al finalizar una frase."""
+    async def _on_speech(self, user_id: int, pcm_bytes: bytes | bytearray):
+        """Callback del AudioSink al finalizar una frase.
+
+        Separa la segmentación de la inferencia STT mediante una cola acotada por usuario
+        y limpia con 0x00 los buffers mutables al completar o revocar.
+        """
+        pcm_ba = pcm_bytes if isinstance(pcm_bytes, bytearray) else bytearray(pcm_bytes)
         job_token = self._session_token
-        if (
-            job_token is None
-            or user_id in self._processing
-            or not self._is_current(user_id, job_token)
-        ):
+        if job_token is None or not self._is_current(user_id, job_token):
+            zero_bytearray(pcm_ba)
             return
+
+        if user_id in self._processing:
+            q = self._pending_speech.setdefault(user_id, collections.deque())
+            while len(q) >= MAX_PENDING_SPEECH_PER_USER:
+                old = q.popleft()
+                zero_bytearray(old)
+                self.dropped_pending_utterances += 1
+            q.append(pcm_ba)
+            return
+
         self._processing.add(user_id)
         cur_task = asyncio.current_task()
         if cur_task is not None:
             self._speech_tasks.add(cur_task)
 
+        current_pcm: bytearray | None = pcm_ba
         try:
-            settings = await get_user_settings(user_id)
-            if not self._is_current(user_id, job_token):
-                return
-            target_lang = settings.get("target_lang", "es")
-            save_history_enabled = bool(settings.get("save_history", 0))
+            while True:
+                if current_pcm is None:
+                    q = self._pending_speech.get(user_id)
+                    if q and self._is_current(user_id, job_token):
+                        current_pcm = q.popleft()
+                        if not q:
+                            self._pending_speech.pop(user_id, None)
+                    else:
+                        self._wipe_pending_speech(user_id)
+                        break
+                if not self._is_current(user_id, job_token):
+                    zero_bytearray(current_pcm)
+                    current_pcm = None
+                    break
+                audio_array = None
+                try:
+                    settings = await get_user_settings(user_id)
+                    if not self._is_current(user_id, job_token):
+                        return
+                    target_lang = settings.get("target_lang", "es")
+                    save_history_enabled = bool(settings.get("save_history", 0))
 
-            # 1. STT en cola compartida (prompt adaptativo solo si el usuario activó save_history)
-            audio_array = stt.preprocess_audio(pcm_bytes)
-            whisper_prompt = await build_whisper_prompt(user_id) if save_history_enabled else ""
-            if not self._is_current(user_id, job_token):
-                return
+                    # 1. Preprocesamiento DSP fuera del event loop + STT en cola compartida
+                    audio_array = await asyncio.to_thread(stt.preprocess_audio, current_pcm)
+                    zero_bytearray(current_pcm)
+                    current_pcm = None
+                    whisper_prompt = await build_whisper_prompt(user_id) if save_history_enabled else ""
+                    if not self._is_current(user_id, job_token):
+                        return
 
-            stt_result = await stt.transcribe(
-                audio_array,
-                initial_prompt=whisper_prompt,
-                is_cancelled_cb=lambda: not self._is_current(user_id, job_token),
-            )
-            if not self._is_current(user_id, job_token):
-                return
+                    stt_result = await stt.transcribe(
+                        audio_array,
+                        initial_prompt=whisper_prompt,
+                        is_cancelled_cb=lambda: not self._is_current(user_id, job_token),
+                    )
+                    zero_numpy_array(audio_array)
+                    audio_array = None
+                    if not self._is_current(user_id, job_token):
+                        return
 
-            text = stt_result["text"]
-            detected_lang = stt_result["language"]
-            confidence = stt_result["confidence"]
+                    text = stt_result["text"]
+                    detected_lang = stt_result["language"]
+                    confidence = stt_result["confidence"]
 
-            if not text or confidence < 0.3:
-                return
+                    if not text or confidence < 0.3:
+                        continue
 
-            logger.info(
-                "[%s] STT (%s): len=%d (conf=%.2f)",
-                user_id,
-                detected_lang,
-                len(text),
-                confidence,
-            )
+                    logger.info(
+                        "[%s] STT (%s): len=%d (conf=%.2f)",
+                        user_id,
+                        detected_lang,
+                        len(text),
+                        confidence,
+                    )
 
-            if detected_lang == target_lang:
-                return
+                    if detected_lang == target_lang:
+                        continue
 
-            # 2. Traduccion con glosario personal
-            tr_result = await tr.translate_text(
-                text=text,
-                target_lang=target_lang,
-                source_lang=detected_lang,
-                user_id=user_id,
-            )
-            if not self._is_current(user_id, job_token):
-                return
+                    # 2. Traduccion con glosario personal
+                    tr_result = await tr.translate_text(
+                        text=text,
+                        target_lang=target_lang,
+                        source_lang=detected_lang,
+                        user_id=user_id,
+                    )
+                    if not self._is_current(user_id, job_token):
+                        return
 
-            translated = tr_result["translated"]
-            if not translated:
-                return
+                    translated = tr_result["translated"]
+                    if not translated:
+                        continue
 
-            logger.info(
-                "[%s] TR (%s->%s): len=%d",
-                user_id,
-                detected_lang,
-                target_lang,
-                len(translated),
-            )
+                    logger.info(
+                        "[%s] TR (%s->%s): len=%d",
+                        user_id,
+                        detected_lang,
+                        target_lang,
+                        len(translated),
+                    )
 
-            # 3. Enviar al canal de texto y revalidar antes de sintetizar
-            deferred = not self._can_play_tts()
-            await self._send_to_text_channel(
-                user_id, text, translated, detected_lang, target_lang, deferred_tts=deferred
-            )
-            if not self._is_current(user_id, job_token):
-                return
+                    # 3. Enviar al canal de texto y revalidar antes de sintetizar
+                    deferred = not self._can_play_tts()
+                    await self._send_to_text_channel(
+                        user_id, text, translated, detected_lang, target_lang, deferred_tts=deferred
+                    )
+                    if not self._is_current(user_id, job_token):
+                        return
 
-            # 4. TTS (verificando vigencia tras sintetizar; borrar temporal si revocada)
-            voice_name = settings.get("voice_name") or get_voice_for_lang(target_lang)
-            audio_path = await tts.synthesize(translated, voice=voice_name)
+                    # 4. TTS (verificando vigencia tras sintetizar; borrar temporal si revocada)
+                    voice_name = settings.get("voice_name") or get_voice_for_lang(target_lang)
+                    audio_path = await tts.synthesize(translated, voice=voice_name)
 
-            if not self._is_current(user_id, job_token):
-                self._unlink_silent(audio_path)
-                return
+                    if not self._is_current(user_id, job_token):
+                        self._unlink_silent(audio_path)
+                        return
 
-            if audio_path:
-                self._enqueue_tts(audio_path, user_id, job_token)
+                    if audio_path:
+                        self._enqueue_tts(audio_path, user_id, job_token)
 
-            # 5. Revalidar vigencia de sesión Y consentimiento actualizado justo antes de persistir
-            if not save_history_enabled or not self._is_current(user_id, job_token):
-                return
+                    # 5. Revalidar vigencia de sesión Y consentimiento actualizado justo antes de persistir
+                    if not save_history_enabled or not self._is_current(user_id, job_token):
+                        continue
 
-            latest_settings = await get_user_settings(user_id)
-            if not bool(latest_settings.get("save_history", 0)) or not self._is_current(user_id, job_token):
-                return
+                    latest_settings = await get_user_settings(user_id)
+                    if not bool(latest_settings.get("save_history", 0)) or not self._is_current(user_id, job_token):
+                        continue
 
-            await save_translation(
-                user_id=user_id,
-                guild_id=self.guild_id,
-                original=text,
-                detected_lang=detected_lang,
-                translated=translated,
-                target_lang=target_lang,
-            )
+                    await save_translation(
+                        user_id=user_id,
+                        guild_id=self.guild_id,
+                        original=text,
+                        detected_lang=detected_lang,
+                        translated=translated,
+                        target_lang=target_lang,
+                    )
+                finally:
+                    zero_bytearray(current_pcm)
+                    current_pcm = None
+                    zero_numpy_array(audio_array)
+                    audio_array = None
 
         except asyncio.CancelledError:
+            self._wipe_pending_speech(user_id)
             raise
         except Exception as e:
             logger.error(f"Error en pipeline de traduccion para {user_id}: {e}", exc_info=True)
         finally:
+            zero_bytearray(current_pcm)
             if cur_task is not None:
                 self._speech_tasks.discard(cur_task)
             self._processing.discard(user_id)
+            if not self._is_current(user_id, job_token):
+                self._wipe_pending_speech(user_id)
 
     # ── Reproduccion de TTS en cola con prioridad musical ────
 

@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import os
 import logging
+import tempfile
 from typing import Callable
 
+import numpy as np
+
 import config
+from utils.audio_utils import save_audio_to_file, zero_numpy_array
 from utils.error_handler import log_exception
 from utils.stt_queue import STTStatus, stt_queue_manager
 from modules.intent_processor import IntentProcessor
@@ -201,6 +205,94 @@ async def process_audio_file(
         return None
 
 
+async def process_audio_array(
+    audio_array: np.ndarray,
+    user_id: int,
+    *,
+    language: str = "es",
+    is_cancelled_cb: Callable[[], bool] | None = None,
+) -> dict | None:
+    """
+    Pipeline en RAM (sin archivos temporales cuando STT local está activo):
+    float32 mono 16 kHz -> STTQueueManager -> intent + entities.
+    """
+    tmp_path: str | None = None
+    try:
+        if is_cancelled_cb is not None and is_cancelled_cb():
+            return None
+
+        if config.WHISPER_USE_API:
+            tmp_file = tempfile.NamedTemporaryFile(prefix=f"user_{user_id}_", suffix=".wav", delete=False)
+            tmp_path = tmp_file.name
+            tmp_file.close()
+            if not save_audio_to_file(audio_array, sample_rate=16_000, file_path=tmp_path):
+                return None
+            transcription = await transcribe_audio(
+                tmp_path, language=language, is_cancelled_cb=is_cancelled_cb
+            )
+        else:
+            duration_s = float(len(audio_array)) / 16_000.0 if hasattr(audio_array, "__len__") else None
+            result = await stt_queue_manager.transcribe(
+                audio_array,
+                language=language,
+                task="transcribe",
+                initial_prompt=_VOICE_COMMANDS_PROMPT,
+                hallucination_set=_INVALID_TRANSCRIPTIONS,
+                min_chars=3,
+                audio_duration_s=duration_s,
+                is_cancelled_cb=is_cancelled_cb,
+            )
+            if result.status == STTStatus.OK:
+                transcription = result.text
+            else:
+                if result.status in (
+                    STTStatus.DROPPED_QUEUE_FULL,
+                    STTStatus.DROPPED_STALE,
+                    STTStatus.DROPPED_CANCELLED,
+                    STTStatus.DROPPED_OVERLOAD,
+                ):
+                    logger.info(
+                        "Transcripción descartada por cola STT (%s): %s",
+                        result.status.value,
+                        result.error or "",
+                    )
+                elif result.status == STTStatus.ERROR:
+                    logger.error("Error STT local: %s", result.error)
+                transcription = None
+
+        if is_cancelled_cb is not None and is_cancelled_cb():
+            logger.info("Comando descartado para usuario %s: sesión cancelada.", user_id)
+            return None
+
+        if not _is_valid_transcription(transcription):
+            logger.info("Transcripción inválida o vacía para usuario %s.", user_id)
+            return None
+
+        logger.info("[Usuario %s] Transcripción recibida (len=%d).", user_id, len(transcription or ""))
+        intent_result = await intent_processor.process_text(transcription)
+        logger.info(
+            "[Usuario %s] Intent: %s | Entidades: %d",
+            user_id,
+            intent_result["intent"],
+            len(intent_result["entities"]),
+        )
+        return {
+            "transcription": transcription,
+            "intent": intent_result["intent"],
+            "entities": intent_result["entities"],
+        }
+    except Exception as e:
+        log_exception(f"Error procesando audio en RAM para usuario {user_id}", e)
+        return None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        zero_numpy_array(audio_array)
+
+
 async def capture_and_process_voice(
     user_id: int,
     guild_id: int,
@@ -209,6 +301,18 @@ async def capture_and_process_voice(
 ) -> tuple | None:
     """Captura voz real usando el VoiceReceiver y la procesa con la cola STT única."""
     try:
+        capture_arr_fn = getattr(voice_receiver, "capture_utterance_audio", None)
+        if callable(capture_arr_fn):
+            audio_array = await capture_arr_fn(user_id, is_cancelled_cb=is_cancelled_cb)
+            if audio_array is None:
+                return None
+            result = await process_audio_array(
+                audio_array, user_id, is_cancelled_cb=is_cancelled_cb
+            )
+            if not result:
+                return None
+            return result["transcription"], result["intent"], result["entities"]
+
         audio_path = await voice_receiver.smart_record_audio(user_id)
         if not audio_path:
             return None

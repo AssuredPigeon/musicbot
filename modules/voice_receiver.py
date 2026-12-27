@@ -1,27 +1,40 @@
 # modules/voice_receiver.py
 #
-# Captura de audio real desde Discord usando AudioSink nativo de discord.py.
-# Reemplaza la simulación anterior (numpy random) con paquetes Opus reales.
+# Captura de audio real desde Discord usando AudioSink de discord-ext-voice-recv.
 #
-# Flujo:
+# Flujo (Bloque B):
 #   1. Bot se une al canal de voz
-#   2. Se instala un DiscordAudioSink en el VoiceClient
-#   3. Discord.py entrega paquetes de audio por usuario (PCM 48kHz stereo)
-#   4. smart_record_audio acumula y detecta actividad de voz con VAD simple
-#   5. El audio final se guarda como WAV mono 16kHz listo para Whisper
+#   2. Se instala un DiscordAudioSink en el VoiceClient vía VoiceSessionManager
+#   3. Discord entrega paquetes PCM 48 kHz estéreo int16 por usuario
+#   4. AudioSegmenter detecta inicio/fin de emisión con VAD, onset multi-frame, pre-roll y DTX
+#   5. Remuestreo antialiasing (scipy.signal.resample_poly) a float32 mono 16 kHz fuera del hilo receptor
 
-import os
-import wave
-import struct
+from __future__ import annotations
+
 import asyncio
+import logging
+import os
 import tempfile
 import threading
-import logging
-from typing import Callable, Literal
-import numpy as np
-import discord
+from typing import Any, Callable, Literal
 
-from utils.audio_utils import detect_voice_activity, save_audio_to_file
+import discord
+import numpy as np
+
+from utils.audio_segmentation import (
+    AudioSegmenter,
+    EndpointingConfig,
+    SegmentedUtterance,
+    VOICE_COMMANDS_ENDPOINTING_CONFIG,
+)
+from utils.audio_utils import (
+    detect_voice_activity,
+    pcm_48k_stereo_to_16k_mono_float32,
+    resample_audio_float32,
+    save_audio_to_file,
+    zero_bytearray,
+    zero_numpy_array,
+)
 from utils.voice_session_manager import (
     AudioSinkBase,
     HAS_VOICE_RECV,
@@ -33,10 +46,11 @@ from utils.voice_session_manager import (
     voice_session_manager,
 )
 
-logger = logging.getLogger('musicbot.voice_receiver')
+logger = logging.getLogger("musicbot.voice_receiver")
 
 # PCM 48 kHz * 2 canales * 2 bytes (int16) = 192,000 bytes/s -> máx ~16s por usuario (~3 MB)
 DEFAULT_MAX_BUFFER_BYTES = 48_000 * 2 * 2 * 16
+
 
 # ──────────────────────────────────────────────────────────────
 # AudioSink: recibe los paquetes PCM de Discord por usuario
@@ -44,23 +58,68 @@ DEFAULT_MAX_BUFFER_BYTES = 48_000 * 2 * 2 * 16
 
 class DiscordAudioSink(AudioSinkBase):
     """
-    Sink que acumula paquetes PCM 48 kHz / stereo / int16 por user_id
+    Sink que captura paquetes PCM 48 kHz / stereo / int16 por user_id
     exclusivamente para usuarios autorizados y con tope acotado en bytes.
-    discord-ext-voice-recv llama a write() cada vez que llega un paquete de voz.
+
+    - Cuando `endpointing_config=None` opera en modo raw (compatible con pruebas
+      de buffer acotado), aplicando igualmente sobrescritura 0x00 al revocar/truncar/limpiar.
+    - Cuando `endpointing_config` se proporciona (por defecto en VoiceReceiver),
+      delega la segmentación por actividad/silencio, pre-roll y DTX en AudioSegmenter.
     """
 
     def __init__(
         self,
         allowed_users: set[int] | None = None,
         max_buffer_bytes: int = DEFAULT_MAX_BUFFER_BYTES,
+        *,
+        endpointing_config: EndpointingConfig | None = None,
+        loop: asyncio.AbstractEventLoop | None = None,
     ):
         super().__init__()
-        self._buffers: dict[int, bytearray] = {}  # {user_id: raw_pcm_bytes}
+        self._buffers: dict[int, bytearray] = {}  # solo usado en modo raw
         self._allowed_users: set[int] = set(allowed_users) if allowed_users is not None else set()
         self.max_buffer_bytes: int = max(4, int(max_buffer_bytes))
         self.dropped_bytes: int = 0
         self._lock = threading.Lock()
         self._cleaned_up = False
+        self._raw_generations: dict[int, int] = {}
+
+        self._endpointing_config = endpointing_config
+        self._segmenter: AudioSegmenter | None = (
+            AudioSegmenter(endpointing_config) if endpointing_config is not None else None
+        )
+        if loop is not None:
+            self._loop: asyncio.AbstractEventLoop | None = loop
+        else:
+            try:
+                self._loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._loop = None
+        self._wait_events: dict[int, asyncio.Event] = {}
+
+    def _signal_user_locked(self, user_id: int) -> None:
+        ev = self._wait_events.get(user_id)
+        loop = self._loop
+        if ev is None or loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(ev.set)
+        except RuntimeError:
+            pass
+
+    def _signal_all_locked(self) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        for ev in list(self._wait_events.values()):
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        with self._lock:
+            self._loop = loop
 
     def authorize_user(self, user_id: int) -> None:
         with self._lock:
@@ -70,15 +129,30 @@ class DiscordAudioSink(AudioSinkBase):
     def revoke_user(self, user_id: int) -> None:
         with self._lock:
             self._allowed_users.discard(user_id)
-            self._buffers.pop(user_id, None)
+            if self._segmenter is not None:
+                self._segmenter.revoke_user(user_id)
+            else:
+                self._raw_generations[user_id] = self._raw_generations.get(user_id, 0) + 1
+            buf = self._buffers.pop(user_id, None)
+            zero_bytearray(buf)
+            self._signal_user_locked(user_id)
 
     def set_allowed_users(self, user_ids: set[int]) -> None:
         new_allowed = set(user_ids)
         with self._lock:
             self._allowed_users = new_allowed
+            if self._segmenter is not None:
+                tracked = set(self._segmenter.active_user_ids()) | set(self._wait_events.keys())
+                for uid in tracked:
+                    if uid not in new_allowed:
+                        self._segmenter.revoke_user(uid)
+                        self._signal_user_locked(uid)
             for uid in list(self._buffers.keys()):
                 if uid not in new_allowed:
-                    self._buffers.pop(uid, None)
+                    buf = self._buffers.pop(uid, None)
+                    zero_bytearray(buf)
+                    self._raw_generations[uid] = self._raw_generations.get(uid, 0) + 1
+                    self._signal_user_locked(uid)
 
     def get_allowed_users(self) -> set[int]:
         with self._lock:
@@ -86,10 +160,30 @@ class DiscordAudioSink(AudioSinkBase):
 
     def get_buffer_size(self, user_id: int) -> int:
         with self._lock:
+            if self._segmenter is not None:
+                return self._segmenter.buffered_bytes(user_id)
             buf = self._buffers.get(user_id)
             return len(buf) if buf is not None else 0
 
-    def write(self, user: discord.User | None, data: VoiceDataType) -> None:
+    def get_user_generation(self, user_id: int) -> int:
+        with self._lock:
+            if self._segmenter is not None:
+                return self._segmenter.get_user_generation(user_id)
+            return self._raw_generations.get(user_id, 0)
+
+    def get_segmenter_stats(self) -> dict[str, Any] | None:
+        with self._lock:
+            if self._segmenter is None:
+                return None
+            return self._segmenter.get_stats()
+
+    def write(
+        self,
+        user: discord.User | None,
+        data: VoiceDataType,
+        *,
+        now_ts: float | None = None,
+    ) -> None:
         if user is None or self._cleaned_up:
             return
         pcm = getattr(data, "pcm", None)
@@ -101,6 +195,14 @@ class DiscordAudioSink(AudioSinkBase):
         with self._lock:
             if self._cleaned_up or uid not in self._allowed_users:
                 return
+            if self._segmenter is not None:
+                emitted = self._segmenter.push_pcm(uid, pcm, now_ts=now_ts)
+                self.dropped_bytes = self._segmenter.dropped_bytes
+                if emitted:
+                    self._signal_user_locked(uid)
+                return
+
+            # Modo raw legacy con sobrescritura 0x00 al truncar
             buf = self._buffers.get(uid)
             if buf is None:
                 buf = bytearray()
@@ -112,11 +214,109 @@ class DiscordAudioSink(AudioSinkBase):
                     keep = self.max_buffer_bytes
                 overflow = len(buf) - keep
                 if overflow > 0:
+                    # Sobrescribir el prefijo descartado antes de eliminarlo
+                    dropped_view = memoryview(buf)[:overflow]
+                    dropped_view[:] = b"\x00" * overflow
+                    dropped_view.release()
                     del buf[:overflow]
                     self.dropped_bytes += overflow
 
+    def poll_timeouts(self, *, now_ts: float | None = None) -> list[SegmentedUtterance]:
+        with self._lock:
+            if self._cleaned_up or self._segmenter is None:
+                return []
+            emitted = self._segmenter.poll_timeouts(now_ts=now_ts)
+            for utt in emitted:
+                self._signal_user_locked(utt.user_id)
+            return emitted
+
+    def pop_utterance(self, user_id: int) -> SegmentedUtterance | None:
+        with self._lock:
+            if self._segmenter is None:
+                return None
+            return self._segmenter.pop_utterance(user_id)
+
+    def flush_user(
+        self,
+        user_id: int,
+        *,
+        reason: str = "flush",
+        require_min_speech: bool = True,
+        now_ts: float | None = None,
+    ) -> SegmentedUtterance | None:
+        with self._lock:
+            if self._segmenter is not None:
+                return self._segmenter.flush_user(
+                    user_id,
+                    reason=reason,
+                    require_min_speech=require_min_speech,
+                    now_ts=now_ts,
+                )
+            buf = self._buffers.pop(user_id, None)
+            if not buf:
+                return None
+            pcm = bytearray(buf)
+            zero_bytearray(buf)
+            return SegmentedUtterance(
+                user_id=user_id,
+                generation=self._raw_generations.get(user_id, 0),
+                pcm_data=pcm,
+                close_reason=reason,
+                voiced_bytes=len(pcm),
+                duration_s=len(pcm) / float(48_000 * 2 * 2),
+                created_at=now_ts if now_ts is not None else 0.0,
+            )
+
+    async def wait_utterance(
+        self,
+        user_id: int,
+        *,
+        timeout: float = 0.5,
+        poll_interval: float = 0.05,
+        is_cancelled_cb: Callable[[], bool] | None = None,
+    ) -> SegmentedUtterance | None:
+        """Espera una emisión cerrada respetando DTX (poll_timeouts) y cancelación."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._loop is None or self._loop.is_closed():
+                self._loop = loop
+            ev = self._wait_events.get(user_id)
+            if ev is None:
+                ev = asyncio.Event()
+                self._wait_events[user_id] = ev
+
+        deadline = loop.time() + max(0.0, timeout)
+        while True:
+            if is_cancelled_cb is not None and is_cancelled_cb():
+                return None
+            with self._lock:
+                if self._cleaned_up or user_id not in self._allowed_users:
+                    return None
+                if self._segmenter is None:
+                    return None
+                ev.clear()
+                utt = self._segmenter.pop_utterance(user_id)
+                if utt is not None:
+                    return utt
+                emitted = self._segmenter.poll_timeouts()
+                if emitted:
+                    utt = self._segmenter.pop_utterance(user_id)
+                    if utt is not None:
+                        return utt
+                    for other in emitted:
+                        if other.user_id != user_id:
+                            self._signal_user_locked(other.user_id)
+
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                return None
+            step = min(remaining, max(0.01, poll_interval))
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=step)
+            except asyncio.TimeoutError:
+                continue
+
     def wants_opus(self) -> bool:
-        # Queremos PCM decodificado, no Opus crudo
         return False
 
     def cleanup(self) -> None:
@@ -125,13 +325,23 @@ class DiscordAudioSink(AudioSinkBase):
                 return
             self._cleaned_up = True
             self._allowed_users.clear()
-            self._buffers.clear()
+            if self._segmenter is not None:
+                self._segmenter.clear_all()
+            for uid in list(self._buffers.keys()):
+                buf = self._buffers.pop(uid, None)
+                zero_bytearray(buf)
+                self._raw_generations[uid] = self._raw_generations.get(uid, 0) + 1
+            self._signal_all_locked()
 
     async def get_audio(self, user_id: int) -> bytes | None:
-        """Retorna y limpia el buffer acumulado de un usuario."""
+        """Retorna y limpia (0x00) el buffer acumulado de un usuario (modo raw)."""
         with self._lock:
             data = self._buffers.pop(user_id, None)
-            return bytes(data) if data else None
+            if not data:
+                return None
+            out = bytes(data)
+            zero_bytearray(data)
+            return out
 
 
 # ──────────────────────────────────────────────────────────────
@@ -141,15 +351,10 @@ class DiscordAudioSink(AudioSinkBase):
 class VoiceReceiver:
     """
     Gestiona la captura de voz de Discord para uno o varios usuarios.
-
-    Uso típico:
-        receiver = VoiceReceiver(voice_client, sample_rate=48000)
-        await receiver.setup_receiver()          # instala el sink
-        path = await receiver.smart_record_audio(user_id)
-        await receiver.cleanup()
+    Usa AudioSegmenter (endpointing por actividad/silencio, pre-roll y DTX)
+    y scipy.signal.resample_poly fuera del hilo receptor.
     """
 
-    # Discord entrega PCM 48 kHz, stereo, int16
     DISCORD_SAMPLE_RATE = 48_000
     DISCORD_CHANNELS = 2
     BYTES_PER_SAMPLE = 2  # int16
@@ -163,11 +368,12 @@ class VoiceReceiver:
         allowed_users: set[int] | None = None,
         max_buffer_bytes: int = DEFAULT_MAX_BUFFER_BYTES,
         session_manager: VoiceSessionManager | None = None,
+        endpointing_config: EndpointingConfig | None = None,
     ):
         self.voice_client = voice_client
         self.guild_id = guild_id or getattr(getattr(voice_client, "guild", None), "id", None)
-        self.sample_rate = sample_rate          # tasa de entrada de Discord
-        self.whisper_sample_rate = 16_000       # Whisper espera 16 kHz
+        self.sample_rate = sample_rate
+        self.whisper_sample_rate = 16_000
         self.temp_dir = tempfile.gettempdir()
         self._sink: DiscordAudioSink | None = None
         self._session_token: int | None = None
@@ -176,6 +382,9 @@ class VoiceReceiver:
         self._allowed_users: set[int] = set(allowed_users) if allowed_users is not None else set()
         self._max_buffer_bytes: int = max(4, int(max_buffer_bytes))
         self._vsm: VoiceSessionManager = session_manager or voice_session_manager
+        self._endpointing_config: EndpointingConfig = (
+            endpointing_config or VOICE_COMMANDS_ENDPOINTING_CONFIG
+        )
 
     @property
     def is_ready(self) -> bool:
@@ -203,13 +412,7 @@ class VoiceReceiver:
         *,
         is_request_valid: Callable[[], bool] | None = None,
     ):
-        """Instala el AudioSink en el VoiceRecvClient activo via VoiceSessionManager.
-
-        No publica self._sink ni self._session_token hasta confirmar que
-        acquire_sink() completó y que el receptor no fue cancelado/revocado
-        durante la espera. Propaga is_request_valid a acquire_sink() para no
-        revocar al propietario previo si la solicitud queda invalidada (P0.5).
-        """
+        """Instala el AudioSink en el VoiceRecvClient activo via VoiceSessionManager."""
         if self.is_ready:
             return
         if not HAS_VOICE_RECV:
@@ -240,9 +443,16 @@ class VoiceReceiver:
                 is_request_valid is None or bool(is_request_valid())
             )
 
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
         candidate_sink = DiscordAudioSink(
             allowed_users=set(self._allowed_users),
             max_buffer_bytes=self._max_buffer_bytes,
+            endpointing_config=self._endpointing_config,
+            loop=running_loop,
         )
         try:
             token = await self._vsm.acquire_sink(
@@ -266,7 +476,7 @@ class VoiceReceiver:
             self._state = "CANCELLED"
             raise
         except Exception as e:
-            logger.error(f"No se pudo instalar el AudioSink: {e}")
+            logger.error("No se pudo instalar el AudioSink: %s", e)
             candidate_sink.cleanup()
             self._sink = None
             self._session_token = None
@@ -314,125 +524,193 @@ class VoiceReceiver:
             self._sink.cleanup()
         self._sink = None
 
-    # Alias requeridos por el resto del código
     async def start_recording(self, user_id: int):
         """Autoriza captura PCM para el usuario en el sink activo."""
         self.authorize_user(user_id)
 
     async def stop_recording(self, user_id: int):
-        """Revoca captura PCM y descarta cualquier buffer residual del usuario."""
+        """Revoca captura PCM y borra cualquier buffer residual del usuario."""
         self.revoke_user(user_id)
 
-    # ── Captura inteligente ────────────────────────────────────
+    # ── Captura en RAM (recomendada para STT local) ────────────
+
+    async def capture_utterance_audio(
+        self,
+        user_id: int,
+        *,
+        max_wait_s: float = 10.0,
+        poll_interval_s: float = 0.05,
+        is_cancelled_cb: Callable[[], bool] | None = None,
+    ) -> np.ndarray | None:
+        """
+        Espera una emisión segmentada por endpointing/DTX y la convierte a mono
+        float32 16 kHz en un hilo secundario (sin archivos temporales ni bloqueo del loop).
+        """
+        sink = self._sink
+        if sink is None or not self.is_ready:
+            return None
+        if user_id not in self._allowed_users:
+            return None
+
+        base_gen = sink.get_user_generation(user_id)
+        utt = await sink.wait_utterance(
+            user_id,
+            timeout=max_wait_s,
+            poll_interval=poll_interval_s,
+            is_cancelled_cb=is_cancelled_cb,
+        )
+        if utt is None:
+            return None
+
+        audio_16k: np.ndarray | None = None
+        try:
+            if (
+                (is_cancelled_cb is not None and is_cancelled_cb())
+                or self._sink is not sink
+                or user_id not in self._allowed_users
+                or utt.generation != base_gen
+                or sink.get_user_generation(user_id) != base_gen
+            ):
+                return None
+
+            audio_16k = await asyncio.to_thread(
+                pcm_48k_stereo_to_16k_mono_float32,
+                utt.pcm_data,
+                orig_sr=self.sample_rate,
+                target_sr=self.whisper_sample_rate,
+                channels=self.DISCORD_CHANNELS,
+            )
+            if (
+                (is_cancelled_cb is not None and is_cancelled_cb())
+                or self._sink is not sink
+                or user_id not in self._allowed_users
+                or sink.get_user_generation(user_id) != base_gen
+            ):
+                zero_numpy_array(audio_16k)
+                return None
+            return audio_16k if audio_16k.size > 0 else None
+        finally:
+            utt.wipe()
+
+    # ── Captura hacia archivo WAV temporal (compatibilidad) ────
 
     async def smart_record_audio(
         self,
         user_id: int,
         max_record_time: float = 15.0,
-        silence_threshold: float = 0.01,
-        min_speech_duration: float = 0.3,
-        chunk_seconds: float = 0.5,
+        silence_threshold: float = 0.0005,
+        min_speech_duration: float = 0.24,
+        chunk_seconds: float = 0.05,
     ) -> str | None:
         """
-        Acumula audio del usuario hasta detectar silencio o alcanzar max_record_time.
-
-        Returns:
-            Ruta al archivo WAV mono 16 kHz listo para Whisper, o None si no hubo voz.
+        Captura una emisión del usuario mediante AudioSegmenter/DTX, remuestrea
+        a mono float32 16 kHz con resample_poly y la guarda como WAV temporal único.
         """
-        if self._sink is None:
-            logger.warning(f"smart_record_audio: sink no disponible para usuario {user_id}. "
-                           "¿Se llamó setup_receiver()?")
-            return None
-
-        logger.info(f"Iniciando grabación dinámica para usuario {user_id}")
-
-        audio_collected: list[np.ndarray] = []
-        total_time = 0.0
-        chunk_samples = int(self.DISCORD_SAMPLE_RATE * chunk_seconds) * self.DISCORD_CHANNELS
-
-        while total_time < max_record_time:
-            await asyncio.sleep(chunk_seconds)
-            total_time += chunk_seconds
-
-            raw = await self._sink.get_audio(user_id)
-            if not raw:
-                # Sin datos: silencio o usuario mudo
-                if audio_collected:
-                    logger.info(f"Silencio detectado tras voz para {user_id}. Finalizando.")
-                    break
-                continue
-
-            # Convertir bytes → int16 numpy alineado a frames estéreo
-            frame_bytes = self.BYTES_PER_SAMPLE * self.DISCORD_CHANNELS
-            usable_bytes = (len(raw) // frame_bytes) * frame_bytes
-            if usable_bytes == 0:
-                continue
-            block = np.frombuffer(raw[:usable_bytes], dtype=np.int16)
-
-            # Pasar a mono
-            block_mono = block.reshape(-1, self.DISCORD_CHANNELS).mean(axis=1).astype(np.int16)
-
-            # VAD simple
-            has_voice = await asyncio.to_thread(
-                detect_voice_activity,
-                block_mono,
-                threshold=silence_threshold,
-                min_speech_duration=min_speech_duration,
+        sink = self._sink
+        if sink is None:
+            logger.warning(
+                "smart_record_audio: sink no disponible para usuario %s. ¿Se llamó setup_receiver()?",
+                user_id,
             )
-
-            if has_voice:
-                logger.debug(f"Voz detectada en chunk para {user_id}.")
-                audio_collected.append(block_mono)
-            elif audio_collected:
-                logger.info(f"Silencio post-voz para {user_id}. Finalizando.")
-                break
-
-        if not audio_collected:
-            logger.info(f"No se detectó voz para usuario {user_id}.")
             return None
 
-        # Concatenar y remuestrear a 16 kHz para Whisper
-        audio_48k = np.concatenate(audio_collected)
-        audio_16k = self._resample(audio_48k, self.DISCORD_SAMPLE_RATE, self.whisper_sample_rate)
+        utt: SegmentedUtterance | None = None
+        if sink._segmenter is not None:
+            utt = await sink.wait_utterance(
+                user_id,
+                timeout=max_record_time,
+                poll_interval=max(0.01, min(chunk_seconds, 0.05)),
+            )
+            if utt is None:
+                candidate = sink.flush_user(
+                    user_id,
+                    reason="max_record_time_flush",
+                    require_min_speech=False,
+                )
+                if candidate is not None and candidate.pcm_data:
+                    mono_probe = await asyncio.to_thread(
+                        pcm_48k_stereo_to_16k_mono_float32,
+                        candidate.pcm_data,
+                        orig_sr=self.sample_rate,
+                        target_sr=self.sample_rate,
+                        channels=self.DISCORD_CHANNELS,
+                    )
+                    try:
+                        has_voice = await asyncio.to_thread(
+                            detect_voice_activity,
+                            mono_probe,
+                            threshold=silence_threshold,
+                            min_speech_duration=min_speech_duration,
+                        )
+                    finally:
+                        zero_numpy_array(mono_probe)
+                    if has_voice:
+                        utt = candidate
+                    else:
+                        candidate.wipe()
+        else:
+            raw = await sink.get_audio(user_id)
+            if raw:
+                utt = SegmentedUtterance(
+                    user_id=user_id,
+                    generation=sink.get_user_generation(user_id),
+                    pcm_data=bytearray(raw),
+                    close_reason="raw_mode",
+                    voiced_bytes=len(raw),
+                    duration_s=len(raw) / float(self.sample_rate * self.DISCORD_CHANNELS * self.BYTES_PER_SAMPLE),
+                    created_at=0.0,
+                )
 
-        tmp_file = tempfile.NamedTemporaryFile(
-            prefix=f"user_{user_id}_",
-            suffix=".wav",
-            dir=self.temp_dir,
-            delete=False,
-        )
-        audio_path = tmp_file.name
-        tmp_file.close()
+        if utt is None or not utt.pcm_data:
+            return None
 
+        audio_16k: np.ndarray | None = None
+        audio_path: str | None = None
         try:
-            save_audio_to_file(audio_16k, sample_rate=self.whisper_sample_rate, file_path=audio_path)
+            audio_16k = await asyncio.to_thread(
+                pcm_48k_stereo_to_16k_mono_float32,
+                utt.pcm_data,
+                orig_sr=self.sample_rate,
+                target_sr=self.whisper_sample_rate,
+                channels=self.DISCORD_CHANNELS,
+            )
+            if audio_16k.size == 0:
+                return None
+
+            tmp_file = tempfile.NamedTemporaryFile(
+                prefix=f"user_{user_id}_",
+                suffix=".wav",
+                dir=self.temp_dir,
+                delete=False,
+            )
+            audio_path = tmp_file.name
+            tmp_file.close()
+
+            save_audio_to_file(
+                audio_16k,
+                sample_rate=self.whisper_sample_rate,
+                file_path=audio_path,
+            )
+            logger.info(
+                "Audio temporal guardado (%s muestras, %.1fs, 16kHz mono)",
+                len(audio_16k),
+                len(audio_16k) / self.whisper_sample_rate,
+            )
+            return audio_path
         except BaseException:
-            if os.path.exists(audio_path):
+            if audio_path and os.path.exists(audio_path):
                 try:
                     os.unlink(audio_path)
                 except OSError:
                     pass
             raise
-
-        logger.info(
-            "Audio temporal guardado (%s muestras, %.1fs, 16kHz mono)",
-            len(audio_16k),
-            len(audio_16k) / self.whisper_sample_rate,
-        )
-        return audio_path
+        finally:
+            utt.wipe()
+            zero_numpy_array(audio_16k)
 
     # ── Utilidades internas ────────────────────────────────────
 
     @staticmethod
     def _resample(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
-        """
-        Remuestreo simple por interpolación lineal.
-        Para producción se puede cambiar por librosa.resample o scipy.signal.resample.
-        """
-        if orig_sr == target_sr:
-            return audio
-        ratio = target_sr / orig_sr
-        n_samples_out = int(len(audio) * ratio)
-        indices = np.linspace(0, len(audio) - 1, n_samples_out)
-        audio_resampled = np.interp(indices, np.arange(len(audio)), audio).astype(np.int16)
-        return audio_resampled
+        """Remuestreo polifásico antialiasing compartido (float32, sin doble normalización)."""
+        return resample_audio_float32(audio, orig_sr=orig_sr, target_sr=target_sr)
