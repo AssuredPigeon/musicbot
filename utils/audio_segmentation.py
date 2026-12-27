@@ -196,7 +196,7 @@ class _UserSegmentState:
             maxlen=pre_roll_maxlen if pre_roll_maxlen > 0 else 0
         )
         self.onset_buf: list[tuple[float, bytearray]] = []
-        self.active_packets: list[tuple[float, bytearray]] = []
+        self.active_packets: list[tuple[float, bytearray, bool]] = []
         self.trailing_silence: list[tuple[float, bytearray]] = []
         self.pending_utterances: collections.deque[SegmentedUtterance] = collections.deque()
         self.active_bytes: int = 0
@@ -209,7 +209,8 @@ class _UserSegmentState:
 
 def _zero_and_clear_items(items: Any) -> int:
     freed = 0
-    for _ts, ba in items:
+    for item in items:
+        ba = item[1]
         freed += len(ba)
         zero_bytearray(ba)
     items.clear()
@@ -273,18 +274,34 @@ class AudioSegmenter:
             zero_bytearray(old_ba)
         st.pre_roll.append((ts, ba))
 
-    def _buffered_bytes_for_state_locked(self, st: _UserSegmentState) -> int:
+    def _active_buffered_bytes_locked(self, st: _UserSegmentState) -> int:
         return (
             sum(len(b) for _, b in st.pre_roll)
             + sum(len(b) for _, b in st.onset_buf)
             + st.active_bytes
         )
 
+    def _pending_utterance_bytes_locked(self, st: _UserSegmentState) -> int:
+        return sum(len(u.pcm_data) for u in st.pending_utterances)
+
+    def _buffered_bytes_for_state_locked(self, st: _UserSegmentState) -> int:
+        return self._active_buffered_bytes_locked(st) + self._pending_utterance_bytes_locked(st)
+
     def _enforce_user_byte_cap_locked(self, st: _UserSegmentState) -> None:
         cap = self.config.max_user_buffer_bytes
         total = self._buffered_bytes_for_state_locked(st)
         if total <= cap:
             return
+
+        # 0. Con drop_oldest, desalojar emisiones pendientes antiguas antes de recortar captura activa
+        if self.config.overload_policy == "drop_oldest":
+            while total > cap and st.pending_utterances:
+                old = st.pending_utterances.popleft()
+                n = len(old.pcm_data)
+                old.wipe()
+                total -= n
+                self.dropped_bytes += n
+                self.dropped_utterances_overload += 1
 
         # 1. Descartar primero pre-roll más antiguo
         while total > cap and st.pre_roll:
@@ -294,12 +311,14 @@ class AudioSegmenter:
             total -= n
             self.dropped_bytes += n
 
-        # 2. Luego descartar paquetes activos más antiguos (respetando alineación de frame)
+        # 2. Luego descartar paquetes activos más antiguos manteniendo voiced_bytes consistente
         while total > cap and st.active_packets:
-            _ts, old_ba = st.active_packets.pop(0)
+            _ts, old_ba, was_voiced = st.active_packets.pop(0)
             n = len(old_ba)
             zero_bytearray(old_ba)
             st.active_bytes = max(0, st.active_bytes - n)
+            if was_voiced:
+                st.voiced_bytes = max(0, st.voiced_bytes - n)
             total -= n
             self.dropped_bytes += n
 
@@ -320,16 +339,46 @@ class AudioSegmenter:
             total -= n
             self.dropped_bytes += n
 
+        # Invariante explícita: voiced_bytes nunca supera active_bytes ni es negativo
+        if st.voiced_bytes > st.active_bytes:
+            st.voiced_bytes = st.active_bytes
+
     def _enqueue_utterance_locked(self, st: _UserSegmentState, utt: SegmentedUtterance) -> SegmentedUtterance | None:
-        if len(st.pending_utterances) >= self.config.max_pending_utterances:
-            if self.config.overload_policy == "drop_oldest":
+        cap = self.config.max_user_buffer_bytes
+        utt_len = len(utt.pcm_data)
+
+        if self.config.overload_policy == "drop_oldest":
+            while (
+                len(st.pending_utterances) >= self.config.max_pending_utterances
+                or (self._buffered_bytes_for_state_locked(st) + utt_len) > cap
+            ) and st.pending_utterances:
                 old = st.pending_utterances.popleft()
+                old_len = len(old.pcm_data)
                 old.wipe()
+                self.dropped_bytes += old_len
                 self.dropped_utterances_overload += 1
-            else:
+
+            while (self._buffered_bytes_for_state_locked(st) + utt_len) > cap and st.pre_roll:
+                _ts, old_ba = st.pre_roll.popleft()
+                n = len(old_ba)
+                zero_bytearray(old_ba)
+                self.dropped_bytes += n
+
+            if (self._buffered_bytes_for_state_locked(st) + utt_len) > cap:
                 utt.wipe()
+                self.dropped_bytes += utt_len
                 self.dropped_utterances_overload += 1
                 return None
+        else:
+            if (
+                len(st.pending_utterances) >= self.config.max_pending_utterances
+                or (self._buffered_bytes_for_state_locked(st) + utt_len) > cap
+            ):
+                utt.wipe()
+                self.dropped_bytes += utt_len
+                self.dropped_utterances_overload += 1
+                return None
+
         st.pending_utterances.append(utt)
         self.emitted_utterances += 1
         return utt
@@ -359,7 +408,7 @@ class AudioSegmenter:
             return None
 
         pcm = bytearray()
-        for _ts, ba in st.active_packets:
+        for _ts, ba, _is_v in st.active_packets:
             pcm.extend(ba)
             zero_bytearray(ba)
         st.active_packets.clear()
@@ -370,12 +419,13 @@ class AudioSegmenter:
         st.last_voice_ts = 0.0
         st.silence_frames_count = 0
 
+        safe_voiced = min(voiced_bytes, len(pcm))
         utt = SegmentedUtterance(
             user_id=user_id,
             generation=st.generation,
             pcm_data=pcm,
             close_reason=reason,
-            voiced_bytes=voiced_bytes,
+            voiced_bytes=safe_voiced,
             duration_s=len(pcm) / float(self.config.bytes_per_second),
             created_at=now,
         )
@@ -465,11 +515,11 @@ class AudioSegmenter:
                         st.silence_frames_count = 0
                         self._prune_pre_roll_locked(st, now)
                         for pts, pba in st.pre_roll:
-                            st.active_packets.append((pts, pba))
+                            st.active_packets.append((pts, pba, False))
                             st.active_bytes += len(pba)
                         st.pre_roll.clear()
                         for ots, oba in st.onset_buf:
-                            st.active_packets.append((ots, oba))
+                            st.active_packets.append((ots, oba, True))
                             st.active_bytes += len(oba)
                             st.voiced_bytes += len(oba)
                         st.onset_buf.clear()
@@ -492,7 +542,7 @@ class AudioSegmenter:
                         # El nuevo paquete inicia limpiamente la siguiente evaluación
                         if self.config.onset_min_frames == 1:
                             st.in_speech = True
-                            st.active_packets.append((now, chunk))
+                            st.active_packets.append((now, chunk, True))
                             st.active_bytes += len(chunk)
                             st.voiced_bytes += len(chunk)
                             st.last_voice_ts = now
@@ -500,9 +550,10 @@ class AudioSegmenter:
                             st.onset_buf.append((now, chunk))
                     else:
                         if st.trailing_silence:
-                            st.active_packets.extend(st.trailing_silence)
+                            for sts, sba in st.trailing_silence:
+                                st.active_packets.append((sts, sba, False))
                             st.trailing_silence.clear()
-                        st.active_packets.append((now, chunk))
+                        st.active_packets.append((now, chunk, True))
                         st.active_bytes += len(chunk)
                         st.voiced_bytes += len(chunk)
                         st.silence_frames_count = 0
@@ -571,7 +622,7 @@ class AudioSegmenter:
                 pcm.extend(ba)
                 zero_bytearray(ba)
             st.pre_roll.clear()
-            for _ts, ba in st.active_packets:
+            for _ts, ba, _is_v in st.active_packets:
                 pcm.extend(ba)
                 zero_bytearray(ba)
             st.active_packets.clear()
@@ -614,6 +665,30 @@ class AudioSegmenter:
     def get_user_generation(self, user_id: int) -> int:
         with self._lock:
             return self._generations.get(user_id, 0)
+
+    def sync_user_generation(self, user_id: int, generation: int) -> int:
+        """Sincroniza monotónicamente la generación de consentimiento (nunca retrocede)."""
+        with self._lock:
+            target = max(self._generations.get(user_id, 0), int(generation))
+            self._generations[user_id] = target
+            st = self._users.get(user_id)
+            if st is not None:
+                st.generation = target
+            return target
+
+    def active_buffered_bytes(self, user_id: int) -> int:
+        with self._lock:
+            st = self._users.get(user_id)
+            if st is None:
+                return 0
+            return self._active_buffered_bytes_locked(st)
+
+    def pending_utterance_bytes(self, user_id: int) -> int:
+        with self._lock:
+            st = self._users.get(user_id)
+            if st is None:
+                return 0
+            return self._pending_utterance_bytes_locked(st)
 
     def buffered_bytes(self, user_id: int) -> int:
         with self._lock:
@@ -669,8 +744,11 @@ class AudioSegmenter:
         """Devuelve métricas agregadas sin ningún contenido de audio ni texto."""
         with self._lock:
             pending_total = sum(len(st.pending_utterances) for st in self._users.values())
-            buffered_total = sum(
-                self._buffered_bytes_for_state_locked(st) for st in self._users.values()
+            active_bytes_total = sum(
+                self._active_buffered_bytes_locked(st) for st in self._users.values()
+            )
+            pending_bytes_total = sum(
+                self._pending_utterance_bytes_locked(st) for st in self._users.values()
             )
             return {
                 "vad_threshold": self.config.vad_threshold,
@@ -679,6 +757,7 @@ class AudioSegmenter:
                 "trailing_silence_ms": self.config.trailing_silence_ms,
                 "min_speech_ms": self.config.min_speech_ms,
                 "max_utterance_s": self.config.max_utterance_s,
+                "max_user_buffer_bytes": self.config.max_user_buffer_bytes,
                 "max_pending_utterances": self.config.max_pending_utterances,
                 "overload_policy": self.config.overload_policy,
                 "voiced_packets": self.voiced_packets,
@@ -690,6 +769,8 @@ class AudioSegmenter:
                 "dropped_utterances_overload": self.dropped_utterances_overload,
                 "emitted_utterances": self.emitted_utterances,
                 "pending_utterances": pending_total,
-                "buffered_bytes": buffered_total,
+                "active_buffered_bytes": active_bytes_total,
+                "pending_utterance_bytes": pending_bytes_total,
+                "buffered_bytes": active_bytes_total + pending_bytes_total,
                 "energy_max": round(self.energy_max, 6),
             }
