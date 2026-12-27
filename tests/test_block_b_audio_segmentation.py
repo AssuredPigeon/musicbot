@@ -8,6 +8,7 @@ Ejecutable sin Discord, sin red, sin ffmpeg y sin descargas de modelos.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import math
 import threading
 import types
@@ -1168,6 +1169,393 @@ class TestBlockBRound2ConsentFIFOBudget(unittest.IsolatedAsyncioTestCase):
         await sess2.stop()
         await vsm1.aclose()
         await vsm2.aclose()
+
+
+class TestBlockBRound3DispatchBudgetAndInflight(unittest.IsolatedAsyncioTestCase):
+    """Regresiones deterministas de Bloque B Ronda 3: P1.9."""
+
+    def _emit_600ms(self, sink: TranslatorAudioSink, uid: int, *, start_ts: float = 0.0) -> float:
+        t = start_ts
+        for _ in range(30):  # 30 * 20ms = 600ms (115,200 B)
+            sink.write(types.SimpleNamespace(id=uid), types.SimpleNamespace(pcm=_make_stereo_tone_frame(440.0, 0.3)), now_ts=t)
+            t += 0.02
+        for _ in range(42):  # 840ms silencio (> 800ms traductor)
+            sink.write(types.SimpleNamespace(id=uid), types.SimpleNamespace(pcm=_silence_frame()), now_ts=t)
+            t += 0.02
+        return t
+
+    def _make_session_with_sink(self, gid: int, loop: asyncio.AbstractEventLoop):
+        g = base_reg.FakeGuild(gid)
+        bot = types.SimpleNamespace(get_guild=lambda _gid: g, loop=loop)
+        vsm = VoiceSessionManager()
+        sess = TranslatorSession(gid, bot, session_manager=vsm)
+        sess._listening_active = True
+        sess._revoked = False
+        sess._session_token = 99
+        sink = TranslatorAudioSink(
+            on_speech=sess._on_speech,
+            active_users=set(),
+            loop=loop,
+            pass_generation=True,
+            owner_tracks_inflight=True,
+        )
+        sess.sink = sink
+        return g, bot, vsm, sess, sink
+
+    async def test_p19_stopped_event_loop_with_40_utterances_enforces_budget_and_coalesces_notify(self):
+        loop = asyncio.get_running_loop()
+        scheduled_cbs: list[tuple] = []
+        observed: list[int] = []
+
+        async def _cb(uid: int, pcm: bytearray, *, consent_gen: int):
+            observed.append(len(pcm))
+
+        cfg_exact = dataclasses.replace(TRANSLATOR_ENDPOINTING_CONFIG, pre_roll_ms=0)
+        sink = TranslatorAudioSink(
+            on_speech=_cb,
+            active_users={101},
+            loop=loop,
+            endpointing_config=cfg_exact,
+            pass_generation=True,
+            max_dispatch_utterances=4,
+            max_dispatch_bytes=1_920_000,
+        )
+        sink.sync_user_generation(101, 1)
+
+        with patch.object(loop, "call_soon_threadsafe", side_effect=lambda fn, *args: scheduled_cbs.append((fn, args))):
+            t = 0.0
+            for _ in range(40):
+                t = self._emit_600ms(sink, 101, start_ts=t)
+
+        # Solo 1 notificación coalescida, <= 4 emisiones y <= 4 * 115200 B retenidos
+        self.assertEqual(len(scheduled_cbs), 1)
+        self.assertEqual(sink.drain_notifications_scheduled, 1)
+        stats = sink.get_stats()
+        self.assertEqual(stats["pending_dispatch_utterances"], 4)
+        self.assertEqual(stats["pending_callback_bytes"], 4 * 30 * FRAME_BYTES)
+        self.assertLessEqual(stats["pending_callback_bytes"], 1_920_000)
+        self.assertEqual(stats["dropped_dispatch_utterances"], 36)
+        self.assertEqual(stats["dropped_dispatch_bytes"], 36 * 30 * FRAME_BYTES)
+
+        # Ejecutar la notificación drenadora y verificar drenaje limpio FIFO de exactamente 4
+        fn, args = scheduled_cbs.pop(0)
+        fn(*args)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(len(observed), 4)
+        self.assertEqual(sink.get_pending_callback_bytes(), 0)
+        self.assertEqual(sink.get_stats()["active_drain_tasks"], 0)
+        sink.cleanup()
+
+    async def test_p19_dispatch_overload_by_count_and_bytes_drop_oldest_and_drop_newest(self):
+        loop = asyncio.get_running_loop()
+        from utils.audio_segmentation import SegmentedUtterance
+
+        # (a) drop_oldest por bytes
+        cfg_old = EndpointingConfig(
+            vad_threshold=0.0005,
+            onset_min_frames=2,
+            pre_roll_ms=0,
+            trailing_silence_ms=200,
+            min_speech_ms=100,
+            max_utterance_s=2.0,
+            max_user_buffer_bytes=FRAME_BYTES * 6,
+            max_pending_utterances=10,
+            overload_policy="drop_oldest",
+        )
+        sink_old = TranslatorAudioSink(
+            on_speech=AsyncMock(),
+            active_users={1},
+            loop=loop,
+            endpointing_config=cfg_old,
+            max_buffer_bytes=FRAME_BYTES * 6,
+            max_dispatch_utterances=10,
+            max_dispatch_bytes=FRAME_BYTES * 2,
+        )
+        sink_old.sync_user_generation(1, 1)
+        u1 = SegmentedUtterance(1, 1, bytearray(_make_constant_frame(111)), "t", FRAME_BYTES, 0.02, 0.0)
+        u2 = SegmentedUtterance(1, 1, bytearray(_make_constant_frame(222)), "t", FRAME_BYTES, 0.02, 0.1)
+        u3 = SegmentedUtterance(1, 1, bytearray(_make_constant_frame(333)), "t", FRAME_BYTES, 0.02, 0.2)
+        with patch.object(loop, "call_soon_threadsafe", lambda *_a: None):
+            sink_old._dispatch_utterance(u1)
+            sink_old._dispatch_utterance(u2)
+            sink_old._dispatch_utterance(u3)
+        self.assertEqual(u1.pcm_data, bytearray())
+        self.assertEqual(sink_old.get_pending_callback_bytes(1), FRAME_BYTES * 2)
+        self.assertEqual(sink_old.dropped_dispatch_utterances, 1)
+        self.assertEqual(sink_old.dropped_dispatch_bytes, FRAME_BYTES)
+        kept = [u.pcm_data for u in sink_old._dispatch_queues[(1, 1)]]
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(kept[0][:2], _make_constant_frame(222)[:2])
+        self.assertEqual(kept[1][:2], _make_constant_frame(333)[:2])
+        sink_old.cleanup()
+
+        # (b) drop_newest por cantidad
+        cfg_new = dataclasses.replace(cfg_old, overload_policy="drop_newest")
+        sink_new = TranslatorAudioSink(
+            on_speech=AsyncMock(),
+            active_users={1},
+            loop=loop,
+            endpointing_config=cfg_new,
+            max_buffer_bytes=FRAME_BYTES * 6,
+            max_dispatch_utterances=2,
+            max_dispatch_bytes=FRAME_BYTES * 10,
+        )
+        sink_new.sync_user_generation(1, 1)
+        n1 = SegmentedUtterance(1, 1, bytearray(_make_constant_frame(111)), "t", FRAME_BYTES, 0.02, 0.0)
+        n2 = SegmentedUtterance(1, 1, bytearray(_make_constant_frame(222)), "t", FRAME_BYTES, 0.02, 0.1)
+        n3 = SegmentedUtterance(1, 1, bytearray(_make_constant_frame(333)), "t", FRAME_BYTES, 0.02, 0.2)
+        with patch.object(loop, "call_soon_threadsafe", lambda *_a: None):
+            sink_new._dispatch_utterance(n1)
+            sink_new._dispatch_utterance(n2)
+            sink_new._dispatch_utterance(n3)
+        self.assertEqual(n3.pcm_data, bytearray())
+        self.assertEqual(sink_new.get_pending_callback_bytes(1), FRAME_BYTES * 2)
+        self.assertEqual(sink_new.dropped_dispatch_utterances, 1)
+        kept_new = [u.pcm_data for u in sink_new._dispatch_queues[(1, 1)]]
+        self.assertEqual(kept_new[0][:2], _make_constant_frame(111)[:2])
+        self.assertEqual(kept_new[1][:2], _make_constant_frame(222)[:2])
+        sink_new.cleanup()
+
+    async def test_p19_window_between_callback_and_task_start_keeps_bytes_accounted_with_single_task(self):
+        loop = asyncio.get_running_loop()
+        _g, _bot, vsm, sess, sink = self._make_session_with_sink(5101, loop)
+        sess.add_user(101)
+        scheduled_cbs: list[tuple] = []
+        with patch.object(loop, "call_soon_threadsafe", side_effect=lambda fn, *args: scheduled_cbs.append((fn, args))):
+            t = 0.0
+            for _ in range(3):
+                t = self._emit_600ms(sink, 101, start_ts=t)
+
+        self.assertEqual(len(scheduled_cbs), 1)
+        gen_u = sess.get_user_consent_generation(101)
+        expected_bytes = sum(len(u.pcm_data) for u in sink._dispatch_queues[(101, gen_u)])
+        self.assertGreaterEqual(expected_bytes, 3 * 30 * FRAME_BYTES)
+        # Ejecutar SOLO la notificación del callback (sin ceder el loop a la corrutina)
+        fn, args = scheduled_cbs.pop(0)
+        fn(*args)
+
+        # En la ventana exacta entre create_task() e inicio de la corrutina:
+        # 1 sola tarea y 100% de bytes siguen contabilizados en total_bytes (> 0)
+        self.assertEqual(len(sink._drain_tasks), 1)
+        mem = sess.get_memory_stats(101)
+        self.assertEqual(mem["pending_callback_bytes"], expected_bytes)
+        self.assertEqual(mem["sink_active_bytes"], 2 * FRAME_BYTES)
+        self.assertEqual(mem["total_bytes"], mem["sink_active_bytes"] + expected_bytes)
+
+        # Ahora permitir que se ejecute y verifique drenaje completo a 0
+        with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}), patch(
+            "translator.manager.stt.transcribe", new_callable=AsyncMock, return_value={"text": "", "language": "en", "confidence": 0.0}
+        ):
+            drain_task = next(iter(sink._drain_tasks.values()))
+            await drain_task
+
+        mem_after = sess.get_memory_stats(101)
+        self.assertEqual(mem_after["pending_callback_bytes"], 0)
+        self.assertEqual(mem_after["pending_queue_bytes"], 0)
+        self.assertEqual(mem_after["inflight_bytes"], 0)
+        self.assertEqual(mem_after["total_bytes"], mem_after["sink_active_bytes"])
+        sink.cleanup()
+        self.assertEqual(sess.get_memory_stats(101)["total_bytes"], 0)
+        await vsm.aclose()
+
+    async def test_p19_revocation_before_drain_wipes_dispatch_queue_and_zeroes_counters(self):
+        loop = asyncio.get_running_loop()
+        scheduled_cbs: list[tuple] = []
+        calls = 0
+
+        async def _cb(*_a, **_kw):
+            nonlocal calls
+            calls += 1
+
+        sink = TranslatorAudioSink(on_speech=_cb, active_users={101}, loop=loop, pass_generation=True)
+        sink.sync_user_generation(101, 1)
+        with patch.object(loop, "call_soon_threadsafe", side_effect=lambda fn, *args: scheduled_cbs.append((fn, args))):
+            self._emit_600ms(sink, 101)
+
+        self.assertGreater(sink.get_pending_callback_bytes(101), 0)
+        utt_ref = sink._dispatch_queues[(101, 1)][0].pcm_data
+        sink.remove_user(101)
+        self.assertEqual(utt_ref, bytearray())
+        self.assertEqual(sink.get_pending_callback_bytes(101), 0)
+        self.assertEqual(sink.get_stats()["total_tracked_bytes"], 0)
+
+        for fn, args in scheduled_cbs:
+            fn(*args)
+        await asyncio.sleep(0)
+        self.assertEqual(calls, 0)
+        sink.cleanup()
+
+    async def test_p19_cancel_drain_task_before_coroutine_starts_wipes_and_cleans_counters(self):
+        loop = asyncio.get_running_loop()
+        scheduled_cbs: list[tuple] = []
+        calls = 0
+
+        async def _cb(*_a, **_kw):
+            nonlocal calls
+            calls += 1
+
+        sink = TranslatorAudioSink(on_speech=_cb, active_users={101}, loop=loop, pass_generation=True)
+        sink.sync_user_generation(101, 1)
+        with patch.object(loop, "call_soon_threadsafe", side_effect=lambda fn, *args: scheduled_cbs.append((fn, args))):
+            self._emit_600ms(sink, 101)
+
+        utt_ref = sink._dispatch_queues[(101, 1)][0].pcm_data
+        fn, args = scheduled_cbs.pop(0)
+        fn(*args)
+        drain_task = sink._drain_tasks[(101, 1)]
+        drain_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await drain_task
+
+        self.assertEqual(utt_ref, bytearray())
+        self.assertEqual(calls, 0)
+        self.assertEqual(sink.get_pending_callback_bytes(), 0)
+        self.assertEqual(sink._drain_tasks, {})
+        self.assertEqual(sink.get_stats()["pending_dispatch_utterances"], 0)
+        sink.cleanup()
+
+    async def test_p19_generation_change_drops_old_dispatch_without_affecting_new_generation(self):
+        loop = asyncio.get_running_loop()
+        scheduled_cbs: list[tuple] = []
+        seen_gens: list[int] = []
+
+        async def _cb(_uid: int, _pcm: bytearray, *, consent_gen: int):
+            seen_gens.append(consent_gen)
+
+        sink = TranslatorAudioSink(on_speech=_cb, active_users={101}, loop=loop, pass_generation=True)
+        sink.sync_user_generation(101, 1)
+        with patch.object(loop, "call_soon_threadsafe", side_effect=lambda fn, *args: scheduled_cbs.append((fn, args))):
+            self._emit_600ms(sink, 101, start_ts=0.0)
+            old_ref = sink._dispatch_queues[(101, 1)][0].pcm_data
+            # leave (gen 2) + rejoin (gen 3)
+            sink.remove_user(101)
+            sink.sync_user_generation(101, 3)
+            sink.set_active_users({101})
+            self._emit_600ms(sink, 101, start_ts=5.0)
+
+        self.assertEqual(old_ref, bytearray())
+        for fn, args in scheduled_cbs:
+            fn(*args)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(seen_gens, [3])
+        self.assertEqual(sink.get_pending_callback_bytes(), 0)
+        sink.cleanup()
+
+    async def test_p19_suspended_stt_keeps_live_ndarray_nbytes_in_inflight_and_total_bytes(self):
+        loop = asyncio.get_running_loop()
+        _g, _bot, vsm, sess, sink = self._make_session_with_sink(5102, loop)
+        sess.add_user(101)
+        gen = sess.get_user_consent_generation(101)
+        stt_entered = asyncio.Event()
+        stt_release = asyncio.Event()
+        live_arr_ref: dict[str, np.ndarray] = {}
+
+        async def _gated_stt(arr: np.ndarray, **_kw):
+            live_arr_ref["arr"] = arr
+            stt_entered.set()
+            await stt_release.wait()
+            return {"text": "", "language": "en", "confidence": 0.0}
+
+        pcm = bytearray(_make_stereo_tone_frame(440.0, 0.3, samples=4800))  # 1600 muestras float32 -> 6400 B
+        with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}), patch(
+            "translator.manager.stt.transcribe", side_effect=_gated_stt
+        ):
+            t_proc = asyncio.create_task(sess._on_speech(101, pcm, consent_gen=gen))
+            await stt_entered.wait()
+
+            arr = live_arr_ref["arr"]
+            self.assertGreater(arr.nbytes, 0)
+            mem_during = sess.get_memory_stats(101)
+            self.assertEqual(mem_during["inflight_bytes"], arr.nbytes)
+            self.assertEqual(mem_during["total_bytes"], arr.nbytes)
+            # PCM original ya fue sobrescrito con 0x00
+            self.assertEqual(pcm, bytearray(len(pcm)))
+
+            stt_release.set()
+            await t_proc
+
+        self.assertTrue(np.all(live_arr_ref["arr"] == 0.0))
+        mem_after = sess.get_memory_stats(101)
+        self.assertEqual(mem_after["inflight_bytes"], 0)
+        self.assertEqual(mem_after["total_bytes"], 0)
+        sink.cleanup()
+        await vsm.aclose()
+
+    async def test_p19_error_and_cancellation_during_inference_reset_all_memory_counters_to_zero(self):
+        for exc in (RuntimeError("boom stt"), asyncio.CancelledError("cancel stt")):
+            loop = asyncio.get_running_loop()
+            _g, _bot, vsm, sess, sink = self._make_session_with_sink(5103 + (0 if isinstance(exc, RuntimeError) else 1), loop)
+            sess.add_user(101)
+            gen = sess.get_user_consent_generation(101)
+            arr_holder: dict[str, np.ndarray] = {}
+
+            async def _fail_stt(arr: np.ndarray, **_kw):
+                arr_holder["arr"] = arr
+                raise exc
+
+            pcm = bytearray(_make_stereo_tone_frame(440.0, 0.3, samples=4800))
+            with patch("translator.manager.get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}), patch(
+                "translator.manager.stt.transcribe", side_effect=_fail_stt
+            ):
+                if isinstance(exc, asyncio.CancelledError):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await sess._on_speech(101, pcm, consent_gen=gen)
+                else:
+                    await sess._on_speech(101, pcm, consent_gen=gen)
+
+            self.assertEqual(pcm, bytearray(len(pcm)))
+            self.assertTrue(np.all(arr_holder["arr"] == 0.0))
+            mem = sess.get_memory_stats(101)
+            self.assertEqual(mem["sink_active_bytes"], 0)
+            self.assertEqual(mem["sink_pending_bytes"], 0)
+            self.assertEqual(mem["pending_callback_bytes"], 0)
+            self.assertEqual(mem["pending_queue_bytes"], 0)
+            self.assertEqual(mem["inflight_bytes"], 0)
+            self.assertEqual(mem["total_bytes"], 0)
+            sink.cleanup()
+            await vsm.aclose()
+
+    async def test_p19_multiuser_and_multiguild_dispatch_isolation(self):
+        loop = asyncio.get_running_loop()
+        seen: list[tuple[str, int]] = []
+
+        async def _cb_g1(uid: int, _pcm: bytearray, *, consent_gen: int):
+            seen.append(("g1", uid))
+
+        async def _cb_g2(uid: int, _pcm: bytearray, *, consent_gen: int):
+            seen.append(("g2", uid))
+
+        s1 = TranslatorAudioSink(on_speech=_cb_g1, active_users={101, 202}, loop=loop, pass_generation=True, max_dispatch_utterances=2)
+        s2 = TranslatorAudioSink(on_speech=_cb_g2, active_users={101}, loop=loop, pass_generation=True, max_dispatch_utterances=2)
+        s1.sync_user_generation(101, 1)
+        s1.sync_user_generation(202, 1)
+        s2.sync_user_generation(101, 1)
+
+        cbs: list[tuple] = []
+        with patch.object(loop, "call_soon_threadsafe", side_effect=lambda fn, *args: cbs.append((fn, args))):
+            t = 0.0
+            for _ in range(6):  # sobrecarga SOLO para usuario 101 en Guild 1
+                t = self._emit_600ms(s1, 101, start_ts=t)
+            self._emit_600ms(s1, 202, start_ts=0.0)
+            self._emit_600ms(s2, 101, start_ts=0.0)
+
+        # Revocar 101 en Guild 1 NO afecta a 202 en Guild 1 ni a 101 en Guild 2
+        s1.remove_user(101)
+        self.assertEqual(s1.get_pending_callback_bytes(101), 0)
+        self.assertGreater(s1.get_pending_callback_bytes(202), 0)
+        self.assertGreater(s2.get_pending_callback_bytes(101), 0)
+
+        for fn, args in cbs:
+            fn(*args)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.assertEqual(sorted(seen), [("g1", 202), ("g2", 101)])
+        self.assertEqual(s1.get_pending_callback_bytes(), 0)
+        self.assertEqual(s2.get_pending_callback_bytes(), 0)
+        s1.cleanup()
+        s2.cleanup()
 
 
 if __name__ == "__main__":
