@@ -39,7 +39,7 @@ jobs:
       - name: Install base CI dependencies (without optional voice_recv)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "flask>=3.0,<4" "aiosqlite>=0.20,<1" "discord.py[voice]==2.7.1" "davey==0.1.7"
+          python -m pip install "flask>=3.0,<4" "aiosqlite>=0.20,<1" "discord.py[voice]==2.7.1" "davey==0.1.7" "numpy>=1.24.0" "scipy>=1.10.0"
 
       - name: Run discovered regression suite with strict dependency and coverage guards
         shell: bash
@@ -76,7 +76,7 @@ jobs:
               f"TestDoubles={gate0a_mod.STUBBED_MODULES}"
           )
 
-          for required in ("aiosqlite", "flask", "discord", "davey"):
+          for required in ("aiosqlite", "flask", "discord", "davey", "numpy", "scipy"):
               if required not in gate0a_mod.REAL_MODULES:
                   print(
                       f"ERROR: '{required}' no se cargo como dependencia real en CI.",
@@ -125,8 +125,8 @@ jobs:
           if result.skipped:
               print(f"ERROR: Se omitieron {len(result.skipped)} pruebas.", file=sys.stderr)
               sys.exit(1)
-          if result.testsRun < 80:
-              print(f"ERROR: Se esperaban >= 80 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
+          if result.testsRun < 115:
+              print(f"ERROR: Se esperaban >= 115 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
               sys.exit(1)
           PY
 
@@ -151,7 +151,7 @@ jobs:
       - name: "Install base CI dependencies + real discord-ext-voice-recv PR #65"
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "flask>=3.0,<4" "aiosqlite>=0.20,<1" "discord.py[voice]==2.7.1" "davey==0.1.7"
+          python -m pip install "flask>=3.0,<4" "aiosqlite>=0.20,<1" "discord.py[voice]==2.7.1" "davey==0.1.7" "numpy>=1.24.0" "scipy>=1.10.0"
           python -m pip install -r requirements-voice-recv.txt
 
       - name: "Run full suite + real PR #65 offline integration with strict guards"
@@ -194,7 +194,7 @@ jobs:
               f"TestDoubles={gate0a_mod.STUBBED_MODULES}"
           )
 
-          for required in ("aiosqlite", "flask", "discord", "davey", "discord.ext.voice_recv"):
+          for required in ("aiosqlite", "flask", "discord", "davey", "numpy", "scipy", "discord.ext.voice_recv"):
               if required not in gate0a_mod.REAL_MODULES:
                   print(
                       f"ERROR: '{required}' no se cargo como dependencia real en CI PR #65.",
@@ -257,7 +257,7 @@ jobs:
           if result.skipped:
               print(f"ERROR: Se omitieron {len(result.skipped)} pruebas.", file=sys.stderr)
               sys.exit(1)
-          if result.testsRun < 82:
-              print(f"ERROR: Se esperaban >= 82 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
+          if result.testsRun < 118:
+              print(f"ERROR: Se esperaban >= 118 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
               sys.exit(1)
           PY

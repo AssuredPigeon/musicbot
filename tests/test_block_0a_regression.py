@@ -98,6 +98,14 @@ def _probe_or_stub_deps():
         sys.modules["numpy"] = np_stub
         STUBBED_MODULES.append("numpy")
 
+    # 1b. SciPy (requerido para scipy.signal.resample_poly antialiasing)
+    try:
+        import scipy  # noqa: F401
+        import scipy.signal  # noqa: F401
+        REAL_MODULES.append("scipy")
+    except ImportError:
+        STUBBED_MODULES.append("scipy(absent)")
+
     # 2. python-dotenv
     try:
         import dotenv  # noqa: F401
@@ -1636,8 +1644,8 @@ class TestVoiceSessionAndMusicPriority(unittest.IsolatedAsyncioTestCase):
 
         sink = TranslatorAudioSink(on_speech=on_speech_cb, loop=loop)
         user = types.SimpleNamespace(id=321)
-        voice_pcm = (b"\x00\x20") * 960  # int16 amplitud fuerte (> SILENCE_THRESHOLD)
-        silence_pcm = b"\x00" * 1920
+        voice_pcm = (b"\x00\x20") * 1920  # 20ms PCM estéreo 48kHz int16 (3840 bytes)
+        silence_pcm = b"\x00" * 3840
 
         writer_info: dict[str, int] = {}
 

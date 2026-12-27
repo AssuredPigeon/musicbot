@@ -163,6 +163,41 @@ class TestRealVoiceRecvPR65Integration(unittest.TestCase):
         self.assertIsNotNone(dec_p0._process_packet(_FakePacket(b"plain0", seq=7)))
         self.assertEqual(spy_p0.calls, 1)
 
+    def test_audio_sinks_are_real_voice_recv_subclasses_with_segmenter(self):
+        import asyncio
+        from modules.voice_receiver import DiscordAudioSink
+        from translator.audio_sink import TranslatorAudioSink
+        from utils.audio_segmentation import VOICE_COMMANDS_ENDPOINTING_CONFIG
+
+        self.assertTrue(issubclass(DiscordAudioSink, voice_recv.AudioSink))
+        self.assertTrue(issubclass(TranslatorAudioSink, voice_recv.AudioSink))
+
+        d_sink = DiscordAudioSink(
+            allowed_users={1},
+            endpointing_config=VOICE_COMMANDS_ENDPOINTING_CONFIG,
+        )
+        self.assertFalse(d_sink.wants_opus())
+        voice_pcm = b"\x00\x20" * 1920  # 20ms stereo 48kHz int16
+        d_sink.write(types.SimpleNamespace(id=1), types.SimpleNamespace(pcm=voice_pcm), now_ts=1.0)
+        self.assertEqual(d_sink.get_buffer_size(1), len(voice_pcm))
+        d_sink.cleanup()
+        self.assertEqual(d_sink.get_buffer_size(1), 0)
+
+        loop = asyncio.new_event_loop()
+        try:
+            t_sink = TranslatorAudioSink(
+                on_speech=lambda _u, _p: asyncio.sleep(0),
+                active_users={2},
+                loop=loop,
+            )
+            self.assertFalse(t_sink.wants_opus())
+            t_sink.write(types.SimpleNamespace(id=2), types.SimpleNamespace(pcm=voice_pcm), now_ts=1.0)
+            self.assertEqual(t_sink._buffer_bytes.get(2, 0), len(voice_pcm))
+            t_sink.cleanup()
+            self.assertEqual(t_sink._buffer_bytes, {})
+        finally:
+            loop.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
