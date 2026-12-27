@@ -89,13 +89,21 @@ class TranslatorCog(commands.Cog, name="Translator"):
             guild_id, interaction.user.id, voice_channel.id
         )
         cancelled_msg = "Solicitud de traduccion cancelada antes de activarse."
+        session: manager.TranslatorSession | None = None
+        joined_ok = False
         try:
             await interaction.response.defer(thinking=True)
             if not manager.is_translate_join_valid(ticket):
                 await interaction.followup.send(cancelled_msg, ephemeral=True)
                 return
 
-            session = await manager.get_or_create_session(guild_id, self.bot)
+            try:
+                session = await manager.get_or_create_session(
+                    guild_id, self.bot, join_ticket=ticket
+                )
+            except SinkAcquisitionCancelledError:
+                await interaction.followup.send(cancelled_msg, ephemeral=True)
+                return
             if not manager.is_translate_join_valid(ticket):
                 await interaction.followup.send(cancelled_msg, ephemeral=True)
                 return
@@ -131,6 +139,7 @@ class TranslatorCog(commands.Cog, name="Translator"):
                 await interaction.followup.send(f"❌ {e}", ephemeral=True)
                 return
 
+            joined_ok = True
             lang_name = get_lang_name(target_lang)
             await interaction.followup.send(
                 f"Escuchando y traduciendo a **{lang_name}**.\n"
@@ -139,6 +148,19 @@ class TranslatorCog(commands.Cog, name="Translator"):
             )
         finally:
             manager.release_pending_translate_join(ticket)
+            if not joined_ok:
+                try:
+                    await asyncio.shield(
+                        manager.reconcile_empty_session(
+                            guild_id, expected_session=session
+                        )
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Error reconciliando sesion vacia de traduccion (guild=%s): %s",
+                        guild_id,
+                        exc,
+                    )
 
     # ── /translate leave ──────────────────────────────────────
 

@@ -179,9 +179,14 @@ class TranslatorSession:
         op_id = self._start_op_counter
 
         def _is_req_valid() -> bool:
-            return (self._stop_epoch == base_stop_epoch) and (
-                join_ticket is None or is_translate_join_valid(join_ticket)
-            )
+            if self._stop_epoch != base_stop_epoch:
+                return False
+            if join_ticket is not None:
+                if not is_translate_join_valid(join_ticket):
+                    return False
+                if _sessions.get(self.guild_id) is not self:
+                    return False
+            return True
 
         # Camino rápido: reutilizar sink activo en el mismo canal sin interrumpir otros usuarios
         if self._can_reuse_active_sink(voice_channel):
@@ -296,11 +301,15 @@ class TranslatorSession:
 
     async def stop(self):
         """Detiene la sesion de traduccion sin interrumpir música si sigue activa."""
+        had_voice_ownership = (self._session_token is not None) or (self.voice_client is not None)
         self._start_gen += 1
         self._stop_epoch += 1
         self._revoked = True
         self._listening_active = False
         self._active_op_id = None
+        self._active_users.clear()
+        if self.sink is not None:
+            self.sink.set_active_users(set())
 
         for stask in list(self._speech_tasks):
             if not stask.done():
@@ -337,7 +346,17 @@ class TranslatorSession:
             requester_mode="translator",
             is_music_active_cb=music_player.is_music_active if music_player else None,
         )
-        if can_disc and vc is not None and not self._vsm.is_closing():
+        has_replacement_translator = (
+            _sessions.get(self.guild_id) is not None
+            or has_pending_translate_joins(self.guild_id)
+        )
+        if (
+            had_voice_ownership
+            and can_disc
+            and not has_replacement_translator
+            and vc is not None
+            and not self._vsm.is_closing()
+        ):
             await self._vsm.request_deferred_disconnect(
                 self.guild_id, vc, on_disconnected_cb=None
             )
@@ -674,6 +693,9 @@ _sessions: dict[int, TranslatorSession] = {}
 _translate_req_counter: int = 0
 _translate_user_gen: dict[tuple[int, int], int] = {}
 _pending_translate_joins: dict[tuple[int, int], TranslateJoinTicket] = {}
+_manager_closing_epoch: int = 0
+_closing_all_depth: int = 0
+_guild_destroy_epoch: dict[int, int] = {}
 
 
 def begin_translate_join_request(
@@ -747,25 +769,103 @@ def mark_translate_leave_request(guild_id: int, user_id: int) -> tuple[bool, int
     return (was_pending or was_active_user), stop_gen
 
 
+async def reconcile_empty_session(
+    guild_id: int,
+    *,
+    expected_session: TranslatorSession | None = None,
+) -> bool:
+    """Despublica y detiene de forma segura una sesión vacía sin joins pendientes (P1.6).
+
+    Verifica identidad, ausencia de usuarios/joins pendientes, token, op_id y stop_epoch
+    síncronamente antes de despublicar de _sessions, evitando destruir una sesión nueva
+    que llegue durante await session.stop().
+    """
+    session = _sessions.get(guild_id)
+    if session is None:
+        return False
+    if expected_session is not None and session is not expected_session:
+        return False
+    if session._active_users or has_pending_translate_joins(guild_id):
+        return False
+
+    expected_token = session._session_token
+    expected_op_id = session._active_op_id
+    expected_stop_epoch = session._stop_epoch
+    if (
+        _sessions.get(guild_id) is not session
+        or session._active_users
+        or has_pending_translate_joins(guild_id)
+        or session._session_token != expected_token
+        or session._active_op_id != expected_op_id
+        or session._stop_epoch != expected_stop_epoch
+    ):
+        return False
+
+    _guild_destroy_epoch[guild_id] = _guild_destroy_epoch.get(guild_id, 0) + 1
+    _sessions.pop(guild_id, None)
+    await session.stop()
+    return True
+
+
 async def finalize_translate_leave(guild_id: int, user_id: int, *, stop_gen: int) -> bool:
     """Destruye la sesión solo si no quedan usuarios ni joins pendientes y nadie re-ingresó."""
     key = (guild_id, user_id)
     if _translate_user_gen.get(key, 0) > stop_gen:
         return False
-    session = _sessions.get(guild_id)
-    if session is None:
-        return False
-    if session._active_users or has_pending_translate_joins(guild_id):
-        return False
-    await destroy_session(guild_id)
-    return True
+    return await reconcile_empty_session(guild_id)
 
 
-async def get_or_create_session(guild_id: int, bot: discord.Client) -> TranslatorSession:
-    if guild_id not in _sessions:
-        await init_db()
-        _sessions[guild_id] = TranslatorSession(guild_id, bot)
-    return _sessions[guild_id]
+async def get_or_create_session(
+    guild_id: int,
+    bot: discord.Client,
+    *,
+    join_ticket: TranslateJoinTicket | None = None,
+    session_manager: VoiceSessionManager | None = None,
+) -> TranslatorSession:
+    """Obtiene o crea de forma atómica la única TranslatorSession autoritativa del guild (P0.8).
+
+    Ejecuta await init_db() fuera de lock para permitir solapamiento real de llamadas
+    concurrentes y revalida épocas de cierre/destrucción, ticket y _sessions sin awaits
+    intermedios antes de publicar.
+    """
+    if _closing_all_depth > 0:
+        raise SinkAcquisitionCancelledError(
+            "Creación de sesión de traducción cancelada por cierre global."
+        )
+    if join_ticket is not None and not is_translate_join_valid(join_ticket):
+        raise SinkAcquisitionCancelledError(
+            "Solicitud de traducción cancelada antes de crear la sesión."
+        )
+
+    existing = _sessions.get(guild_id)
+    if existing is not None:
+        return existing
+
+    base_close_epoch = _manager_closing_epoch
+    base_destroy_epoch = _guild_destroy_epoch.get(guild_id, 0)
+    await init_db()
+
+    # Sección crítica síncrona (cero awaits): atómica en el event loop asyncio
+    if (
+        _closing_all_depth > 0
+        or _manager_closing_epoch != base_close_epoch
+        or _guild_destroy_epoch.get(guild_id, 0) != base_destroy_epoch
+    ):
+        raise SinkAcquisitionCancelledError(
+            "Creación de sesión de traducción cancelada por cierre concurrente."
+        )
+    if join_ticket is not None and not is_translate_join_valid(join_ticket):
+        raise SinkAcquisitionCancelledError(
+            "Solicitud de traducción cancelada antes de crear la sesión."
+        )
+
+    existing = _sessions.get(guild_id)
+    if existing is not None:
+        return existing
+
+    session = TranslatorSession(guild_id, bot, session_manager=session_manager)
+    _sessions[guild_id] = session
+    return session
 
 
 async def get_session(guild_id: int) -> TranslatorSession | None:
@@ -773,6 +873,7 @@ async def get_session(guild_id: int) -> TranslatorSession | None:
 
 
 async def destroy_session(guild_id: int):
+    _guild_destroy_epoch[guild_id] = _guild_destroy_epoch.get(guild_id, 0) + 1
     _cancel_guild_pending_joins(guild_id)
     session = _sessions.pop(guild_id, None)
     if session:
@@ -781,15 +882,26 @@ async def destroy_session(guild_id: int):
 
 async def close_all_sessions() -> None:
     """Detiene y limpia todas las sesiones activas de traducción antes de cerrar el bot."""
-    for key in list(_pending_translate_joins.keys()):
-        t = _pending_translate_joins.pop(key, None)
-        if t is not None:
-            t.cancelled = True
-    gids = list(_sessions.keys())
-    for gid in gids:
-        session = _sessions.pop(gid, None)
-        if session is not None:
-            try:
-                await session.stop()
-            except Exception as exc:
-                logger.warning("[Guild %s] Error cerrando sesión de traducción: %s", gid, exc)
+    global _manager_closing_epoch, _closing_all_depth
+    _closing_all_depth += 1
+    _manager_closing_epoch += 1
+    try:
+        affected_gids = set(_sessions.keys()) | {
+            gid for (gid, _uid) in _pending_translate_joins.keys()
+        }
+        for gid in affected_gids:
+            _guild_destroy_epoch[gid] = _guild_destroy_epoch.get(gid, 0) + 1
+        for key in list(_pending_translate_joins.keys()):
+            t = _pending_translate_joins.pop(key, None)
+            if t is not None:
+                t.cancelled = True
+        gids = list(_sessions.keys())
+        for gid in gids:
+            session = _sessions.pop(gid, None)
+            if session is not None:
+                try:
+                    await session.stop()
+                except Exception as exc:
+                    logger.warning("[Guild %s] Error cerrando sesión de traducción: %s", gid, exc)
+    finally:
+        _closing_all_depth -= 1
