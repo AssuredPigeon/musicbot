@@ -1,4 +1,4 @@
-name: Regression Tests (Gate 0A + Block A)
+name: Regression Tests (Gate 0A + Blocks A-C)
 
 on:
   push:
@@ -48,6 +48,7 @@ jobs:
         run: |
           python - <<'PY'
           import importlib.metadata as meta
+          import importlib.util
           from pathlib import Path
           import sqlite3
           import sys
@@ -59,6 +60,10 @@ jobs:
                       yield from iter_test_cases(item)
                   else:
                       yield item
+
+          if importlib.util.find_spec("faster_whisper") is not None:
+              print("ERROR: faster_whisper no debe estar instalado en regression-base.", file=sys.stderr)
+              sys.exit(1)
 
           print(
               f"[Versions] Python={sys.version.split()[0]} | "
@@ -125,8 +130,8 @@ jobs:
           if result.skipped:
               print(f"ERROR: Se omitieron {len(result.skipped)} pruebas.", file=sys.stderr)
               sys.exit(1)
-          if result.testsRun < 115:
-              print(f"ERROR: Se esperaban >= 115 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
+          if result.testsRun < 154:
+              print(f"ERROR: Se esperaban >= 154 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
               sys.exit(1)
           PY
 
@@ -257,7 +262,131 @@ jobs:
           if result.skipped:
               print(f"ERROR: Se omitieron {len(result.skipped)} pruebas.", file=sys.stderr)
               sys.exit(1)
-          if result.testsRun < 118:
-              print(f"ERROR: Se esperaban >= 118 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
+          if result.testsRun < 157:
+              print(f"ERROR: Se esperaban >= 157 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
               sys.exit(1)
+          PY
+
+  regression-faster-whisper-optional:
+    name: "Faster-Whisper Optional Integration (Python ${{ matrix.python-version }})"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: "Install base CI dependencies + optional faster-whisper"
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "flask>=3.0,<4" "aiosqlite>=0.20,<1" "discord.py[voice]==2.7.1" "davey==0.1.7" "numpy>=1.24.0" "scipy>=1.10.0"
+          python -m pip install -r requirements-faster-whisper.txt
+
+      - name: "Run full suite + offline faster-whisper API integration (no model download)"
+        shell: bash
+        env:
+          PYTHONPATH: .
+        run: |
+          python - <<'PY'
+          import importlib.metadata as meta
+          import inspect
+          from pathlib import Path
+          import sqlite3
+          import sys
+          import unittest
+
+          def iter_test_cases(suite):
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite):
+                      yield from iter_test_cases(item)
+                  else:
+                      yield item
+
+          import ctranslate2
+          import faster_whisper
+          import tests.test_block_0a_regression as gate0a_mod
+          import tests.faster_whisper_real_integration_tests as fw_real_mod
+
+          print(
+              f"[Versions] Python={sys.version.split()[0]} | "
+              f"SQLite={sqlite3.sqlite_version} | "
+              f"aiosqlite={meta.version('aiosqlite')} | "
+              f"flask={meta.version('flask')} | "
+              f"discord.py={meta.version('discord.py')} | "
+              f"davey={meta.version('davey')} | "
+              f"faster-whisper={meta.version('faster-whisper')} | "
+              f"ctranslate2={meta.version('ctranslate2')}"
+          )
+          print(
+              f"[EnvInfo] Reales={gate0a_mod.REAL_MODULES} | "
+              f"TestDoubles={gate0a_mod.STUBBED_MODULES}"
+          )
+
+          for required in ("aiosqlite", "flask", "discord", "davey", "numpy", "scipy"):
+              if required not in gate0a_mod.REAL_MODULES:
+                  print(
+                      f"ERROR: '{required}' no se cargo como dependencia real en CI faster-whisper.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+          fw_path = inspect.getfile(faster_whisper).replace("\\", "/")
+          ct2_path = inspect.getfile(ctranslate2).replace("\\", "/")
+          if "site-packages" not in fw_path or "site-packages" not in ct2_path:
+              print(
+                  f"ERROR: faster_whisper/ctranslate2 no provienen de site-packages: {fw_path}, {ct2_path}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          expected_modules = sorted(f"tests.{p.stem}" for p in Path("tests").glob("test_*.py"))
+          loader = unittest.TestLoader()
+          discovered_suite = loader.discover(start_dir="tests", pattern="test_*.py", top_level_dir=".")
+          fw_suite = loader.loadTestsFromModule(fw_real_mod)
+          full_suite = unittest.TestSuite([discovered_suite, fw_suite])
+
+          module_counts = {}
+          for tc in iter_test_cases(full_suite):
+              mod = tc.__class__.__module__
+              module_counts[mod] = module_counts.get(mod, 0) + 1
+
+          print(f"[Discovered Modules] {expected_modules}")
+          print(f"[Module Counts] {dict(sorted(module_counts.items()))}")
+
+          missing_modules = [
+              m for m in expected_modules + ["tests.faster_whisper_real_integration_tests"]
+              if module_counts.get(m, 0) == 0
+          ]
+          if missing_modules:
+              print(f"ERROR: Modulos de prueba sin casos ejecutados: {missing_modules}", file=sys.stderr)
+              sys.exit(1)
+
+          runner = unittest.TextTestRunner(verbosity=2)
+          result = runner.run(full_suite)
+
+          print(
+              f"[CI Faster-Whisper Summary] run={result.testsRun} "
+              f"failures={len(result.failures)} "
+              f"errors={len(result.errors)} "
+              f"skipped={len(result.skipped)}"
+          )
+
+          if not result.wasSuccessful():
+              sys.exit(1)
+          if result.skipped:
+              print(f"ERROR: Se omitieron {len(result.skipped)} pruebas.", file=sys.stderr)
+              sys.exit(1)
+          if result.testsRun < 157:
+              print(f"ERROR: Se esperaban >= 157 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
+              sys.exit(1)
+          PY
           PY

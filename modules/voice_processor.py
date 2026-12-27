@@ -31,8 +31,8 @@ intent_processor = IntentProcessor()
 
 # Prompt musical en español validado para mejorar vocabulario de comandos de voz
 _VOICE_COMMANDS_PROMPT = (
-    "Comandos de música en español: pausa, pausa la música, detén, continúa la música, "
-    "reanuda, salta, siguiente canción, volumen cincuenta, reproduce música relajante, cola, ayuda."
+    "Pausa, reproduce, detén, continúa la música, reanuda, salta, "
+    "pausa la música, siguiente canción, volumen cincuenta, música relajante, cola, ayuda."
 )
 
 _INVALID_TRANSCRIPTIONS = {
