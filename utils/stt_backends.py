@@ -19,10 +19,12 @@ from __future__ import annotations
 import importlib.util
 import logging
 import math
+import os
 import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Callable
 
 logger = logging.getLogger("musicbot.stt_backends")
@@ -30,8 +32,63 @@ logger = logging.getLogger("musicbot.stt_backends")
 SUPPORTED_STT_BACKENDS: tuple[str, ...] = ("auto", "faster_whisper", "openai_whisper")
 
 
+class STTErrorCode(str, Enum):
+    """Códigos controlados y libres de datos sensibles para errores STT."""
+
+    BACKEND_UNAVAILABLE = "stt_backend_unavailable"
+    OFFLINE_MODEL_MISSING = "stt_offline_model_missing"
+    LOAD_ERROR = "stt_load_error"
+    INFERENCE_ERROR = "stt_inference_error"
+    CANCELLED = "stt_cancelled"
+    QUEUE_FULL = "stt_queue_full"
+    QUEUE_STALE = "stt_queue_stale"
+    OVERLOADED = "stt_overloaded"
+    SHUTDOWN = "stt_shutdown"
+
+
 class STTBackendUnavailableError(RuntimeError):
     """Se lanza cuando el backend STT solicitado no está instalado o no está disponible."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = STTErrorCode.BACKEND_UNAVAILABLE.value,
+        safe_hint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.safe_hint = safe_hint
+
+
+class STTOfflineModelMissingError(STTBackendUnavailableError):
+    """Se lanza cuando STT_LOCAL_FILES_ONLY=true y el modelo no existe localmente."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        safe_hint: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            code=STTErrorCode.OFFLINE_MODEL_MISSING.value,
+            safe_hint=safe_hint,
+        )
+
+
+class STTInferenceCancelledError(RuntimeError):
+    """Error interno de control cuando el trabajo se cancela entre load() e inferencia."""
+
+
+def sanitize_stt_error(exc: BaseException, *, stage: str = "inference") -> str:
+    """Devuelve exclusivamente un código controlado + nombre de clase, jamás str(exc)."""
+    if isinstance(exc, STTBackendUnavailableError):
+        return f"{exc.code}:{type(exc).__name__}"
+    if isinstance(exc, STTInferenceCancelledError):
+        return STTErrorCode.CANCELLED.value
+    prefix = STTErrorCode.LOAD_ERROR.value if stage == "load" else STTErrorCode.INFERENCE_ERROR.value
+    return f"{prefix}:{type(exc).__name__}"
 
 
 def is_faster_whisper_available() -> bool:
@@ -203,6 +260,7 @@ class STTBackendRequest:
     task: str = "transcribe"
     initial_prompt: str | None = None
     vad_filter: bool | None = None
+    cancel_event: threading.Event | None = None
 
 
 @dataclass
@@ -295,6 +353,38 @@ class OpenAIWhisperBackend(STTBackend):
             logger.debug("No se pudo configurar torch.set_num_threads: %s", exc)
         self._threads_configured = True
 
+    def _resolve_openai_whisper_offline_path(self, whisper_module: Any) -> str:
+        """
+        Resuelve una ruta local verificada para openai-whisper cuando local_files_only=True.
+        Impide cualquier intento de descarga de red en whisper.load_model().
+        """
+        if self.config.model_path:
+            if os.path.isfile(self.config.model_path):
+                return self.config.model_path
+            raise STTOfflineModelMissingError(
+                "Modelo local openai-whisper no encontrado en STT_MODEL_PATH con STT_LOCAL_FILES_ONLY=true.",
+                safe_hint="Verifica que STT_MODEL_PATH apunte a un archivo .pt existente.",
+            )
+
+        if os.path.isfile(self.config.model_size):
+            return self.config.model_size
+
+        default_cache = os.path.join(
+            os.getenv("XDG_CACHE_HOME", os.path.join(os.path.expanduser("~"), ".cache")),
+            "whisper",
+        )
+        root = self.config.download_root or default_cache
+        models_map = getattr(whisper_module, "_MODELS", {})
+        url = models_map.get(self.config.model_size) if isinstance(models_map, dict) else None
+        expected_name = os.path.basename(url) if isinstance(url, str) and url else f"{self.config.model_size}.pt"
+        candidate = os.path.join(root, expected_name)
+        if os.path.isfile(candidate):
+            return candidate
+        raise STTOfflineModelMissingError(
+            "Modelo openai-whisper no presente en caché local con STT_LOCAL_FILES_ONLY=true.",
+            safe_hint="Descarga previamente el modelo o desactiva STT_LOCAL_FILES_ONLY.",
+        )
+
     def load(self) -> float:
         if self._model is not None:
             return 0.0
@@ -313,14 +403,24 @@ class OpenAIWhisperBackend(STTBackend):
                     import whisper
                 except ImportError as exc:
                     raise STTBackendUnavailableError(
-                        "El backend 'openai_whisper' requiere el paquete 'openai-whisper'."
+                        "El backend 'openai_whisper' requiere el paquete 'openai-whisper'.",
+                        safe_hint="Instala openai-whisper para usar el backend openai_whisper.",
                     ) from exc
 
-                model_id = self.config.model_path or self.config.model_size
                 load_kwargs: dict[str, Any] = {}
                 if self.config.download_root:
                     load_kwargs["download_root"] = self.config.download_root
-                logger.info("Cargando instancia única de openai-whisper '%s' (lazy load)...", model_id)
+
+                if self.config.local_files_only:
+                    model_id = self._resolve_openai_whisper_offline_path(whisper)
+                else:
+                    model_id = self.config.model_path or self.config.model_size
+
+                logger.info(
+                    "Cargando instancia única de openai-whisper '%s' (lazy load, local_files_only=%s)...",
+                    model_id,
+                    self.config.local_files_only,
+                )
                 loaded = whisper.load_model(model_id, **load_kwargs)
                 logger.info("Instancia única de openai-whisper '%s' lista.", model_id)
 
@@ -329,9 +429,14 @@ class OpenAIWhisperBackend(STTBackend):
 
     def transcribe(self, request: STTBackendRequest) -> STTBackendResponse:
         model_load_s = self.load()
+        if request.cancel_event is not None and request.cancel_event.is_set():
+            raise STTInferenceCancelledError("cancelled_before_inference")
         model = self._model
         if model is None:
-            raise STTBackendUnavailableError("El modelo openai-whisper no está disponible.")
+            raise STTBackendUnavailableError(
+                "El modelo openai-whisper no está disponible.",
+                safe_hint="Reintenta la carga del backend openai_whisper.",
+            )
 
         kwargs: dict[str, Any] = {
             "task": request.task,
@@ -437,7 +542,8 @@ class FasterWhisperBackend(STTBackend):
                 except ImportError as exc:
                     raise STTBackendUnavailableError(
                         "El backend 'faster_whisper' no está instalado. "
-                        "Instálalo con: pip install -r requirements-faster-whisper.txt"
+                        "Instálalo con: pip install -r requirements-faster-whisper.txt",
+                        safe_hint="Instala requirements-faster-whisper.txt para usar faster_whisper.",
                     ) from exc
                 factory = WhisperModel
 
@@ -477,9 +583,14 @@ class FasterWhisperBackend(STTBackend):
 
     def transcribe(self, request: STTBackendRequest) -> STTBackendResponse:
         model_load_s = self.load()
+        if request.cancel_event is not None and request.cancel_event.is_set():
+            raise STTInferenceCancelledError("cancelled_before_inference")
         model = self._model
         if model is None:
-            raise STTBackendUnavailableError("El modelo faster-whisper no está disponible.")
+            raise STTBackendUnavailableError(
+                "El modelo faster-whisper no está disponible.",
+                safe_hint="Reintenta la carga del backend faster_whisper.",
+            )
 
         vad_filter = self.config.vad_filter if request.vad_filter is None else bool(request.vad_filter)
         kwargs: dict[str, Any] = {
