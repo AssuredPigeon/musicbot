@@ -19,6 +19,7 @@ openai>=1.14.0                  # OpenAI SDK — para la API de Whisper (opciona
 
 # ── Audio ────────────────────────────────────────────────────
 numpy>=1.24.0                   # Manipulación de arrays de audio
+scipy>=1.10.0                   # Remuestreo polifásico antialiasing (resample_poly)
 soundfile>=0.12.1               # Lectura/escritura de WAV
 noisereduce>=3.0.0              # Reducción de ruido de fondo
 PyNaCl>=1.5.0                   # Requerido por discord.py para voz

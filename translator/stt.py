@@ -11,6 +11,7 @@ from typing import Callable
 
 import numpy as np
 
+from utils.audio_utils import pcm_48k_stereo_to_16k_mono_float32
 from utils.stt_queue import STTStatus, stt_queue_manager
 
 logger = logging.getLogger("musicbot.translator.stt")
@@ -74,22 +75,14 @@ async def transcribe(
     }
 
 
-def preprocess_audio(raw_pcm: bytes, sample_rate: int = 48000) -> np.ndarray:
+def preprocess_audio(raw_pcm: bytes | bytearray | memoryview, sample_rate: int = 48000) -> np.ndarray:
     """
-    Convierte PCM raw de Discord (48kHz stereo int16) a float32 16kHz mono.
+    Convierte PCM raw de Discord (48kHz stereo int16) a float32 16kHz mono
+    reutilizando el pipeline DSP compartido con resample_poly antialiasing.
     """
-    audio_int16 = np.frombuffer(raw_pcm, dtype=np.int16)
-
-    if len(audio_int16) % 2 == 0:
-        audio_mono = audio_int16.reshape(-1, 2).mean(axis=1)
-    else:
-        audio_mono = audio_int16.astype(np.float32)
-
-    audio_float = audio_mono.astype(np.float32) / 32768.0
-
-    if sample_rate == 48000:
-        audio_16k = audio_float[::3]
-    else:
-        audio_16k = audio_float
-
-    return audio_16k
+    return pcm_48k_stereo_to_16k_mono_float32(
+        raw_pcm,
+        orig_sr=sample_rate,
+        target_sr=16000,
+        channels=2,
+    )
