@@ -50,6 +50,24 @@ AUDIO_CHANNELS = 1
 WHISPER_MODEL_SIZE = "base"  # tiny, base, small, medium, large (es el tamaño del modelo para laa transcripcion)
 TEMP_AUDIO_DIR = "temp_audio" #la carpeta donde se almacenaran los audios temporales para el procesamiento
 
+# ─── Backend STT local configurable (Bloque C) ─────────────────────────────────
+# Valores de STT_BACKEND: auto | faster_whisper | openai_whisper
+# - auto: usa faster_whisper si está instalado; si no, openai_whisper.
+# - Nunca realiza fallback automático desde un backend local hacia la API externa.
+STT_BACKEND = os.getenv('STT_BACKEND', 'auto').strip().lower()
+STT_MODEL_SIZE = os.getenv('STT_MODEL_SIZE', '').strip() or WHISPER_MODEL_SIZE
+STT_MODEL_PATH = os.getenv('STT_MODEL_PATH', '').strip() or None
+STT_DEVICE = os.getenv('STT_DEVICE', 'cpu').strip().lower()
+STT_COMPUTE_TYPE = os.getenv('STT_COMPUTE_TYPE', 'int8').strip().lower()
+STT_CPU_THREADS = int(os.getenv('STT_CPU_THREADS', '2'))
+STT_BEAM_SIZE = int(os.getenv('STT_BEAM_SIZE', '1'))
+STT_BEST_OF = int(os.getenv('STT_BEST_OF', '1'))
+STT_TEMPERATURE = float(os.getenv('STT_TEMPERATURE', '0.0'))
+STT_CONDITION_ON_PREVIOUS_TEXT = os.getenv('STT_CONDITION_ON_PREVIOUS_TEXT', 'false').strip().lower() == 'true'
+STT_VAD_FILTER = os.getenv('STT_VAD_FILTER', 'false').strip().lower() == 'true'
+STT_LOCAL_FILES_ONLY = os.getenv('STT_LOCAL_FILES_ONLY', 'false').strip().lower() == 'true'
+STT_DOWNLOAD_ROOT = os.getenv('STT_DOWNLOAD_ROOT', '').strip() or None
+
 # Configuración de base de datos
 DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///musicbot.db') #direccion de la base de datos
 

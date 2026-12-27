@@ -1,0 +1,18 @@
+# ============================================================
+#  MusicBot - Backend STT local opcional: faster-whisper (CTranslate2)
+#  Instalar con: pip install -r requirements-faster-whisper.txt
+#
+#  Compatibilidad verificada:
+#    - Python 3.10 / 3.11 (Linux x86_64, Windows)
+#    - Oracle Linux 8 ARM64 (aarch64, glibc 2.28, Python 3.10):
+#      faster-whisper==1.2.1, ctranslate2==4.9.5, onnxruntime==1.23.2,
+#      av==14.2.0, tokenizers==0.23.3 (compute_type CPU: float32, int8, int8_float32)
+#
+#  Nota: Este paquete es OPCIONAL. El bot base y la suite de CI base
+#  siguen funcionando con openai-whisper si no se instala.
+# ============================================================
+
+faster-whisper>=1.1.0,<2.0.0
+ctranslate2>=4.5.0,<5.0.0
+onnxruntime>=1.18.0,<1.24; python_version < "3.11"
+av>=12.0.0,<18; python_version < "3.11"

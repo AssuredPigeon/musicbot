@@ -16,6 +16,9 @@ davey==0.1.7                    # Fijado: davey 0.2.1 rompe handshake DAVE con d
 # ── Transcripción de voz ─────────────────────────────────────
 openai-whisper>=20231117        # Whisper local (motor principal, gratis)
 openai>=1.14.0                  # OpenAI SDK — para la API de Whisper (opcional)
+# Backend local acelerado opcional (CTranslate2 INT8):
+#   pip install -r requirements-faster-whisper.txt
+# La instalación base y la CI principal funcionan sin faster-whisper.
 
 # ── Audio ────────────────────────────────────────────────────
 numpy>=1.24.0                   # Manipulación de arrays de audio
