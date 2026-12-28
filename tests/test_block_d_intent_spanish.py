@@ -453,6 +453,152 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
                 await handler.handle_voice_command(1, 10, res["intent"], res["entities"], text)
         self.assertEqual(mp.play_song.await_count, 0)
 
+    async def test_r4_leading_decimal_comma_toca_consistency_and_empty_guillemets(self):
+        mp_handler = AsyncMock()
+        handler = VoiceCommandHandler(bot=None, music_player=mp_handler)
+        mp_srv = AsyncMock()
+        srv_handler = VoiceCommandHandler(bot=None, music_player=mp_srv)
+        fake_player = MusicPlayer.__new__(MusicPlayer)
+        fake_player.set_volume = AsyncMock(return_value="ok")
+        fake_player.play_song = AsyncMock(return_value="ok")
+        fake_player._notify_user = AsyncMock()
+
+        with (
+            patch.object(transcription_server, "intent_processor", self.ip),
+            patch.object(transcription_server, "voice_command_handler", srv_handler),
+        ):
+            # P1.13 residual: coma decimal inicial o ambigua rechazada en los 4 consumidores
+            rejected_volume_phrases = [
+                "Pon el volumen ,5",
+                "Volumen ,99",
+                "Pon el volumen ,100",
+                "Pon el volumen,5",
+                "Volumen,99",
+                "Pon el volumen,100",
+                "Pon el volumen, ,5",
+                "Pon el volumen , 50",
+            ]
+            for phrase in rejected_volume_phrases:
+                with self.subTest(rejected_vol=phrase):
+                    res = await self.ip.process_text(phrase)
+                    self.assertEqual(res["intent"], "unknown")
+                    self.assertEqual(res["entities"], [])
+                    srv_res = await transcription_server._process_and_handle(
+                        1, 10, phrase, threading.Event(), threading.Lock(), {}
+                    )
+                    self.assertEqual(srv_res["status"], "rejected_intent")
+                    await handler.handle_voice_command(
+                        1, 10, res["intent"], res["entities"], phrase
+                    )
+                    await fake_player._process_basic_voice_command(
+                        10, 1, res["intent"], res["entities"]
+                    )
+            self.assertEqual(mp_handler.set_volume.await_count, 0)
+            self.assertEqual(mp_srv.set_volume.await_count, 0)
+            self.assertEqual(fake_player.set_volume.await_count, 0)
+            self.assertEqual(mp_handler.play_song.await_count, 0)
+            self.assertEqual(mp_srv.play_song.await_count, 0)
+
+            # Puntuación separadora natural preservada
+            valid_volume_phrases = [
+                "volumen, 50",
+                "pon el volumen, 50",
+                "pon el volumen, 50%",
+                "pon el volumen, a 50",
+                "pon el volumen, cincuenta",
+            ]
+            for phrase in valid_volume_phrases:
+                with self.subTest(valid_vol=phrase):
+                    res = await self.ip.process_text(phrase)
+                    self.assertEqual(res["intent"], "volume")
+                    self.assertEqual(res["entities"], [{"type": "volume_level", "value": 50}])
+                    srv_res = await transcription_server._process_and_handle(
+                        1, 10, phrase, threading.Event(), threading.Lock(), {}
+                    )
+                    self.assertEqual(srv_res["status"], "executed")
+                    self.assertEqual(srv_res["intent"], "volume")
+                    await handler.handle_voice_command(
+                        1, 10, res["intent"], res["entities"], phrase
+                    )
+                    await fake_player._process_basic_voice_command(
+                        10, 1, res["intent"], res["entities"]
+                    )
+            self.assertEqual(mp_handler.set_volume.await_count, len(valid_volume_phrases))
+            self.assertEqual(mp_srv.set_volume.await_count, len(valid_volume_phrases))
+            self.assertEqual(fake_player.set_volume.await_count, len(valid_volume_phrases))
+            self.assertTrue(all(c.args[0] == 0.5 for c in mp_handler.set_volume.await_args_list))
+            self.assertTrue(all(c.args[0] == 0.5 for c in mp_srv.set_volume.await_args_list))
+            self.assertTrue(all(c.args[0] == 0.5 for c in fake_player.set_volume.await_args_list))
+            self.assertEqual(mp_handler.play_song.await_count, 0)
+            self.assertEqual(mp_srv.play_song.await_count, 0)
+
+            # P2.3: consistencia en preservación de "de" tras "la canción" entre pon/reproduce/toca
+            consistent_de_phrases = [
+                "Pon la canción De Música Ligera",
+                "Reproduce la canción De Música Ligera",
+                "Toca la canción De Música Ligera",
+            ]
+            for phrase in consistent_de_phrases:
+                with self.subTest(toca_de=phrase):
+                    res = await self.ip.process_text(phrase)
+                    self.assertEqual(res["intent"], "play_song")
+                    self.assertEqual(res["entities"], [{"type": "song", "value": "de música ligera"}])
+                    srv_res = await transcription_server._process_and_handle(
+                        1, 10, phrase, threading.Event(), threading.Lock(), {}
+                    )
+                    self.assertEqual(srv_res["status"], "executed")
+                    await handler.handle_voice_command(
+                        1, 10, res["intent"], res["entities"], phrase
+                    )
+                    await fake_player._process_basic_voice_command(
+                        10, 1, res["intent"], res["entities"]
+                    )
+            self.assertEqual(mp_handler.play_song.await_count, 3)
+            self.assertEqual(mp_srv.play_song.await_count, 3)
+            self.assertEqual(fake_player.play_song.await_count, 3)
+            self.assertTrue(all(c.args[0] == "de música ligera" for c in mp_handler.play_song.await_args_list))
+            self.assertTrue(all(c.args[0] == "de música ligera" for c in mp_srv.play_song.await_args_list))
+            self.assertTrue(all(c.args[0] == "de música ligera" for c in fake_player.play_song.await_args_list))
+
+            mp_handler.play_song.reset_mock()
+            mp_srv.play_song.reset_mock()
+            fake_player.play_song.reset_mock()
+
+            # P2.3 negativos + P2.4: delimitadores vacíos o de solo espacios rechazados sin play_song
+            rejected_play_phrases = [
+                "Toca la canción de",
+                "Toca trabajar mañana",
+                "Reproduce «»",
+                "Reproduce «   »",
+                "Pon «»",
+                "Toca la canción «»",
+                'Reproduce ""',
+                'Reproduce "   "',
+                "Reproduce ««»»",
+            ]
+            for phrase in rejected_play_phrases:
+                with self.subTest(rejected_play=phrase):
+                    res = await self.ip.process_text(phrase)
+                    self.assertEqual(res["intent"], "unknown")
+                    self.assertEqual(res["entities"], [])
+                    srv_res = await transcription_server._process_and_handle(
+                        1, 10, phrase, threading.Event(), threading.Lock(), {}
+                    )
+                    self.assertEqual(srv_res["status"], "rejected_intent")
+                    await handler.handle_voice_command(
+                        1, 10, res["intent"], res["entities"], phrase
+                    )
+                    await fake_player._process_basic_voice_command(
+                        10, 1, res["intent"], res["entities"]
+                    )
+            self.assertEqual(mp_handler.play_song.await_count, 0)
+            self.assertEqual(mp_srv.play_song.await_count, 0)
+            self.assertEqual(fake_player.play_song.await_count, 0)
+
+            res_guillemet_ok = await self.ip.process_text("Reproduce «Olvídalo»")
+            self.assertEqual(res_guillemet_ok["intent"], "play_song")
+            self.assertEqual(res_guillemet_ok["entities"], [{"type": "song", "value": "olvídalo"}])
+
     async def test_consumer_compatibility_and_sanitized_error_log(self):
         mp = AsyncMock()
         mp.play_song = AsyncMock(return_value="ok_play")
