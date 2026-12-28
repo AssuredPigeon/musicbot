@@ -82,13 +82,28 @@ _EMPTY_OR_NEGATIVE_TARGETS = {
     "ninguna cancion",
     "ninguna musica",
     "algo",
+    "la cancion",
+    "cancion",
+    "esta cancion",
+    "la musica",
+    "musica",
+    "la pista",
+    "pista",
+    "de",
+    "la",
+    "el",
+    "un",
+    "una",
+    "la cancion de",
+    "musica de",
 }
 
-# Solo recorta delimitadores de oración al borde; preserva (), [], guiones y apóstrofos de títulos.
+# Solo recorta delimitadores de oración al borde; preserva comillas, (), [], guiones y apóstrofos.
+_OUTER_SENTENCE_PUNCT_RE = re.compile(r"^[\s¡!¿?.,;:]+|[\s¡!¿?.,;:]+$")
 _EDGE_PUNCT_RE = re.compile(r'^[\s¡!¿?.,;:"]+|[\s¡!¿?.,;:"]+$')
 _NOISE_PUNCT_RE = re.compile(r'[¡!¿?.,;:"()\[\]{}]')
 _SPACES_RE = re.compile(r"\s+")
-_DECIMAL_NUMBER_RE = re.compile(r"\d[.,]\d")
+_DECIMAL_NUMBER_RE = re.compile(r"[.,]\d|\d[.,]")
 _COURTESY_PREFIX_RE = re.compile(
     r"^(?:(?:oye|hey|hola|sewy|por\s+favor|disculpa|perd[oó]n)(?:[,:\s]+|$))+",
     re.IGNORECASE,
@@ -122,12 +137,12 @@ def normalize_spanish_text(text: str) -> str:
 
 
 def _clean_display_text(text: str) -> str:
-    """Normaliza a NFC, colapsa espacios y recorta solo delimitadores externos de oración."""
+    """Normaliza a NFC, colapsa espacios y recorta delimitadores externos preservando comillas."""
     if not text:
         return ""
     nfc = unicodedata.normalize("NFC", text)
     collapsed = _SPACES_RE.sub(" ", nfc.strip().lower())
-    return _EDGE_PUNCT_RE.sub("", collapsed).strip()
+    return _OUTER_SENTENCE_PUNCT_RE.sub("", collapsed).strip()
 
 
 def parse_spanish_number(phrase: str) -> int | None:
@@ -184,10 +199,15 @@ class IntentProcessor:
     """
 
     def __init__(self) -> None:
-        # Evaluado sobre texto sin tildes pero preservando '-', '.', ',' y '%' (P1.13)
+        # Evaluado sobre texto sin tildes pero preservando '-', '.', ',', ':', ';' y '%' (P1.13)
         self._volume_pattern = re.compile(
-            r"^(?:(?:sube|baja|ajusta|cambia|pon|poner|fija|establece)\s+(?:el\s+)?)?"
-            r"volumen(?:\s+(?:a|al|en))?(?:\s+(.+))?$"
+            r"^(?:"
+            r"(?:(?:quiero|me\s+gustaria|podrias?|puedes)\s+)?"
+            r"(?:sube|subir|baja|bajar|ajusta|ajustar|cambia|cambiar|pon|poner|ponme|fija|fijar|establece|establecer)"
+            r"(?:\s+el)?"
+            r"\s+)?"
+            r"volumen"
+            r"(?:(?:\s*[:,;]?\s*(?:a|al|en)\s+|\s*[:,;]\s*|\s+)(.+))?$"
         )
 
         # Controles distintos de volume (evaluados sobre texto normalizado con ñ preservada)
@@ -254,12 +274,24 @@ class IntentProcessor:
             ),
         ]
 
-        # Patrones de play_song preservando tildes, ñ, (), ' y '-' y SIN consumir "de" libre al inicio (P1.15).
+        # Títulos explícitamente delimitados con "..." o «...» (P1.15).
+        # Evaluado tras _negation_guard y antes de _trailing_cancel_guard / _volume_pattern / controles.
+        self._quoted_play_song_pattern = re.compile(
+            r"^(?:(?:reproduce|reproducir|play|pon|poner|ponme|reprod[uú]ceme)"
+            r"(?:\s+la\s+canci[oó]n(?:\s+de)?)?|"
+            r"(?:toca|tocar)\s+(?:la\s+canci[oó]n(?:\s+de)?|m[uú]sica(?:\s+de)?)|"
+            r"(?:quiero|me\s+gustar[ií]a|podr[ií]as?|puedes)\s+"
+            r"(?:escuchar|o[ií]r|poner|reproducir)(?:\s+la\s+canci[oó]n(?:\s+de)?)?)"
+            r'\s+(?:"([^"]+)"|«([^»]+)»)$',
+            re.IGNORECASE,
+        )
+
+        # Patrones de play_song sin comillas preservando tildes, ñ, (), ', '-' y "de" tras "la canción" (P1.15).
         # Para "toca/tocar" se exige marcador musical explícito para evitar "toca trabajar mañana" (P2.2).
         self._play_song_patterns: list[re.Pattern[str]] = [
             re.compile(
                 r"^(?:reproduce|reproducir|play|pon|poner|ponme|reprod[uú]ceme)"
-                r"(?:\s+la\s+canci[oó]n(?:\s+de)?)?\s+(.+)$",
+                r"(?:\s+la\s+canci[oó]n)?\s+(.+)$",
                 re.IGNORECASE,
             ),
             re.compile(
@@ -268,7 +300,7 @@ class IntentProcessor:
             ),
             re.compile(
                 r"^(?:quiero|me\s+gustar[ií]a|podr[ií]as?|puedes)\s+"
-                r"(?:escuchar|o[ií]r|poner|reproducir)(?:\s+la\s+canci[oó]n(?:\s+de)?)?\s+(.+)$",
+                r"(?:escuchar|o[ií]r|poner|reproducir)(?:\s+la\s+canci[oó]n)?\s+(.+)$",
                 re.IGNORECASE,
             ),
         ]
@@ -294,13 +326,13 @@ class IntentProcessor:
     def _strip_courtesy_prefix(text: str) -> str:
         without_prefix = _COURTESY_PREFIX_RE.sub("", text).strip()
         candidate = without_prefix if without_prefix else text
-        return _EDGE_PUNCT_RE.sub("", candidate).strip()
+        return _OUTER_SENTENCE_PUNCT_RE.sub("", candidate).strip()
 
     @staticmethod
     def _strip_courtesy_suffix(text: str) -> str:
         without_suffix = _COURTESY_SUFFIX_RE.sub("", text).strip()
         candidate = without_suffix if without_suffix else text
-        return _EDGE_PUNCT_RE.sub("", candidate).strip()
+        return _OUTER_SENTENCE_PUNCT_RE.sub("", candidate).strip()
 
     async def process_text(self, text: str) -> dict:
         """
@@ -323,8 +355,24 @@ class IntentProcessor:
             if not norm_cmd:
                 return {"intent": "unknown", "entities": []}
 
-            if self._negation_guard.search(norm_cmd) or self._trailing_cancel_guard.search(norm_cmd):
-                logger.debug("Frase negada o cancelada ignorada por guarda (len=%d)", len(norm_cmd))
+            if self._negation_guard.search(norm_cmd):
+                logger.debug("Frase negada ignorada por guarda (len=%d)", len(norm_cmd))
+                return {"intent": "unknown", "entities": []}
+
+            # 0. Títulos explícitamente delimitados con "..." o «...» tras guarda de negación (P1.15).
+            quoted_match = self._quoted_play_song_pattern.match(display_cmd)
+            if quoted_match:
+                quoted_raw = quoted_match.group(1) if quoted_match.group(1) is not None else quoted_match.group(2)
+                song_raw = quoted_raw.strip()
+                if not song_raw:
+                    return {"intent": "unknown", "entities": []}
+                return {
+                    "intent": "play_song",
+                    "entities": [{"type": "song", "value": song_raw}],
+                }
+
+            if self._trailing_cancel_guard.search(norm_cmd):
+                logger.debug("Frase cancelada ignorada por guarda (len=%d)", len(norm_cmd))
                 return {"intent": "unknown", "entities": []}
 
             # 1. Volumen: cualquier coincidencia estructural falla cerrado si el nivel es inválido (P1.13).
