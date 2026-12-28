@@ -11,9 +11,9 @@ Regresiones deterministas mediante eventos y barreras (sin sleeps frágiles):
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -165,6 +165,11 @@ class _FakeAudioSource:
         self.cleaned = True
 
 
+def _has_real_flask() -> bool:
+    """Detecta Flask real usando el registro de test_block_0a_regression sin find_spec (P2.5)."""
+    return "flask" in base_reg.REAL_MODULES and hasattr(transcription_server.app, "test_client")
+
+
 class _CaptureLogs(logging.Handler):
     def __init__(self):
         super().__init__(level=logging.DEBUG)
@@ -282,6 +287,75 @@ class TestP013TextChannelIsolation(unittest.IsolatedAsyncioTestCase):
 
         await vsm.aclose()
 
+    async def test_rejoin_same_channel_is_idempotent_and_different_channel_invalidates_old_gen(self):
+        g = _FakeGuild(1)
+        vc_ch = _FakeVoiceChannel(100, g, "Voice-1")
+        ch10 = g.add_channel(_FakeTextChannel(10, g))
+        ch20 = g.add_channel(_FakeTextChannel(20, g))
+        g.add_member(_FakeMember(111, g, vc_ch))
+        bot = _FakeBot([g])
+        vsm = VoiceSessionManager()
+        vc = _FakeVoiceClient(vc_ch)
+        g.voice_client = vc
+
+        sess = TranslatorSession(g.id, bot, session_manager=vsm)
+        with patch.object(vsm, "ensure_voice_client", new_callable=AsyncMock, return_value=vc), patch.object(
+            vsm, "acquire_sink", new_callable=AsyncMock, return_value=77
+        ), patch.object(vsm, "get_active_owner", return_value="translator"), patch.object(
+            vsm, "get_active_token", return_value=77
+        ):
+            await sess.start(vc_ch, text_channel_id=20, user_id=111)
+            gen1 = sess.get_user_consent_generation(111)
+
+            stt_entered = asyncio.Event()
+            stt_release = asyncio.Event()
+
+            async def _gated_stt(_arr, **_kw):
+                stt_entered.set()
+                await stt_release.wait()
+                return {"text": "hello", "language": "en", "confidence": 0.95}
+
+            with patch.object(
+                tr_manager, "get_user_settings", new_callable=AsyncMock, return_value={"target_lang": "es", "save_history": 0}
+            ), patch.object(
+                tr_manager.stt, "preprocess_audio", return_value=np.zeros(16, dtype=np.float32)
+            ), patch.object(tr_manager.stt, "transcribe", side_effect=_gated_stt), patch.object(
+                tr_manager.tr, "translate_text", new_callable=AsyncMock, return_value={"translated": "hola"}
+            ), patch.object(tr_manager.tts, "synthesize", new_callable=AsyncMock, return_value=None):
+                # 1. Reingreso al MISMO canal (20): idempotente, no incrementa generación y entrega en 20
+                t1 = asyncio.create_task(sess._on_speech(111, bytearray(b"\x01\x02" * 64), consent_gen=gen1))
+                await stt_entered.wait()
+                await sess.start(vc_ch, text_channel_id=20, user_id=111)
+                self.assertEqual(sess.get_user_consent_generation(111), gen1)
+                stt_release.set()
+                await t1
+                self.assertEqual(len(ch20.sent), 1)
+                self.assertEqual(len(ch10.sent), 0)
+
+                # 2. Reingreso a OTRO canal (10): invalida gen1 y descarta frase pendiente (cero entregas)
+                stt_entered.clear()
+                stt_release.clear()
+                t2 = asyncio.create_task(sess._on_speech(111, bytearray(b"\x01\x02" * 64), consent_gen=gen1))
+                await stt_entered.wait()
+                await sess.start(vc_ch, text_channel_id=10, user_id=111)
+                gen2 = sess.get_user_consent_generation(111)
+                self.assertGreater(gen2, gen1)
+                stt_release.set()
+                try:
+                    await t2
+                except asyncio.CancelledError:
+                    pass
+                self.assertEqual(len(ch20.sent), 1)
+                self.assertEqual(len(ch10.sent), 0)
+
+                # 3. Nueva frase en gen2 sí entrega en canal 10 y no en 20
+                await sess._on_speech(111, bytearray(b"\x01\x02" * 64), consent_gen=gen2)
+                self.assertEqual(len(ch10.sent), 1)
+                self.assertEqual(len(ch20.sent), 1)
+
+        await sess.stop()
+        await vsm.aclose()
+
 
 class TestP014ActiveTTSRevocation(unittest.IsolatedAsyncioTestCase):
     def _make_temp_mp3(self) -> str:
@@ -354,6 +428,109 @@ class TestP014ActiveTTSRevocation(unittest.IsolatedAsyncioTestCase):
             stop_before_music = vc.stop_calls
             sess.remove_user(222)
             self.assertEqual(vc.stop_calls, stop_before_music)
+            self.assertEqual(vsm.get_playback_owner(g.id), "music")
+            vsm.release_playback(g.id, playback_token=music_tok, owner="music")
+
+            tts_task.cancel()
+            try:
+                await tts_task
+            except asyncio.CancelledError:
+                pass
+
+        await vsm.aclose()
+
+    async def test_late_after_callback_from_real_thread_and_duplicate_callbacks_never_affect_next_tts_or_music(self):
+        g = _FakeGuild(1)
+        vc_ch = _FakeVoiceChannel(100, g)
+        vc = _FakeVoiceClient(vc_ch)
+        g.add_member(_FakeMember(111, g, vc_ch))
+        g.add_member(_FakeMember(222, g, vc_ch))
+        bot = _FakeBot([g])
+        vsm = VoiceSessionManager()
+        vsm.voice_clients[g.id] = vc
+
+        sess = TranslatorSession(g.id, bot, session_manager=vsm)
+        sess._listening_active = True
+        sess._session_token = 55
+        sess.voice_client = vc
+        sess._authorized_voice_channel_id = vc_ch.id
+        sess.add_user(111, text_channel_id=10)
+        sess.add_user(222, text_channel_id=20)
+        gen_a = sess.get_user_consent_generation(111)
+        gen_b = sess.get_user_consent_generation(222)
+
+        play_a = asyncio.Event()
+        play_b = asyncio.Event()
+        sources_created: list[_FakeAudioSource] = []
+
+        def _make_src(p: str) -> _FakeAudioSource:
+            s = _FakeAudioSource(p)
+            sources_created.append(s)
+            return s
+
+        path_a = self._make_temp_mp3()
+        path_b = self._make_temp_mp3()
+        with patch.object(tr_manager.discord, "FFmpegPCMAudio", side_effect=_make_src):
+            tts_task = asyncio.create_task(sess._tts_player_loop())
+
+            vc.on_play = lambda _src, _after: play_a.set()
+            sess._enqueue_tts(path_a, 111, 55, gen_a)
+            await play_a.wait()
+            _src_a, after_a = vc.play_calls[0]
+            tok_a = vsm.get_playback_token(g.id)
+            self.assertIsNotNone(tok_a)
+
+            # Revocar A: detiene A sin esperar su callback tardío
+            sess.remove_user(111)
+            await _wait_until(lambda: vsm.get_playback_owner(g.id) is None)
+
+            # Inicia TTS de B con nuevo token y nueva fuente
+            vc.on_play = lambda _src, _after: play_b.set()
+            sess._enqueue_tts(path_b, 222, 55, gen_b)
+            await play_b.wait()
+            src_b, after_b = vc.play_calls[1]
+            tok_b = vsm.get_playback_token(g.id)
+            self.assertIsNotNone(tok_b)
+            self.assertNotEqual(tok_a, tok_b)
+
+            # Disparar callback tardío y duplicado de A desde un hilo real
+            def _fire_a():
+                after_a(None)
+                after_a(RuntimeError("duplicate"))
+
+            t_late_a = threading.Thread(target=_fire_a)
+            t_late_a.start()
+            t_late_a.join(timeout=2.0)
+            self.assertFalse(t_late_a.is_alive())
+            await asyncio.sleep(0.02)
+
+            # B permanece completamente intacto
+            self.assertEqual(vsm.get_playback_token(g.id), tok_b)
+            self.assertEqual(vsm.get_playback_owner(g.id), "tts")
+            self.assertFalse(src_b.cleaned)
+            self.assertIsNotNone(sess._active_tts)
+            self.assertEqual(sess._active_tts.user_id, 222)
+            self.assertTrue(vc.playing)
+
+            # Completar B desde hilo real (con callback duplicado)
+            def _fire_b():
+                vc.playing = False
+                after_b(None)
+                after_b(None)
+
+            t_done_b = threading.Thread(target=_fire_b)
+            t_done_b.start()
+            t_done_b.join(timeout=2.0)
+            await _wait_until(lambda: vsm.get_playback_owner(g.id) is None)
+            self.assertTrue(src_b.cleaned)
+
+            # Iniciar música y reenviar callback tardío de B desde hilo real: música intacta
+            music_tok = vsm._issue_playback_token(g.id, "music", expected_vc=vc)
+            t_dup_b = threading.Thread(target=lambda: after_b(None))
+            t_dup_b.start()
+            t_dup_b.join(timeout=2.0)
+            await asyncio.sleep(0.02)
+            self.assertEqual(vsm.get_playback_token(g.id), music_tok)
             self.assertEqual(vsm.get_playback_owner(g.id), "music")
             vsm.release_playback(g.id, playback_token=music_tok, owner="music")
 
@@ -458,9 +635,7 @@ class TestP015LogSanitization(unittest.IsolatedAsyncioTestCase):
                 await mp._voice_command_loop(1, 11, listen_gen=1)
 
             # 6. /transcription HTTP route (cuando Flask real está disponible)
-            has_flask = importlib.util.find_spec("flask") is not None and hasattr(
-                transcription_server.app, "test_client"
-            )
+            has_flask = _has_real_flask()
             if has_flask:
                 transcription_server.reset_request_ledger()
                 bot_http = types.SimpleNamespace(loop=asyncio.get_running_loop())
@@ -504,6 +679,18 @@ class TestP015LogSanitization(unittest.IsolatedAsyncioTestCase):
         self.assertIn("translation_delivery_error", combined)
         self.assertIn("voice_command_error", combined)
         self.assertIn("voice_loop_error", combined)
+
+    def test_has_real_flask_handles_stub_with_none_spec(self):
+        fake_flask = types.ModuleType("flask")
+        fake_flask.__spec__ = None
+        orig_real = set(base_reg.REAL_MODULES)
+        try:
+            with patch.dict(sys.modules, {"flask": fake_flask}), patch.object(
+                base_reg, "REAL_MODULES", orig_real - {"flask"}
+            ):
+                self.assertFalse(_has_real_flask())
+        finally:
+            base_reg.REAL_MODULES = orig_real
 
 
 class TestP117VoiceChannelMembershipRevalidation(unittest.IsolatedAsyncioTestCase):
@@ -746,6 +933,76 @@ class TestP118DSPBufferOwnershipOnCancel(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(b == 0 for b in orig_buf))
             self.assertEqual(len(late_outputs), 1)
             self.assertEqual(float(np.max(np.abs(late_outputs[0]))), 0.0)
+
+        await vsm.aclose()
+
+    async def test_smart_record_audio_vad_cancel_preserves_mono_probe_and_wipes_candidate_pcm(self):
+        vsm = VoiceSessionManager()
+        g = _FakeGuild(1)
+        vc_ch = _FakeVoiceChannel(100, g)
+        vc = _FakeVoiceClient(vc_ch)
+        vr = VoiceReceiver(vc, guild_id=g.id, session_manager=vsm)
+        vr._state = "ACTIVE"
+        vr._session_token = 1
+        vr._allowed_users.add(11)
+
+        # 960 frames estéreo int16 = 3,840 bytes -> 960 muestras mono float32
+        orig_pcm = bytearray([7] * 3840)
+        candidate = SegmentedUtterance(
+            user_id=11,
+            generation=0,
+            pcm_data=orig_pcm,
+            close_reason="max_record_time_flush",
+            voiced_bytes=len(orig_pcm),
+            duration_s=0.02,
+            created_at=time.monotonic(),
+        )
+
+        class _FakeSinkFlush:
+            _segmenter = object()
+
+            async def wait_utterance(self, _uid, **_kw):
+                return None
+
+            def flush_user(self, _uid, **_kw):
+                return candidate
+
+        vr._sink = _FakeSinkFlush()
+
+        vad_entered = threading.Event()
+        vad_release = threading.Event()
+        vad_exited = threading.Event()
+        probe_refs: list[np.ndarray] = []
+        nonzero_seen_inside: list[int] = []
+
+        def _blocked_vad(arr, **_kw):
+            probe_refs.append(arr)
+            vad_entered.set()
+            vad_release.wait(timeout=2.0)
+            nonzero_seen_inside.append(int(np.count_nonzero(arr)))
+            vad_exited.set()
+            return False
+
+        with patch("modules.voice_receiver.detect_voice_activity", side_effect=_blocked_vad):
+            task = asyncio.create_task(vr.smart_record_audio(11, max_record_time=0.05))
+            await _wait_until(vad_entered.is_set)
+
+            self.assertEqual(len(probe_refs), 1)
+            self.assertEqual(int(np.count_nonzero(probe_refs[0])), 960)
+
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+            # Mientras el hilo VAD sigue suspendido: mono_probe intacto y candidate.pcm_data ya limpio
+            self.assertFalse(vad_exited.is_set())
+            self.assertEqual(int(np.count_nonzero(probe_refs[0])), 960)
+            self.assertTrue(all(b == 0 for b in orig_pcm))
+            self.assertEqual(len(candidate.pcm_data), 0)
+
+            vad_release.set()
+            await _wait_until(lambda: vad_exited.is_set() and int(np.count_nonzero(probe_refs[0])) == 0)
+            self.assertEqual(nonzero_seen_inside, [960])
 
         await vsm.aclose()
 
