@@ -1709,4 +1709,136 @@ class TestBlockCRound3(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(sentinel_torch, joined)
         self.assertIn("RuntimeError", joined)
 
+    async def test_p2_1_single_shutdown_overlapping_restart(self):
+        gen1_entered = threading.Event()
+        gen1_release = threading.Event()
+        gen2_entered = threading.Event()
+        gen2_release = threading.Event()
+        call_idx = 0
+
+        class OverlapFW:
+            def __init__(self, *_a, **_k):
+                self.model = types.SimpleNamespace(compute_type="int8")
+
+            def transcribe(self, audio_input, **kwargs):
+                nonlocal call_idx
+                call_idx += 1
+                if call_idx == 1:
+                    gen1_entered.set()
+                    gen1_release.wait(timeout=3.0)
+                    return iter([_FakeSeg("gen1", -0.1)]), _FakeInfo("es", 0.9)
+                gen2_entered.set()
+                gen2_release.wait(timeout=3.0)
+                return iter([_FakeSeg("gen2_ok", -0.1)]), _FakeInfo("es", 0.95)
+
+        backend = _TrackedFW(STTBackendConfig(backend="faster_whisper"), model_factory=OverlapFW)
+        mgr = STTQueueManager(backend=backend)
+        mgr.start(asyncio.get_running_loop())
+        holder: dict[str, asyncio.Task] = {}
+        try:
+            c1 = asyncio.create_task(mgr.transcribe(np.full(160, 0.5, dtype=np.float32)))
+            await asyncio.to_thread(gen1_entered.wait, 2.0)
+
+            w1 = mgr._worker_task
+            assert w1 is not None
+            # Al terminar gen 1 (después de _on_worker_task_done), disparar reinicio de gen 2 inmediatamente
+            def _restart_on_gen1_done(_t):
+                if mgr.state == "STOPPED":
+                    holder["t_new"] = asyncio.create_task(
+                        mgr.transcribe(np.full(160, 0.2, dtype=np.float32))
+                    )
+
+            w1.add_done_callback(_restart_on_gen1_done)
+            sd_task = asyncio.create_task(mgr.shutdown(timeout=5.0))
+            await asyncio.sleep(0.02)
+            gen1_release.set()
+
+            sd_res = await asyncio.wait_for(sd_task, timeout=2.0)
+            self.assertTrue(sd_res.completed)
+            self.assertFalse(sd_res.pending_inference)
+            self.assertEqual(sd_res.state, "STOPPED")
+
+            await _until(lambda: "t_new" in holder, timeout=2.0)
+            await asyncio.to_thread(gen2_entered.wait, 2.0)
+            self.assertEqual(mgr.state, "RUNNING")
+
+            gen2_release.set()
+            r1 = await asyncio.wait_for(c1, timeout=2.0)
+            r_new = await asyncio.wait_for(holder["t_new"], timeout=2.0)
+            self.assertEqual(r1.status, STTStatus.DROPPED_CANCELLED)
+            self.assertEqual(r_new.status, STTStatus.OK)
+            self.assertEqual(r_new.text, "gen2_ok")
+        finally:
+            gen1_release.set()
+            gen2_release.set()
+            await mgr.shutdown(timeout=5.0)
+
+    async def test_p2_1_concurrent_shutdowns_overlapping_restart(self):
+        gen1_entered = threading.Event()
+        gen1_release = threading.Event()
+        gen2_entered = threading.Event()
+        gen2_release = threading.Event()
+        call_idx = 0
+
+        class OverlapFW:
+            def __init__(self, *_a, **_k):
+                self.model = types.SimpleNamespace(compute_type="int8")
+
+            def transcribe(self, audio_input, **kwargs):
+                nonlocal call_idx
+                call_idx += 1
+                if call_idx == 1:
+                    gen1_entered.set()
+                    gen1_release.wait(timeout=3.0)
+                    return iter([_FakeSeg("gen1", -0.1)]), _FakeInfo("es", 0.9)
+                gen2_entered.set()
+                gen2_release.wait(timeout=3.0)
+                return iter([_FakeSeg("gen2_concurrent_ok", -0.1)]), _FakeInfo("es", 0.95)
+
+        backend = _TrackedFW(STTBackendConfig(backend="faster_whisper"), model_factory=OverlapFW)
+        mgr = STTQueueManager(backend=backend)
+        mgr.start(asyncio.get_running_loop())
+        holder: dict[str, asyncio.Task] = {}
+        try:
+            c1 = asyncio.create_task(mgr.transcribe(np.full(160, 0.5, dtype=np.float32)))
+            await asyncio.to_thread(gen1_entered.wait, 2.0)
+
+            w1 = mgr._worker_task
+            assert w1 is not None
+
+            def _restart_on_gen1_done(_t):
+                if mgr.state == "STOPPED":
+                    holder["t_new"] = asyncio.create_task(
+                        mgr.transcribe(np.full(160, 0.2, dtype=np.float32))
+                    )
+
+            w1.add_done_callback(_restart_on_gen1_done)
+            sd1 = asyncio.create_task(mgr.shutdown(timeout=5.0))
+            sd2 = asyncio.create_task(mgr.shutdown(timeout=5.0))
+            sd3 = asyncio.create_task(mgr.shutdown(timeout=5.0))
+            await asyncio.sleep(0.02)
+            gen1_release.set()
+
+            r_sd1, r_sd2, r_sd3 = await asyncio.wait_for(asyncio.gather(sd1, sd2, sd3), timeout=2.0)
+            for r_sd in (r_sd1, r_sd2, r_sd3):
+                self.assertTrue(r_sd.completed)
+                self.assertFalse(r_sd.pending_inference)
+                self.assertEqual(r_sd.state, "STOPPED")
+
+            await _until(lambda: "t_new" in holder, timeout=2.0)
+            await asyncio.to_thread(gen2_entered.wait, 2.0)
+            self.assertEqual(mgr.state, "RUNNING")
+
+            gen2_release.set()
+            r1 = await asyncio.wait_for(c1, timeout=2.0)
+            r_new = await asyncio.wait_for(holder["t_new"], timeout=2.0)
+            self.assertEqual(r1.status, STTStatus.DROPPED_CANCELLED)
+            self.assertEqual(r_new.status, STTStatus.OK)
+            self.assertEqual(r_new.text, "gen2_concurrent_ok")
+        finally:
+            gen1_release.set()
+            gen2_release.set()
+            await mgr.shutdown(timeout=5.0)
+
+
 

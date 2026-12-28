@@ -142,6 +142,7 @@ class STTQueueManager:
             self._backend = None
 
         self._lifecycle_lock = threading.Lock()
+        self._lifecycle_gen: int = 0
         self._state: str = "STOPPED"
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[_STTJob | None] | None = None
@@ -336,13 +337,13 @@ class STTQueueManager:
 
     # ── Ejecución nativa controlada en ThreadPoolExecutor ──────
 
-    def _on_native_finished(self, work_seq: int) -> None:
+    def _on_native_finished(self, work_seq: int, work_gen: int) -> None:
         """Se ejecuta en el hilo nativo estrictamente después de que fn y su finally terminen."""
         matched_seq = False
         should_finalize = False
         loop_ref: asyncio.AbstractEventLoop | None = None
         with self._lifecycle_lock:
-            if work_seq == self._native_work_seq:
+            if work_gen == self._lifecycle_gen and work_seq == self._native_work_seq:
                 matched_seq = True
                 self._native_active = False
                 self._active_native_future = None
@@ -354,11 +355,13 @@ class STTQueueManager:
             if should_finalize:
                 if loop_ref is not None and not loop_ref.is_closed():
                     try:
-                        loop_ref.call_soon_threadsafe(self._finalize_shutdown_if_ready)
+                        loop_ref.call_soon_threadsafe(
+                            lambda g=work_gen: self._finalize_shutdown_if_ready(expected_gen=g)
+                        )
                         return
                     except RuntimeError:
                         pass
-                self._finalize_shutdown_if_ready()
+                self._finalize_shutdown_if_ready(expected_gen=work_gen)
         finally:
             if matched_seq:
                 self._native_done_event.set()
@@ -376,6 +379,7 @@ class STTQueueManager:
         with self._lifecycle_lock:
             self._native_work_seq += 1
             work_seq = self._native_work_seq
+            work_gen = self._lifecycle_gen
             self._native_active = True
             self._native_done_event.clear()
 
@@ -383,20 +387,20 @@ class STTQueueManager:
             try:
                 return fn(*args)
             finally:
-                self._on_native_finished(work_seq)
+                self._on_native_finished(work_seq, work_gen)
 
         try:
             cf_future = executor.submit(_runner)
         except Exception:
             with self._lifecycle_lock:
-                if work_seq == self._native_work_seq:
+                if work_gen == self._lifecycle_gen and work_seq == self._native_work_seq:
                     self._native_active = False
                     self._active_native_future = None
                     self._native_done_event.set()
             raise
 
         with self._lifecycle_lock:
-            if work_seq == self._native_work_seq:
+            if work_gen == self._lifecycle_gen and work_seq == self._native_work_seq:
                 self._active_native_future = cf_future
 
         loop_future = loop.create_future()
@@ -449,6 +453,8 @@ class STTQueueManager:
                     "STTQueueManager ya tiene un worker activo; ejecuta shutdown() antes de reiniciar."
                 )
 
+            self._lifecycle_gen += 1
+            gen = self._lifecycle_gen
             self._loop = running_loop
             self._queue = asyncio.Queue(maxsize=self.max_queue_size)
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt-worker")
@@ -459,7 +465,7 @@ class STTQueueManager:
             self._state = "RUNNING"
             worker_task = running_loop.create_task(self._worker_loop(), name="stt-queue-worker")
             self._worker_task = worker_task
-            worker_task.add_done_callback(self._on_worker_task_done)
+            worker_task.add_done_callback(lambda t, g=gen: self._on_worker_task_done(t, expected_gen=g))
             self._lag_task = running_loop.create_task(self._loop_lag_sampler(), name="stt-lag-sampler")
             logger.info(
                 "STTQueueManager iniciado (worker único, max_queue=%d, backend=%s).",
@@ -467,11 +473,14 @@ class STTQueueManager:
                 self.backend_name,
             )
 
-    def _on_worker_task_done(self, task: asyncio.Task) -> None:
-        """Garantiza estado coherente si el worker termina por cancelación o excepción (P1.11/P1.12)."""
+    def _on_worker_task_done(self, task: asyncio.Task, *, expected_gen: int | None = None) -> None:
+        """Garantiza estado coherente si el worker termina por cancelación o excepción (P1.11/P1.12/P2.1)."""
         with self._lifecycle_lock:
+            if expected_gen is not None and self._lifecycle_gen != expected_gen:
+                return
             if self._worker_task is not task:
                 return
+            gen = self._lifecycle_gen if expected_gen is None else expected_gen
             current_job = self._current_job
             lag_task = self._lag_task
             loop_ref = self._loop
@@ -501,12 +510,12 @@ class STTQueueManager:
                 )
 
         with self._lifecycle_lock:
-            if self._worker_task is not task:
+            if self._lifecycle_gen != gen or self._worker_task is not task:
                 return
             if self._state == "RUNNING":
                 self._state = "SHUTDOWN_PENDING" if self._native_active else "STOPPING"
 
-        self._finalize_shutdown_if_ready()
+        self._finalize_shutdown_if_ready(expected_gen=gen)
 
     async def _loop_lag_sampler(self) -> None:
         """Mide atraso real del event loop sobre time.monotonic() y lo clasifica por solapamiento."""
@@ -547,14 +556,18 @@ class STTQueueManager:
 
     async def shutdown(self, timeout: float = 10.0) -> ShutdownResult:
         """
-        Cierra ordenadamente la cola y el executor.
+        Cierra ordenadamente la cola y el executor de la generación actual.
 
         Si una carga o inferencia nativa ya está corriendo en el hilo y supera `timeout`
         (o si la propia corrutina `shutdown()` se cancela), pasa a SHUTDOWN_PENDING y
         NO descarga el modelo, NO sobrescribe el buffer activo ni declara STOPPED hasta
         que el hilo nativo finalice realmente (P0.11 / P1.12).
+
+        Cada llamada queda ligada a `target_gen` para que un reinicio posterior no
+        produzca un ShutdownResult incoherente ni pueda ser mutado por un cierre previo (P2.1).
         """
         with self._lifecycle_lock:
+            target_gen = self._lifecycle_gen
             if self._state == "STOPPED":
                 return ShutdownResult(completed=True, pending_inference=False, state="STOPPED")
             already_pending = self._state == "SHUTDOWN_PENDING"
@@ -569,14 +582,20 @@ class STTQueueManager:
                 worker_task = None
                 lag_task = None
 
+        def _result_for_gen() -> ShutdownResult:
+            with self._lifecycle_lock:
+                if self._lifecycle_gen != target_gen:
+                    return ShutdownResult(completed=True, pending_inference=False, state="STOPPED")
+                is_done = self._state == "STOPPED"
+                return ShutdownResult(
+                    completed=is_done,
+                    pending_inference=not is_done,
+                    state=self._state,
+                )
+
         if already_pending:
-            self._finalize_shutdown_if_ready()
-            is_done = self._state == "STOPPED"
-            return ShutdownResult(
-                completed=is_done,
-                pending_inference=not is_done,
-                state=self._state,
-            )
+            self._finalize_shutdown_if_ready(expected_gen=target_gen)
+            return _result_for_gen()
 
         # Ejecutar toda la señalización y drenaje síncrono ANTES del primer await (P1.12)
         if first_stopper:
@@ -596,76 +615,79 @@ class STTQueueManager:
                 # gather(..., return_exceptions=True) absorbe el CancelledError de lag_task
                 # y propaga únicamente si la propia tarea shutdown() es cancelada (Py 3.10+ compatible).
                 await asyncio.gather(lag_task, return_exceptions=True)
-                if self._lag_task is lag_task:
-                    self._lag_task = None
+                with self._lifecycle_lock:
+                    if self._lifecycle_gen == target_gen and self._lag_task is lag_task:
+                        self._lag_task = None
 
             if worker_task is not None and not worker_task.done():
                 try:
                     await asyncio.wait_for(asyncio.shield(worker_task), timeout=timeout)
                 except asyncio.TimeoutError:
                     with self._lifecycle_lock:
-                        if self._state == "STOPPED":
-                            return ShutdownResult(completed=True, pending_inference=False, state="STOPPED")
+                        if self._lifecycle_gen != target_gen or self._state == "STOPPED":
+                            return _result_for_gen()
                         self._state = "SHUTDOWN_PENDING"
                     logger.warning(
                         "Cierre de STTQueueManager pendiente: trabajo nativo activo "
                         "tras esperar %.1fs.",
                         timeout,
                     )
-                    self._attach_deferred_cleanup()
-                    self._finalize_shutdown_if_ready()
-                    is_done = self._state == "STOPPED"
-                    return ShutdownResult(
-                        completed=is_done,
-                        pending_inference=not is_done,
-                        state=self._state,
-                    )
+                    self._attach_deferred_cleanup(expected_gen=target_gen)
+                    self._finalize_shutdown_if_ready(expected_gen=target_gen)
+                    return _result_for_gen()
         except asyncio.CancelledError:
             with self._lifecycle_lock:
-                if self._state == "STOPPING" and self._native_active:
+                if (
+                    self._lifecycle_gen == target_gen
+                    and self._state == "STOPPING"
+                    and self._native_active
+                ):
                     self._state = "SHUTDOWN_PENDING"
-            self._finalize_shutdown_if_ready()
+            self._finalize_shutdown_if_ready(expected_gen=target_gen)
             raise
 
         # Si el worker terminó pero el trabajo nativo sigue activo (p. ej. cancelación directa)
         with self._lifecycle_lock:
-            if self._native_active and self._state != "STOPPED":
+            if (
+                self._lifecycle_gen == target_gen
+                and self._native_active
+                and self._state != "STOPPED"
+            ):
                 self._state = "SHUTDOWN_PENDING"
                 still_native = True
             else:
                 still_native = False
 
         if still_native:
-            self._attach_deferred_cleanup()
-            self._finalize_shutdown_if_ready()
-            is_done = self._state == "STOPPED"
-            return ShutdownResult(
-                completed=is_done,
-                pending_inference=not is_done,
-                state=self._state,
+            self._attach_deferred_cleanup(expected_gen=target_gen)
+            self._finalize_shutdown_if_ready(expected_gen=target_gen)
+            return _result_for_gen()
+
+        self._finalize_shutdown_if_ready(expected_gen=target_gen)
+        return _result_for_gen()
+
+    def _attach_deferred_cleanup(self, *, expected_gen: int | None = None) -> None:
+        """Programa la limpieza real cuando el worker y el hilo nativo hayan terminado."""
+        with self._lifecycle_lock:
+            if expected_gen is not None and self._lifecycle_gen != expected_gen:
+                return
+            gen = self._lifecycle_gen if expected_gen is None else expected_gen
+            worker_task = self._worker_task
+        if worker_task is not None and not worker_task.done():
+            worker_task.add_done_callback(
+                lambda _t, g=gen: self._finalize_shutdown_if_ready(expected_gen=g)
             )
 
-        self._finalize_shutdown_if_ready()
-        is_done = self._state == "STOPPED"
-        return ShutdownResult(
-            completed=is_done,
-            pending_inference=not is_done,
-            state=self._state,
-        )
-
-    def _attach_deferred_cleanup(self) -> None:
-        """Programa la limpieza real cuando el worker y el hilo nativo hayan terminado."""
-        worker_task = self._worker_task
-        if worker_task is not None and not worker_task.done():
-            worker_task.add_done_callback(lambda _t: self._finalize_shutdown_if_ready())
-
-    def _finalize_shutdown_if_ready(self) -> bool:
+    def _finalize_shutdown_if_ready(self, *, expected_gen: int | None = None) -> bool:
         """
         Finaliza el cierre de forma idempotente y thread-safe.
 
         Jamás descarga el modelo ni marca STOPPED mientras `self._native_active` sea True.
+        Si `expected_gen` pertenece a una generación ya reemplazada, retorna True sin tocar la nueva (P2.1).
         """
         with self._lifecycle_lock:
+            if expected_gen is not None and self._lifecycle_gen != expected_gen:
+                return True
             if self._state == "STOPPED":
                 return True
             if self._native_active:
