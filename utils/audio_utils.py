@@ -128,20 +128,8 @@ async def run_dsp_with_buffer_ownership(
     try:
         arr = await asyncio.shield(fut)
     except BaseException:
-        cancelled_before_start = fut.cancel()
-        if cancelled_before_start:
-            should_release_here = False
-            with state_lock:
-                state["cancelled"] = True
-                state["done"] = True
-                if not state["released"]:
-                    state["released"] = True
-                    should_release_here = True
-            zero_bytearray(pcm_buffer)
-            if should_release_here:
-                _safe_release()
-            raise
-
+        # NO llamar fut.cancel() sobre asyncio.Future: en run_in_executor puede devolver
+        # True aunque el hilo secundario siga ejecutándose (P1.18).
         late_arr: np.ndarray | None = None
         should_release_here = False
         with state_lock:
