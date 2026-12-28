@@ -3327,7 +3327,9 @@ class TestGate0AReviewRegressions(unittest.IsolatedAsyncioTestCase):
         guild = FakeGuild(gid)
         sent_embeds = []
 
-        async def _send_stub(user_id, original, translated, src_lang, tgt_lang, deferred_tts=False):
+        async def _send_stub(
+            user_id, original, translated, src_lang, tgt_lang, deferred_tts=False, **_kwargs
+        ):
             sent_embeds.append((user_id, src_lang, tgt_lang))
 
         bot = types.SimpleNamespace(get_guild=lambda _gid: guild, loop=asyncio.get_running_loop())
