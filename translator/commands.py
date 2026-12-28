@@ -380,6 +380,6 @@ class TranslatorCog(commands.Cog, name="Translator"):
 async def setup(bot: discord.Client):
     """Punto de entrada para bot.load_extension()."""
     await init_db()
-    if bot.get_cog("TranslatorCog") is None:
+    if bot.get_cog("Translator") is None:
         await bot.add_cog(TranslatorCog(bot))
     logger.info("TranslatorCog cargado.")

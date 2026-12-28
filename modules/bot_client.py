@@ -42,9 +42,9 @@ async def load_extensions(target_bot=None):
     b = target_bot or bot
     if b.tree.get_command("help") is None:
         setup_help(b)
-    if b.get_cog("WelcomeSystem") is None:
+    if b.get_cog("Welcome") is None:
         await welcome_system.setup(b)
-    if b.get_cog("TicketSystem") is None and b.get_cog("TicketAdmin") is None:
+    if b.get_cog("TicketSystem") is None and b.get_cog("ticket") is None:
         await ticket_system.setup(b)
     if b.get_cog("DevCommands") is None:
         await dev_commands.setup(b)  # Para actualizar los slash commands

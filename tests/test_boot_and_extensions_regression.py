@@ -87,7 +87,11 @@ class _FakeOfflineBot:
         self.change_presence = AsyncMock()
 
     async def add_cog(self, cog):
-        cog_name = cog.__class__.__name__
+        cog_name = getattr(cog, "__cog_name__", None) or {
+            "TranslatorCog": "Translator",
+            "WelcomeSystem": "Welcome",
+            "TicketAdmin": "ticket",
+        }.get(cog.__class__.__name__, cog.__class__.__name__)
         self.cogs[cog_name] = cog
         # Emulate discord.py 2.7.1 Cog.__cog_app_commands_group__ auto-registration
         for attr_name in dir(cog):
@@ -177,7 +181,7 @@ class TestBootAndExtensionsRegression(unittest.IsolatedAsyncioTestCase):
             runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
             self.assertEqual(runtime_warnings, [])
             self.assertIn("translator.commands", target_bot.extensions)
-            self.assertIsNotNone(target_bot.get_cog("TranslatorCog"))
+            self.assertIsNotNone(target_bot.get_cog("Translator"))
 
             groups = _get_translate_groups(target_bot)
             self.assertEqual(len(groups), 1)
@@ -260,10 +264,10 @@ class TestBootAndExtensionsRegression(unittest.IsolatedAsyncioTestCase):
                     await bot_client.on_ready()
 
                     self.assertIsNotNone(target_bot.get_cog("DevCommands"))
-                    self.assertIsNotNone(target_bot.get_cog("WelcomeSystem"))
+                    self.assertIsNotNone(target_bot.get_cog("Welcome"))
                     self.assertIsNotNone(target_bot.get_cog("TicketSystem"))
-                    self.assertIsNotNone(target_bot.get_cog("TicketAdmin"))
-                    self.assertIsNotNone(target_bot.get_cog("TranslatorCog"))
+                    self.assertIsNotNone(target_bot.get_cog("ticket"))
+                    self.assertIsNotNone(target_bot.get_cog("Translator"))
                     self.assertEqual(len(_get_translate_groups(target_bot)), 1)
                     if is_real:
                         self.assertEqual(
