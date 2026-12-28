@@ -1454,3 +1454,259 @@ class TestBlockCRound2AsyncioRun(unittest.TestCase):
         finally:
             release.set()
 
+
+class TestBlockCRound3(unittest.IsolatedAsyncioTestCase):
+    """Regresiones deterministas de Bloque C Ronda 3: P1.11, P1.12 y P0.12 residual."""
+
+    async def test_r3_worker_cancel_while_idle_queue_get(self):
+        class OkFW:
+            def __init__(self, *_a, **_k):
+                self.model = types.SimpleNamespace(compute_type="int8")
+
+            def transcribe(self, audio_input, **kwargs):
+                return iter([_FakeSeg("ok_restart", -0.1)]), _FakeInfo("es", 0.95)
+
+        backend = _TrackedFW(STTBackendConfig(backend="faster_whisper"), model_factory=OkFW)
+        mgr = STTQueueManager(backend=backend)
+        mgr.start(asyncio.get_running_loop())
+        await asyncio.sleep(0.02)
+        worker_task = mgr._worker_task
+        lag_task = mgr._lag_task
+        assert worker_task is not None
+        assert lag_task is not None
+
+        worker_task.cancel()
+        await _until(lambda: mgr.state == "STOPPED" and lag_task.done(), timeout=2.0)
+        self.assertTrue(worker_task.done())
+        self.assertTrue(lag_task.done())
+        self.assertIsNone(mgr._worker_task)
+        self.assertIsNone(mgr._lag_task)
+        self.assertFalse(mgr.model_loaded)
+
+        res = await asyncio.wait_for(
+            mgr.transcribe(np.full(160, 0.2, dtype=np.float32), take_buffer_ownership=True),
+            timeout=2.0,
+        )
+        self.assertEqual(res.status, STTStatus.OK)
+        self.assertEqual(res.text, "ok_restart")
+        await mgr.shutdown(timeout=5.0)
+        self.assertEqual(mgr.state, "STOPPED")
+
+    async def test_r3_worker_cancel_immediately_after_start_before_body(self):
+        class OkFW:
+            def __init__(self, *_a, **_k):
+                self.model = types.SimpleNamespace(compute_type="int8")
+
+            def transcribe(self, audio_input, **kwargs):
+                return iter([_FakeSeg("ok_after_early_cancel", -0.1)]), _FakeInfo("es", 0.95)
+
+        backend = _TrackedFW(STTBackendConfig(backend="faster_whisper"), model_factory=OkFW)
+        mgr = STTQueueManager(backend=backend)
+        loop = asyncio.get_running_loop()
+        mgr.start(loop)
+        worker_task = mgr._worker_task
+        lag_task = mgr._lag_task
+        assert worker_task is not None
+        assert lag_task is not None
+        worker_task.cancel()
+
+        arr_immediate = np.full(160, 0.4, dtype=np.float32)
+        # await directo (sin wait_for) ejecuta el prólogo síncrono de transcribe() en el mismo tick
+        res_immediate = await mgr.transcribe(arr_immediate, take_buffer_ownership=True)
+        self.assertEqual(res_immediate.status, STTStatus.DROPPED_CANCELLED)
+        self.assertEqual(res_immediate.error, STTErrorCode.SHUTDOWN.value)
+        self.assertTrue(np.all(arr_immediate == 0.0))
+
+        await _until(lambda: mgr.state == "STOPPED" and lag_task.done(), timeout=2.0)
+        self.assertTrue(lag_task.done())
+        self.assertFalse(mgr.model_loaded)
+
+        res_ok = await asyncio.wait_for(
+            mgr.transcribe(np.full(160, 0.2, dtype=np.float32), take_buffer_ownership=True),
+            timeout=2.0,
+        )
+        self.assertEqual(res_ok.status, STTStatus.OK)
+        self.assertEqual(res_ok.text, "ok_after_early_cancel")
+        await mgr.shutdown(timeout=5.0)
+
+    async def test_r3_shutdown_cancelled_during_load_and_inference(self):
+        for phase in ("load", "inference"):
+            with self.subTest(phase=phase):
+                entered = threading.Event()
+                release = threading.Event()
+                transcribe_calls = 0
+                seen_minmax: list[tuple[float, float]] = []
+
+                class PhasedFW:
+                    def __init__(self, *_a, **_k):
+                        if phase == "load":
+                            entered.set()
+                            release.wait(timeout=3.0)
+                        self.model = types.SimpleNamespace(compute_type="int8")
+
+                    def transcribe(self, audio_input, **kwargs):
+                        nonlocal transcribe_calls
+                        transcribe_calls += 1
+                        if phase == "inference":
+                            entered.set()
+                            release.wait(timeout=3.0)
+                            seen_minmax.append((float(np.min(audio_input)), float(np.max(audio_input))))
+                        return iter([_FakeSeg("ok_restart", -0.1)]), _FakeInfo("es", 0.95)
+
+                backend = _TrackedFW(STTBackendConfig(backend="faster_whisper"), model_factory=PhasedFW)
+                mgr = STTQueueManager(backend=backend)
+                loop = asyncio.get_running_loop()
+                mgr.start(loop)
+                arr = np.full(160, 0.5, dtype=np.float32)
+                try:
+                    consumer = asyncio.create_task(mgr.transcribe(arr, take_buffer_ownership=True))
+                    await asyncio.to_thread(entered.wait, 2.0)
+
+                    sd_task = asyncio.create_task(mgr.shutdown(timeout=5.0))
+                    await asyncio.sleep(0.02)
+                    sd_task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await sd_task
+
+                    self.assertEqual(mgr.state, "SHUTDOWN_PENDING")
+                    self.assertEqual(backend.unload_calls, 0)
+                    if phase == "inference":
+                        self.assertTrue(np.all(arr == 0.5))
+
+                    release.set()
+                    await _until(lambda: mgr.state == "STOPPED", timeout=2.0)
+                    res_c = await asyncio.wait_for(consumer, timeout=2.0)
+                    self.assertEqual(res_c.status, STTStatus.DROPPED_CANCELLED)
+                    self.assertFalse(mgr.model_loaded)
+                    self.assertEqual(backend.unload_calls, 1)
+                    self.assertIsNone(mgr._worker_task)
+                    self.assertIsNone(mgr._lag_task)
+                    self.assertTrue(np.all(arr == 0.0))
+                    if phase == "load":
+                        self.assertEqual(transcribe_calls, 0)
+                    else:
+                        self.assertEqual(seen_minmax, [(0.5, 0.5)])
+
+                    mgr.start(loop)
+                    await mgr.shutdown(timeout=5.0)
+                    self.assertEqual(mgr.state, "STOPPED")
+                finally:
+                    release.set()
+                    await mgr.shutdown(timeout=5.0)
+
+    async def test_r3_concurrent_and_idempotent_shutdowns(self):
+        entered = threading.Event()
+        release = threading.Event()
+        block_next = True
+
+        class BlockingThenOkFW:
+            def __init__(self, *_a, **_k):
+                self.model = types.SimpleNamespace(compute_type="int8")
+
+            def transcribe(self, audio_input, **kwargs):
+                if block_next:
+                    entered.set()
+                    release.wait(timeout=3.0)
+                return iter([_FakeSeg("despues_reinicio", -0.1)]), _FakeInfo("es", 0.95)
+
+        backend = _TrackedFW(STTBackendConfig(backend="faster_whisper"), model_factory=BlockingThenOkFW)
+        mgr = STTQueueManager(max_queue_size=4, backend=backend)
+        loop = asyncio.get_running_loop()
+        mgr.start(loop)
+        arr_active = np.full(160, 0.5, dtype=np.float32)
+        arr_pending = np.full(160, 0.6, dtype=np.float32)
+        try:
+            c_active = asyncio.create_task(mgr.transcribe(arr_active, take_buffer_ownership=True))
+            await asyncio.to_thread(entered.wait, 2.0)
+            c_pending = asyncio.create_task(mgr.transcribe(arr_pending, take_buffer_ownership=True))
+            await _until(lambda: mgr._queue is not None and mgr._queue.qsize() == 1, timeout=1.0)
+
+            sd1 = asyncio.create_task(mgr.shutdown(timeout=5.0))
+            sd2 = asyncio.create_task(mgr.shutdown(timeout=5.0))
+            sd3 = asyncio.create_task(mgr.shutdown(timeout=5.0))
+            await asyncio.sleep(0.02)
+            self.assertEqual(backend.unload_calls, 0)
+            self.assertTrue(np.all(arr_active == 0.5))
+
+            release.set()
+            r_sd1, r_sd2, r_sd3 = await asyncio.gather(sd1, sd2, sd3)
+            for r_sd in (r_sd1, r_sd2, r_sd3):
+                self.assertTrue(r_sd.completed)
+                self.assertFalse(r_sd.pending_inference)
+                self.assertEqual(r_sd.state, "STOPPED")
+
+            r_active, r_pending = await asyncio.gather(c_active, c_pending)
+            self.assertEqual(r_active.status, STTStatus.DROPPED_CANCELLED)
+            self.assertEqual(r_pending.status, STTStatus.DROPPED_CANCELLED)
+            self.assertTrue(np.all(arr_active == 0.0))
+            self.assertTrue(np.all(arr_pending == 0.0))
+            self.assertEqual(backend.unload_calls, 1)
+
+            r_sd4 = await mgr.shutdown(timeout=5.0)
+            self.assertTrue(r_sd4.completed)
+            self.assertEqual(r_sd4.state, "STOPPED")
+            self.assertEqual(backend.unload_calls, 1)
+
+            block_next = False
+            mgr.start(loop)
+            res_ok = await mgr.transcribe(np.full(160, 0.2, dtype=np.float32))
+            self.assertEqual(res_ok.status, STTStatus.OK)
+            self.assertEqual(res_ok.text, "despues_reinicio")
+            await mgr.shutdown(timeout=5.0)
+        finally:
+            release.set()
+            await mgr.shutdown(timeout=5.0)
+
+    async def test_r3_sentinel_in_openai_client_init_and_pytorch_threads_config(self):
+        sentinel_openai = "TOKEN_CENTINELA_OPENAI_P0_12"
+        sentinel_torch = "TORCH_CENTINELA_P0_12"
+        captured: list[str] = []
+
+        class _CapHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                try:
+                    captured.append(self.format(record))
+                except Exception:
+                    captured.append(str(record.getMessage()))
+
+        handler = _CapHandler(level=logging.DEBUG)
+        root_lg = logging.getLogger()
+        mb_lg = logging.getLogger("musicbot")
+        prev_root = root_lg.level
+        prev_mb = mb_lg.level
+        root_lg.setLevel(logging.DEBUG)
+        mb_lg.setLevel(logging.DEBUG)
+        root_lg.addHandler(handler)
+        mb_lg.addHandler(handler)
+
+        def _fake_async_openai(**_kwargs):
+            raise RuntimeError(sentinel_openai)
+
+        def _fake_set_num_threads(_n):
+            raise RuntimeError(sentinel_torch)
+
+        fake_openai = types.SimpleNamespace(AsyncOpenAI=_fake_async_openai)
+        fake_torch = types.SimpleNamespace(set_num_threads=_fake_set_num_threads)
+        prev_client = voice_processor._openai_client
+        voice_processor._openai_client = None
+        try:
+            with patch.dict(sys.modules, {"openai": fake_openai, "torch": fake_torch}), patch.object(
+                config, "OPENAI_API_KEY", "fake-api-key-init-only"
+            ):
+                client = voice_processor._load_openai_client()
+                self.assertIsNone(client)
+                backend = OpenAIWhisperBackend(STTBackendConfig(backend="openai_whisper"))
+                backend._configure_torch_threads_once()
+        finally:
+            voice_processor._openai_client = prev_client
+            root_lg.removeHandler(handler)
+            mb_lg.removeHandler(handler)
+            root_lg.setLevel(prev_root)
+            mb_lg.setLevel(prev_mb)
+
+        joined = "\n".join(captured)
+        self.assertNotIn(sentinel_openai, joined)
+        self.assertNotIn(sentinel_torch, joined)
+        self.assertIn("RuntimeError", joined)
+
+
