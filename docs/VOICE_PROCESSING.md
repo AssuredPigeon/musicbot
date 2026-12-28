@@ -25,7 +25,7 @@ Discord enforces **DAVE (Discord Audio & Video End-to-End Encryption)** on voice
 
 - **Resampling (`utils/audio_utils.py`):** Overflow-safe `int16` stereo → mono `float32` conversion and antialiased polyphase resampling via `scipy.signal.resample_poly` (`48 kHz → 16 kHz`).
 - **Segmentation (`utils/audio_segmentation.py`):** `AudioSegmenter` tracks VAD onset frames, pre-roll buffer, trailing silence, maximum utterance length, and DTX gaps consistently across voice commands and translation.
-- **Memory & wiping:** Voice command capture runs in RAM without writing temp WAVs during local STT. `zero_bytearray()` and `zero_numpy_array()` perform best-effort `0x00` wiping of application-owned mutable buffers.
+- **Memory & wiping:** Voice command capture runs in RAM without writing temp WAVs during **local STT** (`WHISPER_USE_API=false`). Explicit `WHISPER_USE_API=true` creates a temporary WAV file that is removed in a `finally` block. `zero_bytearray()` and `zero_numpy_array()` perform best-effort `0x00` wiping of application-owned mutable buffers.
 
 ---
 
@@ -55,13 +55,14 @@ Discord enforces **DAVE (Discord Audio & Video End-to-End Encryption)** on voice
 
 ## Voice Command Parsing (`modules/intent_processor.py`)
 
-- Unicode normalization (`normalize_spanish_text()`) removes accents while strictly preserving `ñ`.
-- Supports digits and spoken Spanish numbers (`0`–`100`) via `parse_spanish_number()`.
-- Evaluates control intents (`volume`, `pause`, `resume`, `skip`, `stop`, `queue`, `help`) before `play_song` to avoid misclassifying commands like `"pon el volumen a 50"`.
-- Accepts optional leading/trailing courtesy phrases (e.g. `"por favor"`, `"oye"`, `"sewy"`).
-- Applies negation guards at utterance start while preserving embedded negations inside song titles (`"pon la de no me dejes"`, `"reproduce No Woman No Cry"`).
-- Preserves accents, `ñ`, hyphens, and apostrophes in song/artist entities.
-- Drops the legacy permissive keyword fallback so conversational phrases do not trigger unintended `play_song` actions.
+- NFC-first Unicode normalization (`normalize_spanish_text()`) removes accents while strictly preserving `ñ`/`Ñ` in both NFC and NFD inputs.
+- Supports digits and spoken Spanish numbers (`0`–`100`) via `parse_spanish_number()`, rejecting negatives, decimals, and values above `100` without falling through to `play_song` or clamping invalid inputs to max volume. Both `VoiceCommandHandler` and `MusicPlayer._process_basic_voice_command()` enforce matching `0`–`100` integer bounds defensively.
+- Evaluates control intents (`volume`, `pause`, `resume`, `skip`, `stop`, `queue`, `help`) before `play_song` and requires explicit queue context for interrogative queue queries (`"¿Qué hay en la cola?"`).
+- Restricts `toca`/`tocar` to explicit musical markers (`"toca la canción ..."`) to avoid non-musical colloquial meanings.
+- Strips optional leading/trailing courtesy phrases coherently before validating empty/negative targets and before extracting song titles.
+- Applies initial negation guards and conservative trailing cancellation guards (`"mejor no"`, `"olvídalo"`, `"déjalo así"`, `"y no reproduzcas nada"`) while preserving embedded negations inside song titles (`"pon la de no me dejes"`, `"reproduce No Woman No Cry"`, `"pon No me olvides"`).
+- Preserves titles and artist names verbatim (including leading `"De"`, parentheses, hyphens, apostrophes, accents, and `ñ`).
+- **Known rule-based limitation:** Colloquial phrases using bare `"pon"` (such as `"pon atención"` or `"pon la mesa"`) remain an inherent ambiguity of a lightweight public regex parser and are intentionally not enumerated as ad-hoc exceptions.
 - Sanitizes internal error logs to exception class names only.
 
 ---

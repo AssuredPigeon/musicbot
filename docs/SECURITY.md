@@ -11,7 +11,7 @@ Sewy handles live microphone audio, speech transcripts, internal HTTP requests, 
 ## 2. Authorized, Bounded & Consent-Scoped Audio Capture
 - **`DiscordAudioSink`** (`modules/voice_receiver.py`) only buffers PCM packets for explicitly authorized `user_id`s. An empty `allowed_users` set captures **no one**.
 - **`TranslatorAudioSink`** (`translator/audio_sink.py`) tracks `active_users` (never widened to `None`), propagates per-user monotonic `consent_gen` end-to-end through `_tts_player_loop()`, and enforces aggregate per-user byte budgets covering active, pending, queued, and in-flight `ndarray.nbytes`.
-- Voice command capture processes audio in RAM without writing temporary WAV files during local STT.
+- Voice command capture processes audio in RAM without writing temporary WAV files during **local STT** (`WHISPER_USE_API=false`). Explicit `WHISPER_USE_API=true` writes a temporary WAV file that is removed in a `finally` block.
 
 ## 3. Best-Effort `0x00` Wiping & Thread-Safe Buffer Ownership
 - `zero_bytearray()` and `zero_numpy_array()` overwrite application-owned mutable audio buffers with `0x00` on revoke, cancel, error, drain, and completion paths.
