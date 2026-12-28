@@ -560,20 +560,33 @@ class TranslatorSession:
 
     def add_user(self, user_id: int, *, text_channel_id: int | None = None):
         is_new_authorization = user_id not in self._active_users
-        if is_new_authorization:
-            new_gen = self._user_consent_gen.get(user_id, 0) + 1
+        cur_gen = self._user_consent_gen.get(user_id, 0)
+        cur_ch = self._user_text_channels.get((user_id, cur_gen))
+        destination_changed = (
+            (not is_new_authorization)
+            and (text_channel_id is not None)
+            and (cur_ch != text_channel_id)
+        )
+        if is_new_authorization or destination_changed:
+            new_gen = cur_gen + 1
             if self.sink is not None:
                 new_gen = max(new_gen, self.sink.get_user_generation(user_id) + 1)
             self._user_consent_gen[user_id] = new_gen
+            if destination_changed:
+                for k in [
+                    k for k in self._user_text_channels.keys() if k[0] == user_id and k[1] < new_gen
+                ]:
+                    self._user_text_channels.pop(k, None)
+                self._stop_active_tts_if_matches(user_id=user_id, max_gen_exclusive=new_gen)
+                self._wipe_pending_speech(user_id, max_gen_exclusive=new_gen)
+                self._cancel_user_workers(user_id, max_gen_exclusive=new_gen)
+            bound_ch = text_channel_id if text_channel_id is not None else (
+                self._text_channel_id if is_new_authorization else None
+            )
+            if bound_ch is not None:
+                self._user_text_channels[(user_id, new_gen)] = bound_ch
         else:
-            new_gen = self._user_consent_gen.get(user_id, 0)
-        for k in [k for k in self._user_text_channels.keys() if k[0] == user_id and k[1] < new_gen]:
-            self._user_text_channels.pop(k, None)
-        bound_ch = text_channel_id if text_channel_id is not None else (
-            self._text_channel_id if is_new_authorization else None
-        )
-        if bound_ch is not None:
-            self._user_text_channels[(user_id, new_gen)] = bound_ch
+            new_gen = cur_gen
         self._active_users.add(user_id)
         if self.sink:
             self.sink.sync_user_generation(user_id, new_gen)
@@ -982,6 +995,71 @@ class TranslatorSession:
 
     # ── Reproduccion de TTS en cola con prioridad musical ────
 
+    def _make_tts_after_callback(
+        self,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        playback: _ActiveTTSPlayback,
+    ):
+        """Fábrica aislada por reproducción para evitar captura tardía de variables del bucle (P0.14)."""
+        callback_lock = threading.Lock()
+        callback_state = {"called": False}
+
+        def _finish_in_loop(error: Exception | None) -> None:
+            if error:
+                logger.warning(
+                    "Error en stream TTS (code=tts_stream_error, guild=%s, user=%s, exc=%s).",
+                    self.guild_id,
+                    playback.user_id,
+                    type(error).__name__,
+                )
+            self._vsm.release_playback(
+                self.guild_id,
+                playback_token=playback.playback_token,
+                owner="tts",
+            )
+            if self._active_tts is playback:
+                self._active_tts = None
+            if not playback.done_event.is_set():
+                playback.done_event.set()
+
+        def _after(error: Exception | None) -> None:
+            # Ejecutado en hilo de audio de discord.py: PROHIBIDO mutar asyncio o state.
+            with callback_lock:
+                if callback_state["called"]:
+                    return
+                callback_state["called"] = True
+            if loop.is_closed():
+                self._record_dropped_after_on_closed_loop(
+                    self.guild_id,
+                    playback.job_token,
+                    playback.playback_token,
+                    reason="tts_loop_is_closed",
+                )
+                logger.warning(
+                    "Fail-closed TTS: event loop cerrado antes de after (guild=%s, pb_token=%s).",
+                    self.guild_id,
+                    playback.playback_token,
+                )
+                return
+            try:
+                loop.call_soon_threadsafe(_finish_in_loop, error)
+            except RuntimeError as exc:
+                self._record_dropped_after_on_closed_loop(
+                    self.guild_id,
+                    playback.job_token,
+                    playback.playback_token,
+                    reason=f"tts_runtime_error:{type(exc).__name__}",
+                )
+                logger.warning(
+                    "Fail-closed TTS: call_soon_threadsafe falló (code=tts_loop_callback_error, guild=%s, pb_token=%s, exc=%s).",
+                    self.guild_id,
+                    playback.playback_token,
+                    type(exc).__name__,
+                )
+
+        return _after
+
     async def _tts_player_loop(self):
         """
         Reproduce TTS reservando el canal en VoiceSessionManager y validando vigencia
@@ -1033,49 +1111,6 @@ class TranslatorSession:
                         done = asyncio.Event()
                         loop = asyncio.get_running_loop()
 
-                        def _finish_in_loop(error: Exception | None) -> None:
-                            if error:
-                                logger.warning(
-                                    "Error en stream TTS (code=tts_stream_error, guild=%s, user=%s, exc=%s).",
-                                    self.guild_id,
-                                    user_id,
-                                    type(error).__name__,
-                                )
-                            self._vsm.release_playback(self.guild_id, playback_token=pb_token)
-                            if not done.is_set():
-                                done.set()
-
-                        def _after(error: Exception | None) -> None:
-                            # Ejecutado en hilo de audio de discord.py: PROHIBIDO mutar asyncio o state.
-                            if loop.is_closed():
-                                self._record_dropped_after_on_closed_loop(
-                                    self.guild_id,
-                                    job_token,
-                                    pb_token,
-                                    reason="tts_loop_is_closed",
-                                )
-                                logger.warning(
-                                    "Fail-closed TTS: event loop cerrado antes de after (guild=%s, pb_token=%s).",
-                                    self.guild_id,
-                                    pb_token,
-                                )
-                                return
-                            try:
-                                loop.call_soon_threadsafe(_finish_in_loop, error)
-                            except RuntimeError as exc:
-                                self._record_dropped_after_on_closed_loop(
-                                    self.guild_id,
-                                    job_token,
-                                    pb_token,
-                                    reason=f"tts_runtime_error:{type(exc).__name__}",
-                                )
-                                logger.warning(
-                                    "Fail-closed TTS: call_soon_threadsafe falló (code=tts_loop_callback_error, guild=%s, pb_token=%s, exc=%s).",
-                                    self.guild_id,
-                                    pb_token,
-                                    type(exc).__name__,
-                                )
-
                         active_tts = _ActiveTTSPlayback(
                             user_id=user_id,
                             job_token=job_token,
@@ -1084,8 +1119,12 @@ class TranslatorSession:
                             voice_client=vc_selected,
                             done_event=done,
                         )
+                        after_cb = self._make_tts_after_callback(
+                            loop=loop,
+                            playback=active_tts,
+                        )
                         self._active_tts = active_tts
-                        vc_selected.play(source, after=_after)
+                        vc_selected.play(source, after=after_cb)
                         await done.wait()
                     finally:
                         if active_tts is not None and self._active_tts is active_tts:
@@ -1105,7 +1144,11 @@ class TranslatorSession:
                 finally:
                     if pb_token is not None:
                         try:
-                            self._vsm.release_playback(self.guild_id, playback_token=pb_token)
+                            self._vsm.release_playback(
+                                self.guild_id,
+                                playback_token=pb_token,
+                                owner="tts",
+                            )
                         except Exception:
                             pass
                     self._unlink_silent(audio_path)
