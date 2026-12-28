@@ -12,6 +12,8 @@ Regresiones deterministas mediante eventos y barreras (sin sleeps frágiles):
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import logging
 import os
 import sys
@@ -28,7 +30,7 @@ import numpy as np
 import tests.test_block_0a_regression as base_reg  # noqa: F401
 
 from modules import bot_client, transcription_server
-from modules.music_player import MusicPlayer
+from modules.music_player import MusicOpToken, MusicPlayer
 from modules.voice_commands import VoiceCommandHandler
 from modules.voice_receiver import VoiceReceiver
 from translator import manager as tr_manager
@@ -1242,6 +1244,229 @@ class TestP016MusicSearchPrivacySanitization(unittest.IsolatedAsyncioTestCase):
         self.assertIn("yt_extract_failed", str(ctx_generic.exception))
         self.assertIn("cookies de YouTube", str(ctx_cookie.exception))
         self.assertIn("yt_extract_retry_error", joined_logs)
+
+    async def test_play_next_download_failure_sanitizes_logs_stdout_stderr_and_channel_message(self):
+        g = _FakeGuild(1)
+        ch = _FakeTextChannel(10, g)
+        ch.name = "music"
+        g.add_channel(ch)
+        vc_ch = _FakeVoiceChannel(100, g)
+        vc = _FakeVoiceClient(vc_ch)
+        bot = _FakeBot([g])
+        vsm = VoiceSessionManager()
+        vsm.voice_clients[g.id] = vc
+        mp = MusicPlayer(bot, session_manager=vsm)
+        mp.voice_clients[g.id] = vc
+
+        song = {
+            "url": "https://example.invalid/URL_CENTINELA",
+            "title": "Prueba",
+            "song_id": "s_p016_dl",
+            "artist": "Art",
+            "requester": 111,
+        }
+        mp.queues[g.id] = [song]
+
+        seen_opts: list[dict] = []
+
+        class _FailingDownloadYDL:
+            def __init__(self, opts):
+                seen_opts.append(dict(opts))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False):
+                assert download is True
+                ydl_logger = seen_opts[-1]["logger"]
+                ydl_logger.debug(f"DEBUG: {url}")
+                ydl_logger.warning(f"WARNING: {url}")
+                ydl_logger.error(f"ERROR: {url}")
+                raise RuntimeError(url)
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        capture, root, old_level = self._attach_capture()
+        try:
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf), patch(
+                "modules.music_player.yt_dlp.YoutubeDL", _FailingDownloadYDL
+            ):
+                await mp._play_next(g.id, max_retries=0)
+        finally:
+            root.removeHandler(capture)
+            root.setLevel(old_level)
+
+        self.assertEqual(len(seen_opts), 1)
+        self.assertTrue(seen_opts[0]["quiet"])
+        self.assertTrue(seen_opts[0]["no_warnings"])
+        self.assertTrue(seen_opts[0]["noprogress"])
+        self.assertTrue(callable(getattr(seen_opts[0]["logger"], "error", None)))
+
+        joined_logs = "\n".join(capture.messages)
+        stdout_text = out_buf.getvalue()
+        stderr_text = err_buf.getvalue()
+        sent_text = "\n".join(str(item.get("content") or "") for item in ch.sent)
+
+        self.assertIn("playback_error", joined_logs)
+        self.assertEqual(len(ch.sent), 1)
+        self.assertIn("playback_extract_failed", sent_text)
+        for forbidden in ("URL_CENTINELA", "example.invalid"):
+            self.assertNotIn(forbidden, joined_logs)
+            self.assertNotIn(forbidden, stdout_text)
+            self.assertNotIn(forbidden, stderr_text)
+            self.assertNotIn(forbidden, sent_text)
+        await vsm.aclose()
+
+    async def test_on_song_finished_in_loop_sanitizes_current_and_suppresses_obsolete_error_callbacks(self):
+        g = _FakeGuild(1)
+        ch = _FakeTextChannel(10, g)
+        ch.name = "music"
+        g.add_channel(ch)
+        vc_ch = _FakeVoiceChannel(100, g)
+        vc = _FakeVoiceClient(vc_ch)
+        bot = _FakeBot([g])
+        vsm = VoiceSessionManager()
+        vsm.voice_clients[g.id] = vc
+        mp = MusicPlayer(bot, session_manager=vsm)
+        mp.voice_clients[g.id] = vc
+
+        # Subcaso A: callback vigente con error centinela
+        pb_curr = vsm._issue_playback_token(g.id, "music", expected_vc=vc)
+        self.assertIsNotNone(pb_curr)
+        gen = mp._music_gen.get(g.id, 0)
+        op_curr = MusicOpToken(guild_id=g.id, gen=gen, song_token=101)
+        mp._active_op_tokens[g.id] = op_curr
+        mp._track_playback_tokens[g.id] = pb_curr
+        mp.is_playing[g.id] = True
+        mp._in_use_cache_files[(g.id, op_curr.song_token)] = mp._in_use_cache_files.get(
+            (g.id, op_curr.song_token), os.path.abspath(__file__)
+        )
+
+        out_a, err_a = io.StringIO(), io.StringIO()
+        cap_a, root, old_level = self._attach_capture()
+        try:
+            with contextlib.redirect_stdout(out_a), contextlib.redirect_stderr(err_a):
+                mp._on_song_finished_in_loop(
+                    RuntimeError("CALLBACK_CENTINELA_CURRENT"), g.id, op_curr, pb_curr
+                )
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+        finally:
+            root.removeHandler(cap_a)
+            root.setLevel(old_level)
+
+        logs_a = "\n".join(cap_a.messages)
+        sent_a = "\n".join(str(item.get("content") or "") for item in ch.sent)
+        self.assertIsNone(vsm.get_playback_owner(g.id))
+        self.assertNotIn((g.id, op_curr.song_token), mp._in_use_cache_files)
+        self.assertIn("playback_after_error", logs_a)
+        self.assertIn("current=True", logs_a)
+        self.assertEqual(len(ch.sent), 1)
+        self.assertIn("playback_after_error", sent_a)
+        for txt in (logs_a, out_a.getvalue(), err_a.getvalue(), sent_a):
+            self.assertNotIn("CALLBACK_CENTINELA_CURRENT", txt)
+
+        # Subcaso B: callback obsoleto con error centinela (no notifica, sí limpia pin propio y preserva token nuevo)
+        ch.sent.clear()
+        pb_new = vsm._issue_playback_token(g.id, "music", expected_vc=vc)
+        self.assertIsNotNone(pb_new)
+        op_old = MusicOpToken(guild_id=g.id, gen=gen, song_token=201)
+        op_new = MusicOpToken(guild_id=g.id, gen=gen, song_token=202)
+        mp._active_op_tokens[g.id] = op_new
+        mp._track_playback_tokens[g.id] = pb_new
+        mp.is_playing[g.id] = True
+        mp._in_use_cache_files[(g.id, op_old.song_token)] = os.path.abspath(__file__)
+
+        out_b, err_b = io.StringIO(), io.StringIO()
+        cap_b, root, old_level = self._attach_capture()
+        try:
+            with contextlib.redirect_stdout(out_b), contextlib.redirect_stderr(err_b):
+                mp._on_song_finished_in_loop(
+                    RuntimeError("CALLBACK_CENTINELA_STALE"), g.id, op_old, pb_curr
+                )
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+        finally:
+            root.removeHandler(cap_b)
+            root.setLevel(old_level)
+
+        logs_b = "\n".join(cap_b.messages)
+        self.assertEqual(vsm.get_playback_owner(g.id), "music")
+        self.assertEqual(vsm.get_playback_token(g.id), pb_new)
+        self.assertEqual(mp._active_op_tokens[g.id], op_new)
+        self.assertTrue(mp.is_playing[g.id])
+        self.assertNotIn((g.id, op_old.song_token), mp._in_use_cache_files)
+        self.assertIn("playback_after_error", logs_b)
+        self.assertIn("current=False", logs_b)
+        self.assertEqual(len(ch.sent), 0)
+        for txt in (logs_b, out_b.getvalue(), err_b.getvalue()):
+            self.assertNotIn("CALLBACK_CENTINELA_STALE", txt)
+        await vsm.aclose()
+
+    async def test_notify_error_failure_and_ytdlp_search_logger_suppress_sentinels(self):
+        g = _FakeGuild(1)
+        ch = _FakeTextChannel(10, g)
+        ch.name = "music"
+
+        async def _boom_send(*_args, **_kwargs):
+            raise RuntimeError("NOTIFY_CENTINELA_73")
+
+        ch.send_hook = _boom_send
+        g.add_channel(ch)
+        bot = _FakeBot([g])
+        mp = MusicPlayer(bot)
+
+        seen_opts: list[dict] = []
+
+        class _NoisyYDL:
+            def __init__(self, opts):
+                seen_opts.append(dict(opts))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, target, download=False):
+                ydl_logger = seen_opts[-1]["logger"]
+                ydl_logger.debug(f"debug {target}")
+                ydl_logger.warning(f"warn {target}")
+                ydl_logger.error(f"err {target}")
+                return None
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        capture, root, old_level = self._attach_capture()
+        try:
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                await mp._notify_error(g.id, "safe message")
+                with patch.object(youtube_utils.yt_dlp, "YoutubeDL", _NoisyYDL):
+                    self.assertIsNone(await youtube_utils.search_youtube("QUERY_CENTINELA_73"))
+                    self.assertIsNone(
+                        await youtube_utils.extract_youtube_info(
+                            "https://example.invalid/EXTRACT_CENTINELA_73"
+                        )
+                    )
+        finally:
+            root.removeHandler(capture)
+            root.setLevel(old_level)
+
+        self.assertEqual(len(seen_opts), 2)
+        for opts in seen_opts:
+            self.assertTrue(opts["quiet"])
+            self.assertTrue(opts["no_warnings"])
+            self.assertTrue(opts["noprogress"])
+            self.assertIsNotNone(opts.get("logger"))
+
+        joined_logs = "\n".join(capture.messages)
+        self.assertIn("playback_notify_error", joined_logs)
+        for forbidden in ("NOTIFY_CENTINELA_73", "QUERY_CENTINELA_73", "EXTRACT_CENTINELA_73"):
+            self.assertNotIn(forbidden, joined_logs)
+            self.assertNotIn(forbidden, out_buf.getvalue())
+            self.assertNotIn(forbidden, err_buf.getvalue())
 
 
 if __name__ == "__main__":
