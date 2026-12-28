@@ -100,8 +100,8 @@ _EMPTY_OR_NEGATIVE_TARGETS = {
 
 # Solo recorta delimitadores de oración al borde; preserva comillas, (), [], guiones y apóstrofos.
 _OUTER_SENTENCE_PUNCT_RE = re.compile(r"^[\s¡!¿?.,;:]+|[\s¡!¿?.,;:]+$")
-_EDGE_PUNCT_RE = re.compile(r'^[\s¡!¿?.,;:"]+|[\s¡!¿?.,;:"]+$')
-_NOISE_PUNCT_RE = re.compile(r'[¡!¿?.,;:"()\[\]{}]')
+_EDGE_PUNCT_RE = re.compile(r'^[\s¡!¿?.,;:"«»]+|[\s¡!¿?.,;:"«»]+$')
+_NOISE_PUNCT_RE = re.compile(r'[¡!¿?.,;:"«»()\[\]{}]')
 _SPACES_RE = re.compile(r"\s+")
 _DECIMAL_NUMBER_RE = re.compile(r"[.,]\d|\d[.,]")
 _COURTESY_PREFIX_RE = re.compile(
@@ -155,7 +155,7 @@ def parse_spanish_number(phrase: str) -> int | None:
     raw = unicodedata.normalize("NFC", phrase).strip()
     if not raw:
         return None
-    if "-" in raw or _DECIMAL_NUMBER_RE.search(raw):
+    if "-" in raw or raw.startswith((".", ",")) or _DECIMAL_NUMBER_RE.search(raw):
         return None
 
     norm = normalize_spanish_text(raw.replace("%", " "))
@@ -207,7 +207,7 @@ class IntentProcessor:
             r"(?:\s+el)?"
             r"\s+)?"
             r"volumen"
-            r"(?:(?:\s*[:,;]?\s*(?:a|al|en)\s+|\s*[:,;]\s*|\s+)(.+))?$"
+            r"(?:(?:\s*[:,;]?\s*(?:a|al|en)\s+|\s*[:;]\s*|,\s+|\s+|(?=[.,]))(.+))?$"
         )
 
         # Controles distintos de volume (evaluados sobre texto normalizado con ñ preservada)
@@ -282,7 +282,7 @@ class IntentProcessor:
             r"(?:toca|tocar)\s+(?:la\s+canci[oó]n(?:\s+de)?|m[uú]sica(?:\s+de)?)|"
             r"(?:quiero|me\s+gustar[ií]a|podr[ií]as?|puedes)\s+"
             r"(?:escuchar|o[ií]r|poner|reproducir)(?:\s+la\s+canci[oó]n(?:\s+de)?)?)"
-            r'\s+(?:"([^"]+)"|«([^»]+)»)$',
+            r'\s+(?:"([^"]*)"|«([^»]*)»)$',
             re.IGNORECASE,
         )
 
@@ -295,7 +295,7 @@ class IntentProcessor:
                 re.IGNORECASE,
             ),
             re.compile(
-                r"^(?:toca|tocar)\s+(?:la\s+canci[oó]n(?:\s+de)?|m[uú]sica(?:\s+de)?)\s+(.+)$",
+                r"^(?:toca|tocar)\s+(?:la\s+canci[oó]n|m[uú]sica(?:\s+de)?)\s+(.+)$",
                 re.IGNORECASE,
             ),
             re.compile(
@@ -364,7 +364,7 @@ class IntentProcessor:
             if quoted_match:
                 quoted_raw = quoted_match.group(1) if quoted_match.group(1) is not None else quoted_match.group(2)
                 song_raw = quoted_raw.strip()
-                if not song_raw:
+                if not song_raw or not normalize_spanish_text(song_raw):
                     return {"intent": "unknown", "entities": []}
                 return {
                     "intent": "play_song",
