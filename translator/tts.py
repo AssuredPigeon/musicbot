@@ -69,7 +69,7 @@ async def synthesize(text: str, voice: str) -> str | None:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-        logger.error("Error en edge-tts: %s", e)
+        logger.error("Error en edge-tts (code=tts_synthesis_error, exc=%s).", type(e).__name__)
         return None
 
 
@@ -90,5 +90,5 @@ async def list_voices_for_lang(lang_code: str) -> list[dict]:
         ]
         return filtered
     except Exception as e:
-        logger.error(f"Error listando voces de edge-tts: {e}")
+        logger.error("Error listando voces de edge-tts (code=tts_list_voices_error, exc=%s).", type(e).__name__)
         return []

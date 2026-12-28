@@ -1002,7 +1002,12 @@ class TranslatorSession:
 
                         def _finish_in_loop(error: Exception | None) -> None:
                             if error:
-                                logger.warning(f"[{user_id}] Error en stream TTS: {error}")
+                                logger.warning(
+                                    "Error en stream TTS (code=tts_stream_error, guild=%s, user=%s, exc=%s).",
+                                    self.guild_id,
+                                    user_id,
+                                    type(error).__name__,
+                                )
                             self._vsm.release_playback(self.guild_id, playback_token=pb_token)
                             if not done.is_set():
                                 done.set()
@@ -1029,13 +1034,13 @@ class TranslatorSession:
                                     self.guild_id,
                                     job_token,
                                     pb_token,
-                                    reason=f"tts_runtime_error:{exc}",
+                                    reason=f"tts_runtime_error:{type(exc).__name__}",
                                 )
                                 logger.warning(
-                                    "Fail-closed TTS: call_soon_threadsafe falló (guild=%s, pb_token=%s): %s",
+                                    "Fail-closed TTS: call_soon_threadsafe falló (code=tts_loop_callback_error, guild=%s, pb_token=%s, exc=%s).",
                                     self.guild_id,
                                     pb_token,
-                                    exc,
+                                    type(exc).__name__,
                                 )
 
                         active_tts = _ActiveTTSPlayback(
@@ -1059,7 +1064,10 @@ class TranslatorSession:
                                     cleanup_fn()
                                 except Exception as cleanup_exc:
                                     logger.warning(
-                                        f"[{user_id}] Error en cleanup() de fuente TTS: {cleanup_exc}"
+                                        "Error en cleanup() de fuente TTS (code=tts_cleanup_error, guild=%s, user=%s, exc=%s).",
+                                        self.guild_id,
+                                        user_id,
+                                        type(cleanup_exc).__name__,
                                     )
                 finally:
                     if pb_token is not None:
@@ -1073,7 +1081,11 @@ class TranslatorSession:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"Error en TTS player loop: {e}")
+                logger.error(
+                    "Error en TTS player loop (code=tts_loop_error, guild=%s, exc=%s).",
+                    self.guild_id,
+                    type(e).__name__,
+                )
 
     async def _send_to_text_channel(
         self,
@@ -1133,7 +1145,12 @@ class TranslatorSession:
             embed.set_footer(text=footer)
             await channel.send(embed=embed)
         except Exception as e:
-            logger.warning(f"No se pudo enviar embed de traduccion: {e}")
+            logger.warning(
+                "No se pudo enviar embed de traduccion (code=translation_delivery_error, guild=%s, user=%s, exc=%s).",
+                self.guild_id,
+                user_id,
+                type(e).__name__,
+            )
 
 
 # ──────────────────────────────────────────────────────────────

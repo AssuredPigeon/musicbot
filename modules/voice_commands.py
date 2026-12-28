@@ -108,5 +108,11 @@ class VoiceCommandHandler:
                 return f"⚠️ Comando '{intent}' no implementado aún."
 
         except Exception as e:
-            logger.error(f"Error manejando comando de voz: {e}", exc_info=True)
+            logger.error(
+                "Error manejando comando de voz (code=voice_command_error, guild=%s, user=%s, intent=%s, exc=%s).",
+                guild_id,
+                user_id,
+                intent,
+                type(e).__name__,
+            )
             return "❌ Ocurrió un error procesando tu comando de voz."

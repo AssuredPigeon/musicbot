@@ -1734,7 +1734,12 @@ async def handle_voice_command(user_id, transcription, intent, entities, guild_i
         # Implementar más intenciones aquí
             
     except Exception as e:
-        log_exception("Error al procesar comando de voz", e)
+        logger.error(
+            "Error al procesar comando de voz (code=bot_voice_command_error, guild=%s, user=%s, exc=%s).",
+            guild_id,
+            user_id,
+            type(e).__name__,
+        )
 
 # Registrar instancia única de handler en el reproductor de música
 voice_command_handler = VoiceCommandHandler(bot, music_player)

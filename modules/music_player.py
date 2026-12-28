@@ -1825,7 +1825,12 @@ class MusicPlayer:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            log_exception(f"Error en loop de captura de voz para {user_id}", e)
+            logger.error(
+                "Error en loop de captura de voz (code=voice_loop_error, guild=%s, user=%s, exc=%s).",
+                guild_id,
+                user_id,
+                type(e).__name__,
+            )
             if _still_owner():
                 await self._notify_user(
                     guild_id,
@@ -1891,7 +1896,13 @@ class MusicPlayer:
             if response:
                 await self._notify_user(guild_id, user_id, response)
         except Exception as e:
-            log_exception(f"Error procesando comando de voz básico: {intent}", e)
+            logger.error(
+                "Error procesando comando de voz básico (code=voice_basic_command_error, guild=%s, user=%s, intent=%s, exc=%s).",
+                guild_id,
+                user_id,
+                intent,
+                type(e).__name__,
+            )
 
     def set_voice_text_channel(self, guild_id: int, channel_id: int) -> None:
         self._voice_text_channels[guild_id] = channel_id
@@ -1915,4 +1926,9 @@ class MusicPlayer:
                         await channel.send(f"<@{user_id}> {message}")
                         return
         except Exception as e:
-            log_exception(f"Error notificando al usuario {user_id}", e)
+            logger.error(
+                "Error notificando al usuario (code=voice_notify_error, guild=%s, user=%s, exc=%s).",
+                guild_id,
+                user_id,
+                type(e).__name__,
+            )

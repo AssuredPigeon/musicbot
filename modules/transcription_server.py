@@ -268,8 +268,11 @@ def handle_transcription():
                 "payload_hash": payload_hash,
             }
         return jsonify(payload), 504
-    except Exception:
-        logger.exception("Error procesando petición en /transcription")
+    except Exception as e:
+        logger.error(
+            "Error procesando petición en /transcription (code=transcription_http_error, exc=%s).",
+            type(e).__name__,
+        )
         with _ledger_lock:
             _request_ledger.pop(req_id, None)
         return jsonify({"error": "Error interno procesando transcripción."}), 500

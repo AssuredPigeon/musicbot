@@ -73,7 +73,7 @@ async def translate_text(
     try:
         translated = await asyncio.get_event_loop().run_in_executor(_executor, _translate)
     except Exception as e:
-        logger.error(f"Error en GoogleTranslator: {e}")
+        logger.error("Error en GoogleTranslator (code=translation_provider_error, exc=%s).", type(e).__name__)
         translated = text  # Fallback: devolver original
 
     # 3. Aplicar glosario POST-traduccion (forzar terminos en idioma destino)
