@@ -24,7 +24,11 @@ from translator.database import (
 )
 from translator.profile import build_whisper_prompt, get_voice_for_lang
 from utils.audio_segmentation import TRANSLATOR_ENDPOINTING_CONFIG
-from utils.audio_utils import zero_bytearray, zero_numpy_array
+from utils.audio_utils import (
+    run_dsp_with_buffer_ownership,
+    zero_bytearray,
+    zero_numpy_array,
+)
 from utils.voice_session_manager import (
     SinkAcquisitionCancelledError,
     VoiceSessionManager,
@@ -74,6 +78,9 @@ class TranslatorSession:
         self._pending_speech: dict[tuple[int, int], collections.deque[bytearray]] = {}
         self._pending_speech_bytes: dict[tuple[int, int], int] = {}
         self._inflight_speech_bytes: dict[tuple[int, int], int] = {}
+        self._dsp_inflight_lock = threading.Lock()
+        self._dsp_inflight_seq: int = 0
+        self._dsp_inflight_ops: dict[int, tuple[tuple[int, int], int]] = {}
         self.max_pending_speech_per_user: int = max(1, int(max_pending_speech_per_user))
         self.max_pending_speech_bytes_per_user: int = max(1, int(max_pending_speech_bytes_per_user))
         self.dropped_pending_utterances: int = 0
@@ -550,9 +557,15 @@ class TranslatorSession:
             inflight_b = sum(
                 b for (uid, _g), b in self._inflight_speech_bytes.items() if uid == user_id
             )
+            with self._dsp_inflight_lock:
+                inflight_b += sum(
+                    b for (uid, _g), b in self._dsp_inflight_ops.values() if uid == user_id
+                )
         else:
             q_bytes = sum(self._pending_speech_bytes.values())
             inflight_b = sum(self._inflight_speech_bytes.values())
+            with self._dsp_inflight_lock:
+                inflight_b += sum(b for _k, b in self._dsp_inflight_ops.values())
 
         return {
             "sink_active_bytes": sink_active,
@@ -697,15 +710,31 @@ class TranslatorSession:
                     target_lang = settings.get("target_lang", "es")
                     save_history_enabled = bool(settings.get("save_history", 0))
 
-                    # 1. Preprocesamiento DSP fuera del event loop + STT en cola compartida
-                    audio_array = await asyncio.to_thread(stt.preprocess_audio, current_pcm)
-                    zero_bytearray(current_pcm)
+                    # 1. Preprocesamiento DSP con propiedad exclusiva de buffer y contabilidad thread-safe (P1.18)
+                    pcm_owned = current_pcm
                     current_pcm = None
+                    pcm_len = len(pcm_owned)
+                    with self._dsp_inflight_lock:
+                        self._dsp_inflight_seq += 1
+                        dsp_op_id = self._dsp_inflight_seq
+                        self._dsp_inflight_ops[dsp_op_id] = (wkey, pcm_len)
+                    self._inflight_speech_bytes.pop(wkey, None)
+
+                    def _release_dsp_op(op_id: int = dsp_op_id) -> None:
+                        with self._dsp_inflight_lock:
+                            self._dsp_inflight_ops.pop(op_id, None)
+
+                    audio_array = await run_dsp_with_buffer_ownership(
+                        pcm_owned,
+                        stt.preprocess_audio,
+                        on_release=_release_dsp_op,
+                    )
                     arr_bytes = self._array_nbytes(audio_array)
                     if arr_bytes > 0:
                         self._inflight_speech_bytes[wkey] = arr_bytes
                     else:
                         self._inflight_speech_bytes.pop(wkey, None)
+                    _release_dsp_op()
                     whisper_prompt = await build_whisper_prompt(user_id) if save_history_enabled else ""
                     if not self._is_current(user_id, job_token, effective_gen):
                         self._wipe_pending_speech(exact_key=wkey)

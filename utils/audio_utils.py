@@ -13,9 +13,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
-from typing import Any
+import threading
+from typing import Any, Callable
 
 import numpy as np
 from scipy.signal import resample_poly
@@ -62,6 +64,103 @@ def zero_numpy_array(arr: Any) -> None:
                 arr.fill(0)
         except Exception:
             pass
+
+
+async def run_dsp_with_buffer_ownership(
+    pcm_buffer: bytearray,
+    dsp_fn: Callable[[bytearray], np.ndarray],
+    *,
+    on_release: Callable[[], None] | None = None,
+) -> np.ndarray:
+    """
+    Ejecuta una función DSP en hilo secundario transfiriendo la propiedad exclusiva
+    del bytearray de entrada hasta que el hilo termine completamente (P1.18).
+
+    - Mientras el hilo DSP está ejecutándose, una cancelación en el event loop NO
+      sobrescribe `pcm_buffer` ni libera contabilidad (`on_release`).
+    - Cuando el hilo termina tras una cancelación, sobrescribe `pcm_buffer` con 0x00,
+      descarta y sobrescribe el resultado tardío (`np.ndarray`), y ejecuta `on_release`.
+    - Si la tarea nunca llegó a arrancar en el executor (`fut.cancel() is True`),
+      limpia y libera inmediatamente en el event loop.
+    """
+    state_lock = threading.Lock()
+    state: dict[str, Any] = {
+        "done": False,
+        "cancelled": False,
+        "released": False,
+        "result": None,
+    }
+
+    def _safe_release() -> None:
+        if on_release is None:
+            return
+        try:
+            on_release()
+        except Exception:
+            pass
+
+    def _worker() -> np.ndarray:
+        result_arr: np.ndarray | None = None
+        succeeded = False
+        try:
+            result_arr = dsp_fn(pcm_buffer)
+            succeeded = True
+            return result_arr
+        finally:
+            zero_bytearray(pcm_buffer)
+            should_release = False
+            was_cancelled = False
+            with state_lock:
+                state["done"] = True
+                was_cancelled = bool(state["cancelled"])
+                if not was_cancelled and succeeded:
+                    state["result"] = result_arr
+                elif not state["released"]:
+                    state["released"] = True
+                    should_release = True
+            if was_cancelled and result_arr is not None:
+                zero_numpy_array(result_arr)
+            if should_release:
+                _safe_release()
+
+    loop = asyncio.get_running_loop()
+    fut = loop.run_in_executor(None, _worker)
+    try:
+        arr = await asyncio.shield(fut)
+    except BaseException:
+        cancelled_before_start = fut.cancel()
+        if cancelled_before_start:
+            should_release_here = False
+            with state_lock:
+                state["cancelled"] = True
+                state["done"] = True
+                if not state["released"]:
+                    state["released"] = True
+                    should_release_here = True
+            zero_bytearray(pcm_buffer)
+            if should_release_here:
+                _safe_release()
+            raise
+
+        late_arr: np.ndarray | None = None
+        should_release_here = False
+        with state_lock:
+            state["cancelled"] = True
+            if state["done"]:
+                late_arr = state["result"]
+                state["result"] = None
+                if not state["released"]:
+                    state["released"] = True
+                    should_release_here = True
+        if late_arr is not None:
+            zero_numpy_array(late_arr)
+        if should_release_here:
+            _safe_release()
+        raise
+
+    with state_lock:
+        state["result"] = None
+    return arr
 
 
 def pcm_int16_to_mono_float32(

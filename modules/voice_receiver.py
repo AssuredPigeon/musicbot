@@ -31,6 +31,7 @@ from utils.audio_utils import (
     detect_voice_activity,
     pcm_48k_stereo_to_16k_mono_float32,
     resample_audio_float32,
+    run_dsp_with_buffer_ownership,
     save_audio_to_file,
     zero_bytearray,
     zero_numpy_array,
@@ -573,12 +574,18 @@ class VoiceReceiver:
             ):
                 return None
 
-            audio_16k = await asyncio.to_thread(
-                pcm_48k_stereo_to_16k_mono_float32,
-                utt.pcm_data,
-                orig_sr=self.sample_rate,
-                target_sr=self.whisper_sample_rate,
-                channels=self.DISCORD_CHANNELS,
+            # Transferir propiedad exclusiva del bytearray al hilo DSP (P1.18):
+            # utt.wipe() en finally jamás sobrescribirá un buffer aún leído en to_thread.
+            pcm_owned = utt.pcm_data
+            utt.pcm_data = bytearray()
+            audio_16k = await run_dsp_with_buffer_ownership(
+                pcm_owned,
+                lambda buf: pcm_48k_stereo_to_16k_mono_float32(
+                    buf,
+                    orig_sr=self.sample_rate,
+                    target_sr=self.whisper_sample_rate,
+                    channels=self.DISCORD_CHANNELS,
+                ),
             )
             if (
                 (is_cancelled_cb is not None and is_cancelled_cb())
@@ -628,12 +635,15 @@ class VoiceReceiver:
                     require_min_speech=False,
                 )
                 if candidate is not None and candidate.pcm_data:
-                    mono_probe = await asyncio.to_thread(
-                        pcm_48k_stereo_to_16k_mono_float32,
-                        candidate.pcm_data,
-                        orig_sr=self.sample_rate,
-                        target_sr=self.sample_rate,
-                        channels=self.DISCORD_CHANNELS,
+                    probe_buf = bytearray(candidate.pcm_data)
+                    mono_probe = await run_dsp_with_buffer_ownership(
+                        probe_buf,
+                        lambda buf: pcm_48k_stereo_to_16k_mono_float32(
+                            buf,
+                            orig_sr=self.sample_rate,
+                            target_sr=self.sample_rate,
+                            channels=self.DISCORD_CHANNELS,
+                        ),
                     )
                     try:
                         has_voice = await asyncio.to_thread(
@@ -667,12 +677,18 @@ class VoiceReceiver:
         audio_16k: np.ndarray | None = None
         audio_path: str | None = None
         try:
-            audio_16k = await asyncio.to_thread(
-                pcm_48k_stereo_to_16k_mono_float32,
-                utt.pcm_data,
-                orig_sr=self.sample_rate,
-                target_sr=self.whisper_sample_rate,
-                channels=self.DISCORD_CHANNELS,
+            # Transferir propiedad exclusiva del bytearray al hilo DSP (P1.18):
+            # utt.wipe() en finally jamás sobrescribirá un buffer aún leído en to_thread.
+            pcm_owned = utt.pcm_data
+            utt.pcm_data = bytearray()
+            audio_16k = await run_dsp_with_buffer_ownership(
+                pcm_owned,
+                lambda buf: pcm_48k_stereo_to_16k_mono_float32(
+                    buf,
+                    orig_sr=self.sample_rate,
+                    target_sr=self.whisper_sample_rate,
+                    channels=self.DISCORD_CHANNELS,
+                ),
             )
             if audio_16k.size == 0:
                 return None
