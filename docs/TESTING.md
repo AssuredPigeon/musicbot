@@ -1,6 +1,6 @@
 # Testing & Continuous Integration — Sewy (`0.2.0-beta.2` Candidate)
 
-Sewy enforces **`192` base automated tests** (`195` with optional real integrations) across **6 GitHub Actions jobs** (`.github/workflows/tests.yml`) on Python `3.10` and `3.11`.
+Sewy enforces **`195` base automated tests** (`198` with optional real integrations) across **6 GitHub Actions jobs** (`.github/workflows/tests.yml`) on Python `3.10` and `3.11`.
 
 ---
 
@@ -8,12 +8,12 @@ Sewy enforces **`192` base automated tests** (`195` with optional real integrati
 
 | Job | Python | Extra Dependencies | Guard / Minimum |
 |---|---|---|---|
-| `Regression Suite Base` | `3.10` | Real `aiosqlite`, `Flask`, `discord.py 2.7.1`, `davey 0.1.7`, `numpy`, `scipy` (NO `faster-whisper` or `voice_recv`) | `>= 192` tests, `0` skipped, confirms `faster_whisper` absent |
-| `Regression Suite Base` | `3.11` | Same as above | `>= 192` tests, `0` skipped, confirms `faster_whisper` absent |
-| `Voice Recv Real PR #65 Integration` | `3.10` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 195` tests, `0` skipped |
-| `Voice Recv Real PR #65 Integration` | `3.11` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 195` tests, `0` skipped |
-| `Faster-Whisper Optional Integration` | `3.10` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 195` tests, `0` skipped |
-| `Faster-Whisper Optional Integration` | `3.11` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 195` tests, `0` skipped |
+| `Regression Suite Base` | `3.10` | Real `aiosqlite`, `Flask`, `discord.py 2.7.1`, `davey 0.1.7`, `numpy`, `scipy` (NO `faster-whisper` or `voice_recv`) | `>= 195` tests, `0` skipped, confirms `faster_whisper` absent |
+| `Regression Suite Base` | `3.11` | Same as above | `>= 195` tests, `0` skipped, confirms `faster_whisper` absent |
+| `Voice Recv Real PR #65 Integration` | `3.10` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 198` tests, `0` skipped |
+| `Voice Recv Real PR #65 Integration` | `3.11` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 198` tests, `0` skipped |
+| `Faster-Whisper Optional Integration` | `3.10` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 198` tests, `0` skipped |
+| `Faster-Whisper Optional Integration` | `3.11` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 198` tests, `0` skipped |
 
 CI runs with `permissions: contents: read`, `fail-fast: false`, `timeout-minutes: 10`, and fails immediately if any required package falls back to a test double or any test is skipped.
 
@@ -30,7 +30,7 @@ CI runs with `permissions: contents: read`, `fail-fast: false`, `timeout-minutes
 | `tests/test_block_c_stt_backends.py` | Block C + `P2.1`: backend config/factory, optional dependency absence, single lazy load, generator consumption inside worker, post-`load()` revocation barrier, native-lifetime shutdown & `asyncio.run()`, idle/early worker cancel, cancelled/concurrent shutdown, overlapping restart generation isolation (`P2.1`), no external API fallback, end-to-end sentinel exception privacy, `STT_LOCAL_FILES_ONLY` fail-closed |
 | `tests/faster_whisper_real_integration_tests.py` | Optional real `faster-whisper` / `ctranslate2` import, `WhisperModel` signature compatibility, and CPU compute-type checks without downloading model weights (CI only) |
 | `tests/test_block_d_intent_spanish.py` | Block D: NFC/NFD normalization preserving `ñ`, structural volume precedence & 60-case consumer matrix (including leading decimals `.99`/`,5`/`.75` and `/transcription` checks), README examples, courtesy/negation/trailing cancellation guards, delimited title protection (`"..."`/`«...»`), incomplete structural target rejection, leading `"De"` preservation after `"la canción"`, `queue`/`toca` precision, consumer defensive bounds (`VoiceCommandHandler`, `MusicPlayer._process_basic_voice_command()`), sanitized error logging |
-| `tests/test_cross_block_stabilization.py` | Cross-block stabilization: per-user/generation text channel isolation (`P0.13`), individual active TTS clip revocation preserving other users and music (`P0.14`), canary exception sanitization across translation/TTS/delivery/voice/HTTP (`P0.15`), physical voice-channel membership revalidation and `on_voice_state_update` revocation (`P1.17`), exclusive DSP buffer ownership & thread-safe cancellation accounting (`P1.18`) |
+| `tests/test_cross_block_stabilization.py` | Cross-block stabilization: per-user/generation text channel isolation (`P0.13`), individual active TTS clip revocation preserving other users and music (`P0.14`), canary exception sanitization across translation/TTS/delivery/voice/HTTP (`P0.15`), music search query and provider exception sanitization across YouTube/Spotify/playback (`P0.16`), physical voice-channel membership revalidation and `on_voice_state_update` revocation (`P1.17`), exclusive DSP buffer ownership & thread-safe cancellation accounting (`P1.18`) |
 
 ---
 

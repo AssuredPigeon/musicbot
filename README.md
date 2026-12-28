@@ -2,12 +2,12 @@
 
 > **Status: `0.2.0-beta.2` Candidate (Development Release — Blocks A–D)**
 >
-> DAVE voice integration (`discord.py 2.7.1` + `davey 0.1.7` + fail-closed guard), DSP resampling & endpointing, configurable local STT backends (`openai_whisper` / optional `faster-whisper`), Spanish command normalization, cross-block stabilization (`P0.13`–`P0.15`, `P1.17`–`P1.18`), `192` base automated tests (`195` with optional integrations), and **6 GitHub Actions CI jobs** are complete on the development branch. **Live Discord + Oracle ARM64 validation is still pending** — do not treat this candidate as stable or production-validated yet.
+> DAVE voice integration (`discord.py 2.7.1` + `davey 0.1.7` + fail-closed guard), DSP resampling & endpointing, configurable local STT backends (`openai_whisper` / optional `faster-whisper`), Spanish command normalization, cross-block stabilization (`P0.13`–`P0.16`, `P1.17`–`P1.18`), `195` base automated tests (`198` with optional integrations), and **6 GitHub Actions CI jobs** are complete on the development branch. **Live Discord + Oracle ARM64 validation is still pending** — do not treat this candidate as stable or production-validated yet.
 
 [![Regression Tests (Gate 0A + Blocks A-D)](https://github.com/AssuredPigeon/musicbot/actions/workflows/tests.yml/badge.svg?branch=dev/voice-dave-integration)](https://github.com/AssuredPigeon/musicbot/actions/workflows/tests.yml)
 ![Status](https://img.shields.io/badge/status-0.2.0--beta.2%20candidate-orange)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11-blue)
-![Tests](https://img.shields.io/badge/base%20tests-192%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/base%20tests-195%20passing-brightgreen)
 
 **Sewy** is a modular Discord bot for music playback, hands-free voice command control (local Whisper / optional `faster-whisper`), and real-time speech-to-speech translation. Engineered with explicit async concurrency guarantees, single-instance serialized speech inference, privacy-by-default persistence, sanitized error handling, and automated CI regression testing.
 
@@ -20,7 +20,7 @@
 | [Architecture](docs/ARCHITECTURE.md) | Module layout, `VoiceSessionManager`, `STTQueueManager`, `STTBackend` abstraction, `AudioSegmenter`, and shutdown lifecycle |
 | [Voice Processing](docs/VOICE_PROCESSING.md) | DAVE (E2EE) status, `resample_poly` & endpointing/DTX, configurable local STT backends, Spanish `IntentProcessor`, and translation pipeline |
 | [Benchmarks](docs/BENCHMARKS.md) | Pre-refactor diagnostic baseline vs. preliminary offline ARM64 measurements (separate experimental conditions) |
-| [Testing & CI](docs/TESTING.md) | `192`/`195`-test regression matrix, 6-job GitHub Actions workflow, optional real-package checks, and offline vs. live boundary |
+| [Testing & CI](docs/TESTING.md) | `195`/`198`-test regression matrix, 6-job GitHub Actions workflow, optional real-package checks, and offline vs. live boundary |
 | [Security & Privacy](docs/SECURITY.md) | DAVE fail-closed guard, per-user consent generations, thread-safe `0x00` buffer ownership, sanitized errors, offline mode, and `/transcription` hardening |
 | [Roadmap](docs/ROADMAP.md) | Status of `0.2.0-beta.2` candidate and remaining consolidated review / live Discord + ARM64 validation steps |
 | [Changelog](CHANGELOG.md) | Release notes for `0.2.0-beta.2` (Candidate), `0.2.0-beta.1`, and `0.1.0` |
@@ -29,7 +29,7 @@
 
 ## Known Limitations (`0.2.0-beta.2` Candidate)
 
-- **Live Discord & Oracle ARM64 validation pending:** Automated tests (`192` base / `195` optional real-package suites across Python `3.10` and `3.11`) pass in CI, including real `discord.py 2.7.1`, `davey 0.1.7`, optional `discord-ext-voice-recv` PR #65, and optional `faster-whisper` API signature checks. End-to-end live Discord RTP/Opus playback, inbound DAVE voice commands, `edge-tts` delivery, and sustained multi-user sessions on Oracle ARM64 are **not yet validated for this candidate**.
+- **Live Discord & Oracle ARM64 validation pending:** Automated tests (`195` base / `198` optional real-package suites across Python `3.10` and `3.11`) pass in CI, including real `discord.py 2.7.1`, `davey 0.1.7`, optional `discord-ext-voice-recv` PR #65, and optional `faster-whisper` API signature checks. End-to-end live Discord RTP/Opus playback, inbound DAVE voice commands, `edge-tts` delivery, and sustained multi-user sessions on Oracle ARM64 are **not yet validated for this candidate**.
 - **Rule-based Spanish parser limitations:** Colloquial non-musical phrases starting with bare `"pon"` (such as `"pon atención"` or `"pon la mesa"`) remain a known ambiguity of the public regex command parser. Ambiguous unquoted song titles (such as titles matching cancellation phrases or distinguishing leading `"De"` from a preposition) cannot guarantee literal extraction without delimiters (`"..."` or `«...»`).
 - **Optional dependencies for voice receive and accelerated STT:** Core music playback runs with `requirements.txt` alone. Voice reception (`/listen` and `/translate`) requires the optional `requirements-voice-recv.txt`, and CTranslate2 INT8 STT requires the optional `requirements-faster-whisper.txt`.
 - **No automatic fallback to paid external APIs:** When `WHISPER_USE_API=false` (default), Sewy **never** falls back from a local STT backend to the OpenAI API. Missing optional backends fail closed locally.

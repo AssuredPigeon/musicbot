@@ -4,6 +4,7 @@ Regresiones deterministas mediante eventos y barreras (sin sleeps frágiles):
   - P0.13: Aislamiento de destino textual por (user_id, consent_gen) y revalidación pre-envío.
   - P0.14: Revocación individual del clip TTS activo preservando otros usuarios y música.
   - P0.15: Sanitización integral de excepciones (traducción, TTS, entrega, voz y /transcription).
+  - P0.16: Sanitización de consultas musicales y errores de proveedores externos (YouTube/Spotify/reproducción).
   - P1.17: Revalidación de pertenencia física al canal de voz y revocación en desconexión/movimiento.
   - P1.18: Propiedad exclusiva de buffers y contabilidad thread-safe en cancelación de DSP.
 """
@@ -34,6 +35,7 @@ from translator import manager as tr_manager
 from translator import translate as tr_translate
 from translator import tts as tr_tts
 from translator.manager import TranslatorSession
+from utils import spotify_utils, youtube_utils
 from utils.audio_segmentation import SegmentedUtterance
 from utils.voice_session_manager import VoiceSessionManager
 
@@ -1005,6 +1007,241 @@ class TestP118DSPBufferOwnershipOnCancel(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(nonzero_seen_inside, [960])
 
         await vsm.aclose()
+
+
+class _CaptureLogHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(self.format(record))
+
+
+class TestP016MusicSearchPrivacySanitization(unittest.IsolatedAsyncioTestCase):
+    def _attach_capture(self) -> tuple[_CaptureLogHandler, logging.Logger, int]:
+        root = logging.getLogger()
+        old_level = root.level
+        handler = _CaptureLogHandler()
+        handler.setFormatter(logging.Formatter("%(name)s:%(levelname)s:%(message)s"))
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        return handler, root, old_level
+
+    async def test_voice_play_song_youtube_timeout_never_leaks_query_in_logs_or_response(self):
+        sentinel_query = "centinela_busqueda_71"
+        g = _FakeGuild(1)
+        vc_ch = _FakeVoiceChannel(100, g)
+        vc = _FakeVoiceClient(vc_ch)
+        g.add_member(_FakeMember(111, g, vc_ch))
+        bot = _FakeBot([g])
+        mp = MusicPlayer(bot)
+        mp.voice_clients[g.id] = vc
+        mp.is_connected = lambda _gid: True  # type: ignore[method-assign]
+        handler_cmd = VoiceCommandHandler(bot, mp)
+
+        capture, root, old_level = self._attach_capture()
+        try:
+            async def _fake_wait_for(aw, **_kw):
+                if hasattr(aw, "cancel"):
+                    aw.cancel()
+                if hasattr(aw, "close"):
+                    aw.close()
+                raise asyncio.TimeoutError("centinela_timeout_detail_71")
+
+            class _QuietYDL:
+                def __init__(self, _opts):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def extract_info(self, *_args, **_kw):
+                    return None
+
+            with patch.object(youtube_utils.yt_dlp, "YoutubeDL", _QuietYDL), patch.object(
+                youtube_utils.asyncio, "wait_for", side_effect=_fake_wait_for
+            ), patch("modules.music_player.get_spotify_token", return_value=None):
+                resp = await handler_cmd.handle_voice_command(
+                    111,
+                    g.id,
+                    "play_song",
+                    [{"type": "song", "value": sentinel_query}],
+                    f"reproduce {sentinel_query}",
+                )
+        finally:
+            root.removeHandler(capture)
+            root.setLevel(old_level)
+
+        joined_logs = "\n".join(capture.messages)
+        self.assertIn("youtube_search_timeout", joined_logs)
+        self.assertNotIn(sentinel_query, joined_logs)
+        self.assertNotIn("centinela_timeout_detail_71", joined_logs)
+        self.assertNotIn(sentinel_query, resp)
+        self.assertNotIn("centinela_timeout_detail_71", resp)
+        self.assertIn("No pude encontrar resultados", resp)
+
+    async def test_voice_play_song_provider_exceptions_never_leak_query_or_error_in_logs_or_response(self):
+        sentinel_query = "centinela_busqueda_71"
+        sentinels = (
+            sentinel_query,
+            "centinela_error_71",
+            "centinela_spotify_err_71",
+            "centinela_play_err_71",
+            "centinela_token_err_71",
+            "centinela_url_err_71",
+        )
+        g = _FakeGuild(1)
+        vc_ch = _FakeVoiceChannel(100, g)
+        vc = _FakeVoiceClient(vc_ch)
+        g.add_member(_FakeMember(111, g, vc_ch))
+        bot = _FakeBot([g])
+        mp = MusicPlayer(bot)
+        mp.voice_clients[g.id] = vc
+        mp.is_connected = lambda _gid: True  # type: ignore[method-assign]
+        handler_cmd = VoiceCommandHandler(bot, mp)
+
+        capture, root, old_level = self._attach_capture()
+        responses: list[str] = []
+        try:
+            # Subcaso A: fallos internos de YouTube (yt_dlp) y Spotify
+            class _BrokenYDL:
+                def __init__(self, _opts):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def extract_info(self, *_args, **_kw):
+                    raise RuntimeError(f"centinela_error_71: upstream detail for {sentinel_query}")
+
+            with patch.object(youtube_utils.yt_dlp, "YoutubeDL", _BrokenYDL), patch(
+                "modules.music_player.get_spotify_token", return_value="fake-tok"
+            ), patch.object(
+                spotify_utils.requests,
+                "get",
+                side_effect=RuntimeError(f"centinela_spotify_err_71: {sentinel_query}"),
+            ):
+                responses.append(
+                    await handler_cmd.handle_voice_command(
+                        111,
+                        g.id,
+                        "play_song",
+                        [{"type": "song", "value": sentinel_query}],
+                        f"reproduce {sentinel_query}",
+                    )
+                )
+
+            # Subcaso B: excepción que alcanza directamente el except de MusicPlayer.play_song()
+            with patch(
+                "modules.music_player.search_youtube",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError(f"centinela_play_err_71: {sentinel_query}"),
+            ):
+                responses.append(
+                    await handler_cmd.handle_voice_command(
+                        111,
+                        g.id,
+                        "play_song",
+                        [{"type": "song", "value": sentinel_query}],
+                        f"reproduce {sentinel_query}",
+                    )
+                )
+
+            # Subcaso C: get_spotify_token y extract_youtube_info
+            spotify_utils._spotify_token = None
+            spotify_utils._token_expiry = 0
+            with patch.object(
+                spotify_utils.requests,
+                "post",
+                side_effect=RuntimeError("centinela_token_err_71"),
+            ):
+                self.assertIsNone(spotify_utils.get_spotify_token())
+
+            class _BrokenExtractYDL(_BrokenYDL):
+                def extract_info(self, *_args, **_kw):
+                    raise RuntimeError(f"centinela_url_err_71: {sentinel_query}")
+
+            with patch.object(youtube_utils.yt_dlp, "YoutubeDL", _BrokenExtractYDL):
+                self.assertIsNone(
+                    await youtube_utils.extract_youtube_info(f"https://yt/watch?v={sentinel_query}")
+                )
+        finally:
+            root.removeHandler(capture)
+            root.setLevel(old_level)
+
+        joined_logs = "\n".join(capture.messages)
+        joined_resps = "\n".join(responses)
+        self.assertIn("youtube_search_error", joined_logs)
+        self.assertIn("spotify_search_unexpected_error", joined_logs)
+        self.assertIn("play_song_error", joined_logs)
+        self.assertIn("spotify_token_unexpected_error", joined_logs)
+        self.assertIn("youtube_extract_error", joined_logs)
+        for s in sentinels:
+            self.assertNotIn(s, joined_logs)
+            self.assertNotIn(s, joined_resps)
+
+    async def test_try_extract_info_and_play_next_sanitize_external_exception_details(self):
+        g = _FakeGuild(1)
+        bot = _FakeBot([g])
+        mp = MusicPlayer(bot)
+        notified: list[str] = []
+
+        async def _fake_notify(_gid, msg):
+            notified.append(msg)
+
+        mp._notify_error = _fake_notify  # type: ignore[method-assign]
+
+        def _make_failing_ydl(err_msg: str):
+            class _FailYDL:
+                def __init__(self, _opts):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def extract_info(self, *_args, **_kw):
+                    raise RuntimeError(err_msg)
+
+            return _FailYDL
+
+        capture, root, old_level = self._attach_capture()
+        try:
+            with patch("modules.music_player.yt_dlp.YoutubeDL", _make_failing_ydl("centinela_ytdlp_err_71")), patch(
+                "modules.music_player.asyncio.sleep", new_callable=AsyncMock
+            ):
+                with self.assertRaises(Exception) as ctx_generic:
+                    await mp._try_extract_info("https://yt/watch?v=centinela_busqueda_71", retries=1)
+
+            with patch(
+                "modules.music_player.yt_dlp.YoutubeDL",
+                _make_failing_ydl("Sign in to confirm you're not a bot centinela_cookie_err_71"),
+            ), patch("modules.music_player.asyncio.sleep", new_callable=AsyncMock), patch(
+                "modules.music_player.is_cookie_error", return_value=True
+            ):
+                with self.assertRaises(Exception) as ctx_cookie:
+                    await mp._try_extract_info("https://yt/watch?v=centinela_busqueda_71", retries=1)
+        finally:
+            root.removeHandler(capture)
+            root.setLevel(old_level)
+
+        joined_logs = "\n".join(capture.messages)
+        for forbidden in ("centinela_ytdlp_err_71", "centinela_cookie_err_71", "centinela_busqueda_71"):
+            self.assertNotIn(forbidden, joined_logs)
+            self.assertNotIn(forbidden, str(ctx_generic.exception))
+            self.assertNotIn(forbidden, str(ctx_cookie.exception))
+        self.assertIn("yt_extract_failed", str(ctx_generic.exception))
+        self.assertIn("cookies de YouTube", str(ctx_cookie.exception))
+        self.assertIn("yt_extract_retry_error", joined_logs)
 
 
 if __name__ == "__main__":
