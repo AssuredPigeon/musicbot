@@ -58,7 +58,7 @@ def _load_openai_client():
         except ImportError:
             logger.error("openai no está instalado. Instálalo con: pip install openai")
         except Exception as e:
-            logger.error(f"No se pudo inicializar el cliente OpenAI: {e}")
+            logger.error("No se pudo inicializar el cliente OpenAI (%s).", type(e).__name__)
     return _openai_client
 
 

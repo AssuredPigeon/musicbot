@@ -350,7 +350,7 @@ class OpenAIWhisperBackend(STTBackend):
                 self.name,
             )
         except Exception as exc:
-            logger.debug("No se pudo configurar torch.set_num_threads: %s", exc)
+            logger.debug("No se pudo configurar torch.set_num_threads (%s).", type(exc).__name__)
         self._threads_configured = True
 
     def _resolve_openai_whisper_offline_path(self, whisper_module: Any) -> str:
