@@ -578,7 +578,7 @@ class MusicPlayer:
                         search_query = f"{spotify_result['name']} {spotify_result['artist']}"
                         search_result = await search_youtube(search_query)
             if not search_result:
-                return f"No pude encontrar resultados para: {query}"
+                return "❌ No pude encontrar resultados para esa búsqueda."
 
             song = {
                 "url": search_result["url"],
@@ -596,8 +596,14 @@ class MusicPlayer:
                 return f"▶️ Reproduciendo: **{song['title']}** - {song['artist']}"
             return f"🎵 Añadido a la cola: **{song['title']}** - {song['artist']}"
         except Exception as e:
-            log_exception(f"Error al reproducir canción: {query}", e)
-            return f"Ocurrió un error al intentar reproducir la canción: {str(e)}"
+            logger.error(
+                "Error al reproducir canción (code=play_song_error, guild=%s, user=%s, query_len=%d, exc=%s).",
+                guild_id,
+                user_id,
+                len(query or ""),
+                type(e).__name__,
+            )
+            return "❌ Ocurrió un error al intentar reproducir la canción."
 
     async def _try_extract_info(self, url: str, retries: int = 3) -> dict[str, Any]:
         exceptions = []
@@ -612,7 +618,12 @@ class MusicPlayer:
                 dl_tok = stt_queue_manager.begin_download()
                 try:
                     with yt_dlp.YoutubeDL(options) as ydl:
-                        logger.info(f"Intento {i+1}/{retries} para {url}")
+                        logger.info(
+                            "Intento %d/%d de extracción de audio (url_len=%d).",
+                            i + 1,
+                            retries,
+                            len(url or ""),
+                        )
                         info = ydl.extract_info(url, download=False)
                         if info:
                             return info
@@ -620,17 +631,22 @@ class MusicPlayer:
                     stt_queue_manager.end_download(dl_tok)
             except Exception as e:
                 exceptions.append(str(e))
-                logger.warning(f"Error en intento {i+1}: {str(e)}")
+                logger.warning(
+                    "Error en intento %d/%d de extracción (code=yt_extract_retry_error, exc=%s).",
+                    i + 1,
+                    retries,
+                    type(e).__name__,
+                )
                 await asyncio.sleep(1)
 
         all_errors = " | ".join(exceptions)
         if is_cookie_error(all_errors):
             raise Exception(
-                f"🍪 Las cookies de YouTube han expirado o son inválidas. "
-                f"Ejecuta `scripts/refresh_cookies.sh` para renovarlas. (Error: {exceptions[-1]})"
+                "🍪 Las cookies de YouTube han expirado o son inválidas. "
+                "Ejecuta `scripts/refresh_cookies.sh` para renovarlas."
             )
         raise Exception(
-            f"No se pudo extraer información después de {retries} intentos: {all_errors}"
+            f"No se pudo extraer información después de {retries} intentos (code=yt_extract_failed)."
         )
 
     async def _play_next(self, guild_id: int, max_retries: int = 3) -> None:
@@ -866,10 +882,18 @@ class MusicPlayer:
                         return
 
                     if retry_count >= max_retries:
-                        await self._notify_error(
-                            guild_id,
-                            f"Error al reproducir {song.get('title', 'Canción')}: {str(exc)}",
-                        )
+                        exc_text = str(exc)
+                        if "cookies de YouTube" in exc_text:
+                            safe_msg = (
+                                "🍪 Las cookies de YouTube han expirado o son inválidas. "
+                                "Ejecuta `scripts/refresh_cookies.sh` para renovarlas."
+                            )
+                        else:
+                            safe_msg = (
+                                f"Error al reproducir {song.get('title', 'Canción')} "
+                                "(code=playback_extract_failed)."
+                            )
+                        await self._notify_error(guild_id, safe_msg)
                         if self._is_current(guild_id, op_token):
                             self._active_op_tokens[guild_id] = None
                             self.is_playing[guild_id] = False

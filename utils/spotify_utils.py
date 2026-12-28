@@ -3,7 +3,8 @@ import base64
 import time
 import logging
 import config
-from utils.error_handler import log_exception
+
+logger = logging.getLogger('musicbot.spotify')
 
 # Cache para el token
 _spotify_token = None
@@ -56,10 +57,16 @@ def get_spotify_token():
         return _spotify_token
         
     except requests.RequestException as e:
-        log_exception("Error al obtener token de Spotify", e)
+        logger.error(
+            "Error al obtener token de Spotify (code=spotify_token_request_error, exc=%s).",
+            type(e).__name__,
+        )
         return None
     except Exception as e:
-        log_exception("Error inesperado obteniendo token de Spotify", e)
+        logger.error(
+            "Error inesperado obteniendo token de Spotify (code=spotify_token_unexpected_error, exc=%s).",
+            type(e).__name__,
+        )
         return None
     
 def search_spotify_track(query, token=None):
@@ -119,9 +126,17 @@ def search_spotify_track(query, token=None):
         return result
         
     except requests.RequestException as e:
-        log_exception(f"Error en búsqueda de Spotify para '{query}'", e)
+        logger.error(
+            "Error en búsqueda de Spotify (code=spotify_search_request_error, query_len=%d, exc=%s).",
+            len(query or ""),
+            type(e).__name__,
+        )
         return None
     except Exception as e:
-        log_exception(f"Error inesperado buscando '{query}' en Spotify", e)
+        logger.error(
+            "Error inesperado en búsqueda de Spotify (code=spotify_search_unexpected_error, query_len=%d, exc=%s).",
+            len(query or ""),
+            type(e).__name__,
+        )
         return None
     

@@ -4,7 +4,6 @@ import re
 import logging
 import yt_dlp
 import config
-from utils.error_handler import log_exception
 
 logger = logging.getLogger('musicbot.youtube')
 
@@ -47,7 +46,10 @@ async def search_youtube(query, max_results=1):
                 timeout=config.SEARCH_TIMEOUT
             )
         except asyncio.TimeoutError:
-            logger.warning(f"Timeout en búsqueda de YouTube: {query}")
+            logger.warning(
+                "Timeout en búsqueda de YouTube (code=youtube_search_timeout, query_len=%d).",
+                len(query or ""),
+            )
             return None
         
         if not search_results:
@@ -82,7 +84,11 @@ async def search_youtube(query, max_results=1):
         }
         
     except Exception as e:
-        log_exception(f"Error buscando en YouTube: {query}", e)
+        logger.error(
+            "Error buscando en YouTube (code=youtube_search_error, query_len=%d, exc=%s).",
+            len(query or ""),
+            type(e).__name__,
+        )
         return None
 
 async def extract_youtube_info(url):
@@ -142,6 +148,16 @@ async def extract_youtube_info(url):
         result['artist'] = artist
         return result
         
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Timeout extrayendo información de YouTube (code=youtube_extract_timeout, url_len=%d).",
+            len(url or ""),
+        )
+        return None
     except Exception as e:
-        log_exception(f"Error extrayendo información de YouTube: {url}", e)
+        logger.error(
+            "Error extrayendo información de YouTube (code=youtube_extract_error, url_len=%d, exc=%s).",
+            len(url or ""),
+            type(e).__name__,
+        )
         return None
