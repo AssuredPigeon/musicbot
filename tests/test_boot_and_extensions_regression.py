@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, patch
 
 import tests.test_block_0a_regression as base_reg
 
-from modules import bot_client, dev_commands, ticket_system
+from modules import bot_client, dev_commands, ticket_system, welcome_system
 from translator import commands as tr_commands
 from translator import database as tr_db
 
@@ -488,6 +488,303 @@ class TestBootAndExtensionsRegression(unittest.IsolatedAsyncioTestCase):
         await ticket_system.setup(bot_b)
         self.assertIs(bot_b.get_cog("ticket"), existing_admin_b)
         self.assertIs(bot_b.get_cog("TicketSystem"), existing_ts_b)
+
+    async def test_on_ready_welcome_setup_failure_blocks_sync_and_recovers_on_reconnect(self):
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            self.assertTrue(
+                _has_real_discord(),
+                "CI must execute P1.20 welcome setup failure test against real discord.py 2.7.1",
+            )
+
+        class _LevelCaptureHandler(logging.Handler):
+            def __init__(self, level: int) -> None:
+                super().__init__(level=level)
+                self.records: list[str] = []
+
+            def emit(self, record: logging.LogRecord) -> None:
+                self.records.append(self.format(record))
+
+        async def _inner():
+            target_bot, is_real = _make_test_bot()
+            if is_real:
+                target_bot.change_presence = AsyncMock()
+                target_bot.tree.sync = AsyncMock(return_value=[])
+            target_bot.loop = asyncio.get_running_loop()
+
+            saved_bot = bot_client.bot
+            saved_init = bot_client._startup_initialized
+            saved_lock = bot_client._startup_lock
+            saved_monitor = bot_client._cookie_monitor
+            saved_auto_msgs = bot_client._auto_messages_loaded
+            saved_cleanup = bot_client.music_player.cleanup_task
+
+            welcome_err_handler = _LevelCaptureHandler(logging.ERROR)
+            welcome_err_handler.setFormatter(logging.Formatter("%(levelname)s:%(message)s"))
+            welcome_logger = logging.getLogger("musicbot.welcome_system")
+            welcome_logger.addHandler(welcome_err_handler)
+
+            client_warn_handler = _LevelCaptureHandler(logging.WARNING)
+            client_warn_handler.setFormatter(logging.Formatter("%(levelname)s:%(message)s"))
+            client_logger = logging.getLogger("musicbot.client")
+            client_logger.addHandler(client_warn_handler)
+
+            orig_add_cog = target_bot.add_cog
+            state = {"failed_welcome_once": False}
+
+            async def _flaky_add_cog(cog, *args, **kwargs):
+                if (
+                    cog.__class__.__name__ == "WelcomeSystem"
+                    and not state["failed_welcome_once"]
+                ):
+                    state["failed_welcome_once"] = True
+                    raise RuntimeError("secret_welcome_canary_token")
+                return await orig_add_cog(cog, *args, **kwargs)
+
+            try:
+                bot_client.bot = target_bot
+                bot_client._startup_initialized = False
+                bot_client._startup_lock = None
+                bot_client._cookie_monitor = None
+                bot_client._auto_messages_loaded = False
+                bot_client.music_player.cleanup_task = None
+
+                mock_auto_msgs = AsyncMock()
+                with patch.object(
+                    target_bot, "add_cog", side_effect=_flaky_add_cog
+                ), patch.object(
+                    bot_client.auto_message_system, "load_auto_messages", mock_auto_msgs
+                ), patch.object(
+                    bot_client.stt_queue_manager, "start"
+                ), patch.object(
+                    bot_client,
+                    "check_cookies_health",
+                    return_value={"status": "ok", "message": "ok"},
+                ), patch.object(
+                    bot_client.music_player, "register_voice_command_handler"
+                ):
+                    # 1st connection: WelcomeSystem registration fails -> MUST skip sync
+                    await bot_client.on_ready()
+
+                    self.assertIsNone(target_bot.get_cog("Welcome"))
+                    self.assertEqual(target_bot.tree.sync.await_count, 0)
+                    self.assertFalse(bot_client._startup_initialized)
+                    self.assertTrue(
+                        any("welcome_setup_error" in r for r in welcome_err_handler.records),
+                        f"Expected welcome_setup_error, got: {welcome_err_handler.records}",
+                    )
+                    self.assertFalse(
+                        any("secret_welcome_canary_token" in r for r in welcome_err_handler.records),
+                        f"Canary leaked in welcome_system log: {welcome_err_handler.records}",
+                    )
+                    self.assertTrue(
+                        any(
+                            "startup_missing_components" in r and "cog:Welcome" in r
+                            for r in client_warn_handler.records
+                        ),
+                        f"Expected startup_missing_components(cog:Welcome), got: {client_warn_handler.records}",
+                    )
+                    self.assertTrue(
+                        any("startup_sync_skipped_incomplete" in r for r in client_warn_handler.records),
+                        f"Expected startup_sync_skipped_incomplete, got: {client_warn_handler.records}",
+                    )
+                    first_cleanup_task = bot_client.music_player.cleanup_task
+                    first_monitor = bot_client._cookie_monitor
+                    first_monitor_task = first_monitor._task if first_monitor is not None else None
+                    self.assertIsNotNone(first_cleanup_task)
+                    self.assertIsNotNone(first_monitor_task)
+                    self.assertEqual(mock_auto_msgs.await_count, 1)
+
+                    # 2nd connection (reconnect): Welcome recovers -> single sync & no duplicates
+                    await bot_client.on_ready()
+
+                    self.assertIsNotNone(target_bot.get_cog("Welcome"))
+                    self.assertEqual(bot_client._get_missing_startup_components(target_bot), [])
+                    self.assertEqual(target_bot.tree.sync.await_count, 1)
+                    self.assertTrue(bot_client._startup_initialized)
+                    self.assertIs(bot_client.music_player.cleanup_task, first_cleanup_task)
+                    self.assertIs(bot_client._cookie_monitor, first_monitor)
+                    self.assertIs(bot_client._cookie_monitor._task, first_monitor_task)
+                    self.assertEqual(mock_auto_msgs.await_count, 1)
+
+                    # 3rd connection: stays idempotent
+                    await bot_client.on_ready()
+                    self.assertEqual(target_bot.tree.sync.await_count, 1)
+            finally:
+                welcome_logger.removeHandler(welcome_err_handler)
+                client_logger.removeHandler(client_warn_handler)
+                if bot_client._cookie_monitor is not None:
+                    bot_client._cookie_monitor.stop()
+                    if bot_client._cookie_monitor._task is not None:
+                        try:
+                            await bot_client._cookie_monitor._task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                if bot_client.music_player.cleanup_task is not None:
+                    bot_client.music_player.cleanup_task.cancel()
+                    try:
+                        await bot_client.music_player.cleanup_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                bot_client.bot = saved_bot
+                bot_client._startup_initialized = saved_init
+                bot_client._startup_lock = saved_lock
+                bot_client._cookie_monitor = saved_monitor
+                bot_client._auto_messages_loaded = saved_auto_msgs
+                bot_client.music_player.cleanup_task = saved_cleanup
+
+        await self._run_with_temp_db(_inner)
+
+    async def test_on_ready_blocks_sync_when_required_component_missing_without_exception(self):
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            self.assertTrue(
+                _has_real_discord(),
+                "CI must execute P1.20 silent missing component test against real discord.py 2.7.1",
+            )
+
+        class _WarnCaptureHandler(logging.Handler):
+            def __init__(self) -> None:
+                super().__init__(level=logging.WARNING)
+                self.records: list[str] = []
+
+            def emit(self, record: logging.LogRecord) -> None:
+                self.records.append(self.format(record))
+
+        async def _inner():
+            target_bot, is_real = _make_test_bot()
+            if is_real:
+                target_bot.change_presence = AsyncMock()
+                target_bot.tree.sync = AsyncMock(return_value=[])
+            target_bot.loop = asyncio.get_running_loop()
+
+            saved_bot = bot_client.bot
+            saved_init = bot_client._startup_initialized
+            saved_lock = bot_client._startup_lock
+            saved_monitor = bot_client._cookie_monitor
+            saved_auto_msgs = bot_client._auto_messages_loaded
+            saved_cleanup = bot_client.music_player.cleanup_task
+
+            warn_handler = _WarnCaptureHandler()
+            warn_handler.setFormatter(logging.Formatter("%(levelname)s:%(message)s"))
+            client_logger = logging.getLogger("musicbot.client")
+            client_logger.addHandler(warn_handler)
+
+            orig_welcome_setup = welcome_system.setup
+            noop_state = {"called": False}
+
+            async def _silent_noop_welcome_setup(_b):
+                noop_state["called"] = True
+                return None
+
+            try:
+                bot_client.bot = target_bot
+                bot_client._startup_initialized = False
+                bot_client._startup_lock = None
+                bot_client._cookie_monitor = None
+                bot_client._auto_messages_loaded = False
+                bot_client.music_player.cleanup_task = None
+
+                mock_auto_msgs = AsyncMock()
+                with patch.object(
+                    welcome_system, "setup", side_effect=_silent_noop_welcome_setup
+                ), patch.object(
+                    bot_client.auto_message_system, "load_auto_messages", mock_auto_msgs
+                ), patch.object(
+                    bot_client.stt_queue_manager, "start"
+                ), patch.object(
+                    bot_client,
+                    "check_cookies_health",
+                    return_value={"status": "ok", "message": "ok"},
+                ), patch.object(
+                    bot_client.music_player, "register_voice_command_handler"
+                ):
+                    # 1st connection: silent no-op leaves ONLY Welcome missing (no exception raised)
+                    await bot_client.on_ready()
+
+                self.assertTrue(noop_state["called"])
+                self.assertIsNone(target_bot.get_cog("Welcome"))
+                ts_cog = target_bot.get_cog("TicketSystem")
+                ticket_cog = target_bot.get_cog("ticket")
+                dev_cog = target_bot.get_cog("DevCommands")
+                tr_cog = target_bot.get_cog("Translator")
+                self.assertIsNotNone(ts_cog)
+                self.assertIsNotNone(ticket_cog)
+                self.assertIsNotNone(dev_cog)
+                self.assertIsNotNone(tr_cog)
+
+                self.assertEqual(target_bot.tree.sync.await_count, 0)
+                self.assertFalse(bot_client._startup_initialized)
+                self.assertTrue(
+                    any(
+                        "startup_missing_components" in r and "cog:Welcome" in r
+                        for r in warn_handler.records
+                    ),
+                    f"Expected startup_missing_components(cog:Welcome), got: {warn_handler.records}",
+                )
+                self.assertTrue(
+                    any("startup_sync_skipped_incomplete" in r for r in warn_handler.records),
+                    f"Expected startup_sync_skipped_incomplete, got: {warn_handler.records}",
+                )
+                first_cleanup_task = bot_client.music_player.cleanup_task
+                first_monitor = bot_client._cookie_monitor
+                first_monitor_task = first_monitor._task if first_monitor is not None else None
+                self.assertIsNotNone(first_cleanup_task)
+                self.assertIsNotNone(first_monitor_task)
+                self.assertEqual(mock_auto_msgs.await_count, 1)
+
+                # 2nd connection: real welcome_system.setup restored -> recovers Welcome only, no duplicates
+                with patch.object(
+                    bot_client.auto_message_system, "load_auto_messages", mock_auto_msgs
+                ), patch.object(
+                    bot_client.stt_queue_manager, "start"
+                ), patch.object(
+                    bot_client,
+                    "check_cookies_health",
+                    return_value={"status": "ok", "message": "ok"},
+                ), patch.object(
+                    bot_client.music_player, "register_voice_command_handler"
+                ):
+                    await bot_client.on_ready()
+
+                    self.assertIsNotNone(target_bot.get_cog("Welcome"))
+                    self.assertEqual(bot_client._get_missing_startup_components(target_bot), [])
+                    self.assertIs(target_bot.get_cog("TicketSystem"), ts_cog)
+                    self.assertIs(target_bot.get_cog("ticket"), ticket_cog)
+                    self.assertIs(target_bot.get_cog("DevCommands"), dev_cog)
+                    self.assertIs(target_bot.get_cog("Translator"), tr_cog)
+                    self.assertEqual(target_bot.tree.sync.await_count, 1)
+                    self.assertTrue(bot_client._startup_initialized)
+                    self.assertIs(bot_client.music_player.cleanup_task, first_cleanup_task)
+                    self.assertIs(bot_client._cookie_monitor, first_monitor)
+                    self.assertIs(bot_client._cookie_monitor._task, first_monitor_task)
+                    self.assertEqual(mock_auto_msgs.await_count, 1)
+
+                    # 3rd connection: stays idempotent
+                    await bot_client.on_ready()
+                    self.assertEqual(target_bot.tree.sync.await_count, 1)
+            finally:
+                welcome_system.setup = orig_welcome_setup
+                client_logger.removeHandler(warn_handler)
+                if bot_client._cookie_monitor is not None:
+                    bot_client._cookie_monitor.stop()
+                    if bot_client._cookie_monitor._task is not None:
+                        try:
+                            await bot_client._cookie_monitor._task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                if bot_client.music_player.cleanup_task is not None:
+                    bot_client.music_player.cleanup_task.cancel()
+                    try:
+                        await bot_client.music_player.cleanup_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                bot_client.bot = saved_bot
+                bot_client._startup_initialized = saved_init
+                bot_client._startup_lock = saved_lock
+                bot_client._cookie_monitor = saved_monitor
+                bot_client._auto_messages_loaded = saved_auto_msgs
+                bot_client.music_player.cleanup_task = saved_cleanup
+
+        await self._run_with_temp_db(_inner)
 
     async def test_join_slash_and_prefix_respect_join_voice_channel_boolean_return(self):
         fake_channel = types.SimpleNamespace(id=100, name="Pruebas")
