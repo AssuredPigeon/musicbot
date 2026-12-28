@@ -56,13 +56,15 @@ Discord enforces **DAVE (Discord Audio & Video End-to-End Encryption)** on voice
 ## Voice Command Parsing (`modules/intent_processor.py`)
 
 - NFC-first Unicode normalization (`normalize_spanish_text()`) removes accents while strictly preserving `ñ`/`Ñ` in both NFC and NFD inputs.
-- Supports digits and spoken Spanish numbers (`0`–`100`) via `parse_spanish_number()`, rejecting negatives, decimals, and values above `100` without falling through to `play_song` or clamping invalid inputs to max volume. Both `VoiceCommandHandler` and `MusicPlayer._process_basic_voice_command()` enforce matching `0`–`100` integer bounds defensively.
-- Evaluates control intents (`volume`, `pause`, `resume`, `skip`, `stop`, `queue`, `help`) before `play_song` and requires explicit queue context for interrogative queue queries (`"¿Qué hay en la cola?"`).
+- Supports digits and spoken Spanish numbers (`0`–`100`) via `parse_spanish_number()`, rejecting negatives, decimals (including leading-separator decimals such as `.99`, `,5`, `.75`), and values above `100` without falling through to `play_song` or clamping invalid inputs to max volume. Structural volume precedence covers courteous/verb variants (`pon`, `ponme`, `puedes poner`, `podrías poner`, infinitives) and STT punctuation (`:`, `,`, `;`), while explicit song searches (e.g. `"Reproduce la canción Volumen 50"`) remain routed to `play_song`. Both `VoiceCommandHandler` and `MusicPlayer._process_basic_voice_command()` enforce matching `0`–`100` integer bounds defensively.
+- Evaluates initial negation guards first, then explicitly delimited song titles (`"..."` and `«...»`, so e.g. `'Reproduce "Olvídalo"'` and `'Reproduce "Mejor No"'` succeed while `'No reproduzcas "Olvídalo"'` stays `unknown`), then trailing cancellation guards, then control intents (`volume`, `pause`, `resume`, `skip`, `stop`, `queue`, `help`), and finally unquoted `play_song`. Requires explicit queue context for interrogative queue queries (`"¿Qué hay en la cola?"`).
 - Restricts `toca`/`tocar` to explicit musical markers (`"toca la canción ..."`) to avoid non-musical colloquial meanings.
-- Strips optional leading/trailing courtesy phrases coherently before validating empty/negative targets and before extracting song titles.
+- Strips optional leading/trailing courtesy phrases coherently before validating empty or incomplete structural targets (e.g. `"Pon la canción, por favor"`, `"Pon la canción de"`, `"Pon la música"`).
 - Applies initial negation guards and conservative trailing cancellation guards (`"mejor no"`, `"olvídalo"`, `"déjalo así"`, `"y no reproduzcas nada"`) while preserving embedded negations inside song titles (`"pon la de no me dejes"`, `"reproduce No Woman No Cry"`, `"pon No me olvides"`).
-- Preserves titles and artist names verbatim (including leading `"De"`, parentheses, hyphens, apostrophes, accents, and `ñ`).
-- **Known rule-based limitation:** Colloquial phrases using bare `"pon"` (such as `"pon atención"` or `"pon la mesa"`) remain an inherent ambiguity of a lightweight public regex parser and are intentionally not enumerated as ad-hoc exceptions.
+- Preserves leading `"De"` after `"la canción"` in unquoted play commands (so `"Pon la canción De Música Ligera"` retains `"de música ligera"`), as well as parentheses, hyphens, apostrophes, accents, and `ñ`.
+- **Known rule-based limitations:**
+  - Unquoted ambiguous inputs cannot guarantee absolute literal entity preservation: without quotes or capitalization, lowercase `"la canción de <x>"` cannot distinguish a title starting with `"De"` from a preposition before an artist (so unquoted `"de"` is kept), and titles ending in/matching cancellation phrases require quotes (`"..."` or `«...»`).
+  - Colloquial phrases using bare `"pon"` (such as `"pon atención"` or `"pon la mesa"`) remain an inherent ambiguity of a lightweight public regex parser and are intentionally not enumerated as ad-hoc exceptions.
 - Sanitizes internal error logs to exception class names only.
 
 ---

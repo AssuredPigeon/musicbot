@@ -1,6 +1,6 @@
 # Testing & Continuous Integration — Sewy (`0.2.0-beta.2` Candidate)
 
-Sewy enforces **`177` base automated tests** (`180` with optional real integrations) across **6 GitHub Actions jobs** (`.github/workflows/tests.yml`) on Python `3.10` and `3.11`.
+Sewy enforces **`179` base automated tests** (`182` with optional real integrations) across **6 GitHub Actions jobs** (`.github/workflows/tests.yml`) on Python `3.10` and `3.11`.
 
 ---
 
@@ -8,12 +8,12 @@ Sewy enforces **`177` base automated tests** (`180` with optional real integrati
 
 | Job | Python | Extra Dependencies | Guard / Minimum |
 |---|---|---|---|
-| `Regression Suite Base` | `3.10` | Real `aiosqlite`, `Flask`, `discord.py 2.7.1`, `davey 0.1.7`, `numpy`, `scipy` (NO `faster-whisper` or `voice_recv`) | `>= 177` tests, `0` skipped, confirms `faster_whisper` absent |
-| `Regression Suite Base` | `3.11` | Same as above | `>= 177` tests, `0` skipped, confirms `faster_whisper` absent |
-| `Voice Recv Real PR #65 Integration` | `3.10` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 180` tests, `0` skipped |
-| `Voice Recv Real PR #65 Integration` | `3.11` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 180` tests, `0` skipped |
-| `Faster-Whisper Optional Integration` | `3.10` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 180` tests, `0` skipped |
-| `Faster-Whisper Optional Integration` | `3.11` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 180` tests, `0` skipped |
+| `Regression Suite Base` | `3.10` | Real `aiosqlite`, `Flask`, `discord.py 2.7.1`, `davey 0.1.7`, `numpy`, `scipy` (NO `faster-whisper` or `voice_recv`) | `>= 179` tests, `0` skipped, confirms `faster_whisper` absent |
+| `Regression Suite Base` | `3.11` | Same as above | `>= 179` tests, `0` skipped, confirms `faster_whisper` absent |
+| `Voice Recv Real PR #65 Integration` | `3.10` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 182` tests, `0` skipped |
+| `Voice Recv Real PR #65 Integration` | `3.11` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 182` tests, `0` skipped |
+| `Faster-Whisper Optional Integration` | `3.10` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 182` tests, `0` skipped |
+| `Faster-Whisper Optional Integration` | `3.11` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 182` tests, `0` skipped |
 
 CI runs with `permissions: contents: read`, `fail-fast: false`, `timeout-minutes: 10`, and fails immediately if any required package falls back to a test double or any test is skipped.
 
@@ -29,7 +29,7 @@ CI runs with `permissions: contents: read`, `fail-fast: false`, `timeout-minutes
 | `tests/test_block_b_audio_segmentation.py` | Block B: `resample_poly` DSP, `AudioSegmenter` VAD/onset/pre-roll/DTX, RAM-only capture, `0x00` wiping, per-user `consent_gen`, FIFO error isolation, bounded dispatch & `ndarray.nbytes` accounting |
 | `tests/test_block_c_stt_backends.py` | Block C + `P2.1`: backend config/factory, optional dependency absence, single lazy load, generator consumption inside worker, post-`load()` revocation barrier, native-lifetime shutdown & `asyncio.run()`, idle/early worker cancel, cancelled/concurrent shutdown, overlapping restart generation isolation (`P2.1`), no external API fallback, end-to-end sentinel exception privacy, `STT_LOCAL_FILES_ONLY` fail-closed |
 | `tests/faster_whisper_real_integration_tests.py` | Optional real `faster-whisper` / `ctranslate2` import, `WhisperModel` signature compatibility, and CPU compute-type checks without downloading model weights (CI only) |
-| `tests/test_block_d_intent_spanish.py` | Block D: NFC/NFD normalization preserving `ñ`, strict `0`–`100` volume validation without fallthrough, README examples, courtesy/negation/trailing cancellation guards, title preservation (leading `"De"`, parentheses), `queue`/`toca` precision, consumer defensive bounds (`VoiceCommandHandler`, `MusicPlayer._process_basic_voice_command()`), sanitized error logging |
+| `tests/test_block_d_intent_spanish.py` | Block D: NFC/NFD normalization preserving `ñ`, structural volume precedence & 60-case consumer matrix (including leading decimals `.99`/`,5`/`.75` and `/transcription` checks), README examples, courtesy/negation/trailing cancellation guards, delimited title protection (`"..."`/`«...»`), incomplete structural target rejection, leading `"De"` preservation after `"la canción"`, `queue`/`toca` precision, consumer defensive bounds (`VoiceCommandHandler`, `MusicPlayer._process_basic_voice_command()`), sanitized error logging |
 
 ---
 

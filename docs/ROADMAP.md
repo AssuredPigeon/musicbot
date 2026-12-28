@@ -9,7 +9,7 @@ Public milestone tracking for **Sewy**. Items marked *pending* are not yet compl
 - **Block B — Audio & segmentation:** `scipy.signal.resample_poly`, `utils/audio_segmentation.py` (onset/pre-roll/trailing-silence/DTX), RAM-only local STT voice commands (temp WAV removed in `finally` for explicit `WHISPER_USE_API=true`), per-user `consent_gen`, coalesced dispatch queues, aggregate byte budgets, and `0x00` best-effort wiping.
 - **Block C — STT backends & safety:** Discord-agnostic `utils/stt_backends.py`, optional `faster-whisper` (`requirements-faster-whisper.txt`), post-`load()` revocation barrier, native-lifetime & generation-scoped shutdown (`P2.1` included), sanitized STT exceptions/logs, `STT_LOCAL_FILES_ONLY` fail-closed in both backends, and zero automatic local → external API fallback.
 - **Block D — Spanish commands & docs:** Unicode normalization preserving `ñ`, Spanish numbers (`0`–`100`), strengthened negation guards, title/artist preservation, removal of permissive keyword fallback, `test_block_d_intent_spanish.py`, and updated public documentation for the `0.2.0-beta.2` candidate.
-- **CI:** 6 GitHub Actions jobs across Python `3.10` and `3.11` (`177` base, `180` real `voice_recv` PR #65, `180` real `faster-whisper` API offline).
+- **CI:** 6 GitHub Actions jobs across Python `3.10` and `3.11` (`179` base, `182` real `voice_recv` PR #65, `182` real `faster-whisper` API offline).
 
 ## Completed Earlier in Gate 0A (`0.2.0-beta.1`)
 - Centralized `VoiceSessionManager` & `STTQueueManager`, opt-in atomic SQLite history (`PRAGMA user_version = 1`, Policy B), hardened loopback `/transcription` endpoint, and initial `61`-test regression suite.
