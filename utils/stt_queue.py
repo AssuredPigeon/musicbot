@@ -338,25 +338,30 @@ class STTQueueManager:
 
     def _on_native_finished(self, work_seq: int) -> None:
         """Se ejecuta en el hilo nativo estrictamente después de que fn y su finally terminen."""
+        matched_seq = False
         should_finalize = False
         loop_ref: asyncio.AbstractEventLoop | None = None
         with self._lifecycle_lock:
             if work_seq == self._native_work_seq:
+                matched_seq = True
                 self._native_active = False
                 self._active_native_future = None
-                self._native_done_event.set()
                 if self._state == "SHUTDOWN_PENDING":
                     should_finalize = True
                     loop_ref = self._loop
 
-        if should_finalize:
-            if loop_ref is not None and not loop_ref.is_closed():
-                try:
-                    loop_ref.call_soon_threadsafe(self._finalize_shutdown_if_ready)
-                    return
-                except RuntimeError:
-                    pass
-            self._finalize_shutdown_if_ready()
+        try:
+            if should_finalize:
+                if loop_ref is not None and not loop_ref.is_closed():
+                    try:
+                        loop_ref.call_soon_threadsafe(self._finalize_shutdown_if_ready)
+                        return
+                    except RuntimeError:
+                        pass
+                self._finalize_shutdown_if_ready()
+        finally:
+            if matched_seq:
+                self._native_done_event.set()
 
     def _submit_native(self, fn: Callable[..., Any], *args: Any) -> asyncio.Future:
         """
