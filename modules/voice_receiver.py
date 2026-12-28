@@ -31,6 +31,7 @@ from utils.audio_utils import (
     detect_voice_activity,
     pcm_48k_stereo_to_16k_mono_float32,
     resample_audio_float32,
+    run_array_op_with_buffer_ownership,
     run_dsp_with_buffer_ownership,
     save_audio_to_file,
     zero_bytearray,
@@ -636,24 +637,29 @@ class VoiceReceiver:
                 )
                 if candidate is not None and candidate.pcm_data:
                     probe_buf = bytearray(candidate.pcm_data)
-                    mono_probe = await run_dsp_with_buffer_ownership(
-                        probe_buf,
-                        lambda buf: pcm_48k_stereo_to_16k_mono_float32(
-                            buf,
-                            orig_sr=self.sample_rate,
-                            target_sr=self.sample_rate,
-                            channels=self.DISCORD_CHANNELS,
-                        ),
-                    )
                     try:
-                        has_voice = await asyncio.to_thread(
-                            detect_voice_activity,
-                            mono_probe,
-                            threshold=silence_threshold,
-                            min_speech_duration=min_speech_duration,
+                        mono_probe = await run_dsp_with_buffer_ownership(
+                            probe_buf,
+                            lambda buf: pcm_48k_stereo_to_16k_mono_float32(
+                                buf,
+                                orig_sr=self.sample_rate,
+                                target_sr=self.sample_rate,
+                                channels=self.DISCORD_CHANNELS,
+                            ),
                         )
-                    finally:
-                        zero_numpy_array(mono_probe)
+                        has_voice = bool(
+                            await run_array_op_with_buffer_ownership(
+                                mono_probe,
+                                lambda arr: detect_voice_activity(
+                                    arr,
+                                    threshold=silence_threshold,
+                                    min_speech_duration=min_speech_duration,
+                                ),
+                            )
+                        )
+                    except BaseException:
+                        candidate.wipe()
+                        raise
                     if has_voice:
                         utt = candidate
                     else:

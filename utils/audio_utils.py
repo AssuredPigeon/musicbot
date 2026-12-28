@@ -80,8 +80,6 @@ async def run_dsp_with_buffer_ownership(
       sobrescribe `pcm_buffer` ni libera contabilidad (`on_release`).
     - Cuando el hilo termina tras una cancelación, sobrescribe `pcm_buffer` con 0x00,
       descarta y sobrescribe el resultado tardío (`np.ndarray`), y ejecuta `on_release`.
-    - Si la tarea nunca llegó a arrancar en el executor (`fut.cancel() is True`),
-      limpia y libera inmediatamente en el event loop.
     """
     state_lock = threading.Lock()
     state: dict[str, Any] = {
@@ -149,6 +147,41 @@ async def run_dsp_with_buffer_ownership(
     with state_lock:
         state["result"] = None
     return arr
+
+
+async def run_array_op_with_buffer_ownership(
+    arr: np.ndarray,
+    op_fn: Callable[[np.ndarray], Any],
+    *,
+    on_release: Callable[[], None] | None = None,
+) -> Any:
+    """
+    Ejecuta una operación en hilo secundario transfiriendo la propiedad exclusiva
+    de un `numpy.ndarray` hasta que el hilo termine completamente (P1.18).
+
+    - No llama `fut.cancel()` sobre el `asyncio.Future` de `run_in_executor`.
+    - Sobrescribe `arr` con 0.0 únicamente en el `finally` del hilo trabajador,
+      tras finalizar `op_fn(arr)`, incluso si la corrutina fue cancelada.
+    """
+
+    def _safe_release() -> None:
+        if on_release is None:
+            return
+        try:
+            on_release()
+        except Exception:
+            pass
+
+    def _worker() -> Any:
+        try:
+            return op_fn(arr)
+        finally:
+            zero_numpy_array(arr)
+            _safe_release()
+
+    loop = asyncio.get_running_loop()
+    fut = loop.run_in_executor(None, _worker)
+    return await asyncio.shield(fut)
 
 
 def pcm_int16_to_mono_float32(
