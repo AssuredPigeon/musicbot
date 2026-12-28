@@ -346,7 +346,7 @@ class STTQueueManager:
                 matched_seq = True
                 self._native_active = False
                 self._active_native_future = None
-                if self._state == "SHUTDOWN_PENDING":
+                if self._state in ("STOPPING", "SHUTDOWN_PENDING"):
                     should_finalize = True
                     loop_ref = self._loop
 
@@ -457,13 +457,56 @@ class STTQueueManager:
             self._native_done_event.set()
             self._current_job = None
             self._state = "RUNNING"
-            self._worker_task = running_loop.create_task(self._worker_loop(), name="stt-queue-worker")
+            worker_task = running_loop.create_task(self._worker_loop(), name="stt-queue-worker")
+            self._worker_task = worker_task
+            worker_task.add_done_callback(self._on_worker_task_done)
             self._lag_task = running_loop.create_task(self._loop_lag_sampler(), name="stt-lag-sampler")
             logger.info(
                 "STTQueueManager iniciado (worker único, max_queue=%d, backend=%s).",
                 self.max_queue_size,
                 self.backend_name,
             )
+
+    def _on_worker_task_done(self, task: asyncio.Task) -> None:
+        """Garantiza estado coherente si el worker termina por cancelación o excepción (P1.11/P1.12)."""
+        with self._lifecycle_lock:
+            if self._worker_task is not task:
+                return
+            current_job = self._current_job
+            lag_task = self._lag_task
+            loop_ref = self._loop
+
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error("Worker STT finalizó inesperadamente (%s).", type(exc).__name__)
+
+        if lag_task is not None and not lag_task.done():
+            try:
+                lag_task.cancel()
+            except Exception:
+                pass
+
+        self._drain_pending_queue()
+
+        if current_job is not None:
+            current_job.cancel_event.set()
+            loop_open = loop_ref is not None and not loop_ref.is_closed()
+            if loop_open and not current_job.future.done():
+                current_job.future.set_result(
+                    STTResult(
+                        status=STTStatus.DROPPED_CANCELLED,
+                        error=STTErrorCode.SHUTDOWN.value,
+                    )
+                )
+
+        with self._lifecycle_lock:
+            if self._worker_task is not task:
+                return
+            if self._state == "RUNNING":
+                self._state = "SHUTDOWN_PENDING" if self._native_active else "STOPPING"
+
+        self._finalize_shutdown_if_ready()
 
     async def _loop_lag_sampler(self) -> None:
         """Mide atraso real del event loop sobre time.monotonic() y lo clasifica por solapamiento."""
@@ -506,58 +549,86 @@ class STTQueueManager:
         """
         Cierra ordenadamente la cola y el executor.
 
-        Si una carga o inferencia nativa ya está corriendo en el hilo y supera `timeout`,
-        pasa a estado SHUTDOWN_PENDING y NO descarga el modelo, NO sobrescribe el buffer
-        activo ni declara STOPPED hasta que el hilo nativo finalice realmente.
+        Si una carga o inferencia nativa ya está corriendo en el hilo y supera `timeout`
+        (o si la propia corrutina `shutdown()` se cancela), pasa a SHUTDOWN_PENDING y
+        NO descarga el modelo, NO sobrescribe el buffer activo ni declara STOPPED hasta
+        que el hilo nativo finalice realmente (P0.11 / P1.12).
         """
         with self._lifecycle_lock:
             if self._state == "STOPPED":
                 return ShutdownResult(completed=True, pending_inference=False, state="STOPPED")
-            if self._state == "SHUTDOWN_PENDING":
-                return ShutdownResult(completed=False, pending_inference=True, state="SHUTDOWN_PENDING")
-            self._state = "STOPPING"
+            already_pending = self._state == "SHUTDOWN_PENDING"
+            if not already_pending:
+                first_stopper = self._state != "STOPPING"
+                if first_stopper:
+                    self._state = "STOPPING"
+                worker_task = self._worker_task
+                lag_task = self._lag_task
+            else:
+                first_stopper = False
+                worker_task = None
+                lag_task = None
 
-        self._cancel_active_job()
-        self._drain_pending_queue()
+        if already_pending:
+            self._finalize_shutdown_if_ready()
+            is_done = self._state == "STOPPED"
+            return ShutdownResult(
+                completed=is_done,
+                pending_inference=not is_done,
+                state=self._state,
+            )
 
-        if self._lag_task is not None and not self._lag_task.done():
-            self._lag_task.cancel()
-            try:
-                await self._lag_task
-            except asyncio.CancelledError:
-                pass
-        self._lag_task = None
+        # Ejecutar toda la señalización y drenaje síncrono ANTES del primer await (P1.12)
+        if first_stopper:
+            self._cancel_active_job()
+            self._drain_pending_queue()
+            if lag_task is not None and not lag_task.done():
+                lag_task.cancel()
+            if self._queue is not None:
+                try:
+                    self._queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    self._drain_pending_queue()
+                    self._queue.put_nowait(None)
 
-        # Desbloquear _worker_loop si está esperando un item
-        if self._queue is not None:
-            try:
-                self._queue.put_nowait(None)
-            except asyncio.QueueFull:
-                self._drain_pending_queue()
-                self._queue.put_nowait(None)
+        try:
+            if first_stopper and lag_task is not None and not lag_task.done():
+                try:
+                    await lag_task
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling() > 0:
+                        raise
+                if self._lag_task is lag_task:
+                    self._lag_task = None
 
-        worker_task = self._worker_task
-        if worker_task is not None and not worker_task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(worker_task), timeout=timeout)
-            except asyncio.TimeoutError:
-                with self._lifecycle_lock:
-                    if self._state == "STOPPED":
-                        return ShutdownResult(completed=True, pending_inference=False, state="STOPPED")
+            if worker_task is not None and not worker_task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(worker_task), timeout=timeout)
+                except asyncio.TimeoutError:
+                    with self._lifecycle_lock:
+                        if self._state == "STOPPED":
+                            return ShutdownResult(completed=True, pending_inference=False, state="STOPPED")
+                        self._state = "SHUTDOWN_PENDING"
+                    logger.warning(
+                        "Cierre de STTQueueManager pendiente: trabajo nativo activo "
+                        "tras esperar %.1fs.",
+                        timeout,
+                    )
+                    self._attach_deferred_cleanup()
+                    self._finalize_shutdown_if_ready()
+                    is_done = self._state == "STOPPED"
+                    return ShutdownResult(
+                        completed=is_done,
+                        pending_inference=not is_done,
+                        state=self._state,
+                    )
+        except asyncio.CancelledError:
+            with self._lifecycle_lock:
+                if self._state == "STOPPING" and self._native_active:
                     self._state = "SHUTDOWN_PENDING"
-                logger.warning(
-                    "Cierre de STTQueueManager pendiente: trabajo nativo activo "
-                    "tras esperar %.1fs.",
-                    timeout,
-                )
-                self._attach_deferred_cleanup()
-                self._finalize_shutdown_if_ready()
-                is_done = self._state == "STOPPED"
-                return ShutdownResult(
-                    completed=is_done,
-                    pending_inference=not is_done,
-                    state=self._state,
-                )
+            self._finalize_shutdown_if_ready()
+            raise
 
         # Si el worker terminó pero el trabajo nativo sigue activo (p. ej. cancelación directa)
         with self._lifecycle_lock:
@@ -612,17 +683,24 @@ class STTQueueManager:
             executor = self._executor
             backend = self._backend
             injected = self._backend_injected
+            lag_task = self._lag_task
 
             self._executor = None
             if not injected:
                 self._backend = None
             self._compute_type_effective = None
             self._worker_task = None
+            self._lag_task = None
             self._queue = None
             self._loop = None
             self._current_job = None
             self._state = "STOPPED"
 
+        if lag_task is not None and not lag_task.done():
+            try:
+                lag_task.cancel()
+            except Exception:
+                pass
         if executor is not None:
             try:
                 executor.shutdown(wait=False)
@@ -829,6 +907,9 @@ class STTQueueManager:
                                 error=STTErrorCode.CANCELLED.value,
                             )
                         )
+                    if self._state in ("STOPPING", "SHUTDOWN_PENDING"):
+                        self._drain_pending_queue()
+                        break
                     continue
 
                 if queue_wait_s > self.max_queue_wait_s:
@@ -871,6 +952,9 @@ class STTQueueManager:
                                 error=STTErrorCode.CANCELLED.value,
                             )
                         )
+                    if self._state in ("STOPPING", "SHUTDOWN_PENDING"):
+                        self._drain_pending_queue()
+                        break
                     continue
 
                 # Calcular duración antes de despachar porque el worker limpiará job.audio_input.
@@ -929,6 +1013,9 @@ class STTQueueManager:
                                 error=STTErrorCode.CANCELLED.value,
                             )
                         )
+                    if self._state in ("STOPPING", "SHUTDOWN_PENDING"):
+                        self._drain_pending_queue()
+                        break
                     continue
 
                 text = str(resp.text or "").strip()
@@ -1072,6 +1159,35 @@ class STTQueueManager:
         running_loop = asyncio.get_running_loop()
         if self._state == "STOPPED":
             self.start(running_loop)
+        elif self._state == "RUNNING":
+            worker = self._worker_task
+            if (
+                worker is None
+                or worker.done()
+                or worker.cancelled()
+                or self._loop is not running_loop
+                or self._loop.is_closed()
+            ):
+                if worker is not None and worker.done():
+                    self._on_worker_task_done(worker)
+                if self._state == "STOPPED":
+                    self.start(running_loop)
+                else:
+                    _release_if_owned()
+                    self.metrics["dropped_cancelled"] += 1
+                    return STTResult(
+                        status=STTStatus.DROPPED_CANCELLED,
+                        error=STTErrorCode.SHUTDOWN.value,
+                    )
+            else:
+                cancelling_fn = getattr(worker, "cancelling", None)
+                if callable(cancelling_fn) and cancelling_fn() > 0:
+                    _release_if_owned()
+                    self.metrics["dropped_cancelled"] += 1
+                    return STTResult(
+                        status=STTStatus.DROPPED_CANCELLED,
+                        error=STTErrorCode.SHUTDOWN.value,
+                    )
 
         assert self._queue is not None
 
