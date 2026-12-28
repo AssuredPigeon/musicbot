@@ -102,6 +102,7 @@ class TranslatorSession:
         self._tts_task: asyncio.Task[Any] | None = None
         self._dtx_poll_task: asyncio.Task[Any] | None = None
         self._text_channel_id: int | None = None
+        self._authorized_voice_channel_id: int | None = None
         self._user_text_channels: dict[tuple[int, int], int] = {}
         self._active_tts: _ActiveTTSPlayback | None = None
 
@@ -318,6 +319,7 @@ class TranslatorSession:
             self._revoked = False
             self.voice_client = candidate_vc
             self._text_channel_id = text_channel_id
+            self._authorized_voice_channel_id = getattr(voice_channel, "id", None)
             self.sink = candidate_sink
             self._session_token = acquired_token
             self._active_op_id = op_id
@@ -454,6 +456,7 @@ class TranslatorSession:
         self._bump_all_consent_generations()
         self._user_text_channels.clear()
         self._text_channel_id = None
+        self._authorized_voice_channel_id = None
         self._stop_active_tts_if_matches()
         if self._dtx_poll_task and not self._dtx_poll_task.done():
             self._dtx_poll_task.cancel()
@@ -484,6 +487,7 @@ class TranslatorSession:
         self._active_users.clear()
         self._user_text_channels.clear()
         self._text_channel_id = None
+        self._authorized_voice_channel_id = None
         self._stop_active_tts_if_matches()
         self._wipe_pending_speech()
         if self.sink is not None:
@@ -662,6 +666,33 @@ class TranslatorSession:
 
     # ── Validación centralizada y Pipeline STT -> TR -> TTS ──
 
+    def _is_user_in_authorized_voice_channel(self, user_id: int) -> bool:
+        """Verifica pertenencia física actual al canal de voz autorizado cuando hay canal fijado (P1.17)."""
+        auth_ch_id = self._authorized_voice_channel_id
+        if auth_ch_id is None:
+            return True
+        vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
+        if vc is None or not bool(vc.is_connected()):
+            return False
+        vc_ch = getattr(vc, "channel", None)
+        vc_ch_id = getattr(vc_ch, "id", None) if vc_ch is not None else None
+        if vc_ch_id is None or vc_ch_id != auth_ch_id:
+            return False
+        if callable(getattr(self.bot, "get_guild", None)):
+            guild = self.bot.get_guild(self.guild_id)
+            if guild is None:
+                return False
+            if callable(getattr(guild, "get_member", None)):
+                member = guild.get_member(user_id)
+                if member is None:
+                    return False
+                m_voice = getattr(member, "voice", None)
+                m_ch = getattr(m_voice, "channel", None) if m_voice is not None else None
+                m_ch_id = getattr(m_ch, "id", None) if m_ch is not None else None
+                if m_ch_id is None or m_ch_id != auth_ch_id:
+                    return False
+        return True
+
     def _is_current(
         self,
         user_id: int,
@@ -677,6 +708,8 @@ class TranslatorSession:
         ):
             return False
         if consent_gen is not None and self._user_consent_gen.get(user_id, 0) != consent_gen:
+            return False
+        if not self._is_user_in_authorized_voice_channel(user_id):
             return False
         return True
 
@@ -1356,6 +1389,40 @@ async def destroy_session(guild_id: int):
     session = _sessions.pop(guild_id, None)
     if session:
         await session.stop()
+
+
+async def handle_voice_state_update(member: Any, before: Any, after: Any) -> bool:
+    """Revoca al usuario en traducción si abandona o cambia de canal de voz (P1.17)."""
+    guild_id = getattr(getattr(member, "guild", None), "id", None)
+    user_id = getattr(member, "id", None)
+    if guild_id is None or user_id is None:
+        return False
+    before_ch_id = getattr(getattr(before, "channel", None), "id", None)
+    after_ch_id = getattr(getattr(after, "channel", None), "id", None)
+    if before_ch_id == after_ch_id:
+        return False
+
+    session = _sessions.get(guild_id)
+    ticket = _pending_translate_joins.get((guild_id, user_id))
+    if session is not None:
+        bot_user = getattr(session.bot, "user", None)
+        if bot_user is not None and user_id == getattr(bot_user, "id", None):
+            return False
+    is_active = session is not None and user_id in session._active_users
+    if not is_active and ticket is None:
+        return False
+
+    expected_ch_id = (
+        session._authorized_voice_channel_id
+        if session is not None and session._authorized_voice_channel_id is not None
+        else (getattr(ticket, "channel_id", None) if ticket is not None else None)
+    )
+    if after_ch_id is None or (expected_ch_id is not None and after_ch_id != expected_ch_id):
+        had, stop_gen = mark_translate_leave_request(guild_id, user_id)
+        if had:
+            await finalize_translate_leave(guild_id, user_id, stop_gen=stop_gen)
+        return True
+    return False
 
 
 async def close_all_sessions() -> None:

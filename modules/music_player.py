@@ -1718,17 +1718,91 @@ class MusicPlayer:
 
         return "No estabas en modo de comandos por voz."
 
+    def _is_user_in_authorized_voice_channel(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        expected_channel_id: int | None = None,
+    ) -> bool:
+        """Verifica pertenencia física actual del usuario al canal de voz autorizado (P1.17)."""
+        guild = self.bot.get_guild(guild_id)
+        if not guild:
+            return False
+        member = guild.get_member(user_id)
+        if not member:
+            return False
+        member_voice = getattr(member, "voice", None)
+        member_ch = getattr(member_voice, "channel", None) if member_voice is not None else None
+        member_ch_id = getattr(member_ch, "id", None) if member_ch is not None else None
+        if member_ch_id is None:
+            return False
+        cur_vc = self.voice_clients.get(guild_id)
+        if cur_vc is None or _probe_vc_connected(cur_vc) is not True:
+            return False
+        vc_ch = getattr(cur_vc, "channel", None)
+        vc_ch_id = getattr(vc_ch, "id", None) if vc_ch is not None else None
+        if vc_ch_id is None or member_ch_id != vc_ch_id:
+            return False
+        if expected_channel_id is not None and member_ch_id != expected_channel_id:
+            return False
+        return True
+
+    async def handle_member_voice_state_update(self, member: Any, before: Any, after: Any) -> bool:
+        """Revoca /listen si el usuario sale o cambia de canal de voz (P1.17)."""
+        bot_user = getattr(self.bot, "user", None)
+        if bot_user is not None and getattr(member, "id", None) == getattr(bot_user, "id", None):
+            return False
+        guild_id = getattr(getattr(member, "guild", None), "id", None)
+        user_id = getattr(member, "id", None)
+        if guild_id is None or user_id is None:
+            return False
+        before_ch_id = getattr(getattr(before, "channel", None), "id", None)
+        after_ch_id = getattr(getattr(after, "channel", None), "id", None)
+        if before_ch_id == after_ch_id:
+            return False
+
+        key = (guild_id, user_id)
+        is_active = bool(self.voice_command_mode.get(guild_id, {}).get(user_id, False))
+        ticket = self._pending_listen_requests.get(key)
+        if not is_active and ticket is None:
+            return False
+
+        cur_vc = self.voice_clients.get(guild_id)
+        vc_ch_id = getattr(getattr(cur_vc, "channel", None), "id", None) if cur_vc is not None else None
+        expected_ch_id = (
+            vc_ch_id if vc_ch_id is not None else (getattr(ticket, "channel_id", None) if ticket is not None else None)
+        )
+        if after_ch_id is None or (expected_ch_id is not None and after_ch_id != expected_ch_id):
+            had, stop_gens = self.mark_stop_listen_request(guild_id=guild_id, user_id=user_id)
+            await self.stop_voice_command_mode(
+                guild_id=guild_id,
+                user_id=user_id,
+                pre_invalidated=had,
+                stop_gens=stop_gens,
+            )
+            return True
+        return False
+
     async def _voice_command_loop(
         self, guild_id: int, user_id: int, *, listen_gen: int | None = None
     ) -> None:
         key = (guild_id, user_id)
         logger.info(f"Iniciando loop de captura de voz para usuario {user_id} en guild {guild_id}")
         voice_receiver: VoiceReceiver | None = None
+        authorized_channel_id: int | None = None
 
         def _still_owner() -> bool:
             if listen_gen is not None and self._listen_gen.get(key) != listen_gen:
                 return False
             return bool(self.voice_command_mode.get(guild_id, {}).get(user_id, False))
+
+        def _still_authorized() -> bool:
+            return _still_owner() and self._is_user_in_authorized_voice_channel(
+                guild_id,
+                user_id,
+                expected_channel_id=authorized_channel_id,
+            )
 
         try:
             if not _still_owner():
@@ -1761,6 +1835,9 @@ class MusicPlayer:
 
             if not _still_owner():
                 return
+            init_vc = self.voice_clients.get(guild_id)
+            init_vc_ch = getattr(init_vc, "channel", None) if init_vc is not None else None
+            authorized_channel_id = getattr(init_vc_ch, "id", None) if init_vc_ch is not None else None
             await voice_receiver.start_recording(user_id)
 
             while _still_owner():
@@ -1777,7 +1854,16 @@ class MusicPlayer:
                     break
                 cur_vc = self.voice_clients.get(guild_id)
                 vc_ch = getattr(cur_vc, "channel", None) if cur_vc is not None else None
-                if vc_ch is not None and getattr(vc_ch, "id", None) != member.voice.channel.id:
+                vc_ch_id = getattr(vc_ch, "id", None) if vc_ch is not None else None
+                if authorized_channel_id is None:
+                    authorized_channel_id = vc_ch_id if vc_ch_id is not None else member.voice.channel.id
+                if (
+                    cur_vc is None
+                    or _probe_vc_connected(cur_vc) is not True
+                    or vc_ch_id is None
+                    or vc_ch_id != member.voice.channel.id
+                    or member.voice.channel.id != authorized_channel_id
+                ):
                     logger.info(
                         f"Usuario {user_id} cambió de canal de voz en guild {guild_id}. Desactivando modo de voz."
                     )
@@ -1789,11 +1875,18 @@ class MusicPlayer:
                     user_id,
                     guild_id,
                     voice_receiver,
-                    is_cancelled_cb=lambda: not _still_owner(),
+                    is_cancelled_cb=lambda: not _still_authorized(),
                 )
 
                 if result:
-                    if not _still_owner():
+                    if not _still_authorized():
+                        logger.info(
+                            "Comando descartado en guild %s para usuario %s: dejó el canal autorizado.",
+                            guild_id,
+                            user_id,
+                        )
+                        if _still_owner():
+                            self.voice_command_mode[guild_id][user_id] = False
                         break
                     transcription, intent, entities = result
                     logger.info(
@@ -1812,6 +1905,10 @@ class MusicPlayer:
                             await self._notify_user(guild_id, user_id, "🎤 Modo de comandos por voz desactivado.")
                         break
 
+                    if not _still_authorized():
+                        if _still_owner():
+                            self.voice_command_mode[guild_id][user_id] = False
+                        break
                     if self.voice_command_handler:
                         response = await self.voice_command_handler.handle_voice_command(
                             user_id, guild_id, intent, entities, transcription

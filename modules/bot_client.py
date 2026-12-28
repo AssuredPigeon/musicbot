@@ -112,6 +112,27 @@ async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(f"🏓 Pong! Latencia: {round(bot.latency * 1000)}ms", ephemeral=True)
 
 @bot.event
+async def on_voice_state_update(member, before, after):
+    """Revoca escucha y traducción al abandonar o cambiar de canal de voz (P1.17)."""
+    try:
+        await music_player.handle_member_voice_state_update(member, before, after)
+    except Exception as e:
+        logger.error(
+            "Error procesando voice_state_update en música (code=voice_state_music_error, exc=%s).",
+            type(e).__name__,
+        )
+    try:
+        from translator import manager as translator_manager
+
+        await translator_manager.handle_voice_state_update(member, before, after)
+    except Exception as e:
+        logger.error(
+            "Error procesando voice_state_update en traductor (code=voice_state_translator_error, exc=%s).",
+            type(e).__name__,
+        )
+
+
+@bot.event
 async def on_message(message):
     # Procesar los comandos primero
     await bot.process_commands(message)
