@@ -593,12 +593,9 @@ class STTQueueManager:
 
         try:
             if first_stopper and lag_task is not None and not lag_task.done():
-                try:
-                    await lag_task
-                except asyncio.CancelledError:
-                    current = asyncio.current_task()
-                    if current is not None and current.cancelling() > 0:
-                        raise
+                # gather(..., return_exceptions=True) absorbe el CancelledError de lag_task
+                # y propaga únicamente si la propia tarea shutdown() es cancelada (Py 3.10+ compatible).
+                await asyncio.gather(lag_task, return_exceptions=True)
                 if self._lag_task is lag_task:
                     self._lag_task = None
 
