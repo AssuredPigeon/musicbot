@@ -15,6 +15,7 @@ Sewy handles live microphone audio, speech transcripts, internal HTTP requests, 
 
 ## 3. Best-Effort `0x00` Wiping & Thread-Safe Buffer Ownership
 - `zero_bytearray()` and `zero_numpy_array()` overwrite application-owned mutable audio buffers with `0x00` on revoke, cancel, error, drain, and completion paths.
+- `run_dsp_with_buffer_ownership()` (`utils/audio_utils.py`) transfers exclusive ownership of mutable PCM `bytearray` inputs to the DSP worker thread (keeping in-flight accounting active during cancellation without cancelling the `run_in_executor` wrapper prematurely), wiping both the input buffer and any late `np.ndarray` output only after the worker exits.
 - `STTQueueManager.transcribe()` isolates a private copy of submitted `numpy.ndarray` inputs by default (or takes explicit exclusive ownership via `take_buffer_ownership=True`). Once dispatched to the native worker thread, **only** the worker's `finally` block wipes the buffer after native inference returns, eliminating use-after-wipe races on `CancelledError` or `asyncio.run()` shutdown.
 - **Limitation:** Immutable `bytes` returned by external libraries, internal temporary arrays inside DSP/inference libraries, and allocator arenas cannot be guaranteed cryptographically erased in CPython.
 
@@ -26,7 +27,9 @@ Sewy handles live microphone audio, speech transcripts, internal HTTP requests, 
 ## 5. Log Hygiene & End-to-End Exception Sanitization
 - Literal speech transcripts and raw audio samples are excluded from operational logs.
 - STT errors are sanitized through `STTErrorCode` and `sanitize_stt_error()`, returning controlled `<code_name>:<ExceptionClass>` identifiers instead of arbitrary third-party exception messages.
-- Consumer paths (`modules/voice_processor.py`, `modules/intent_processor.py`, `translator/stt.py`, `translator/manager.py`, `utils/stt_backends.py`, `utils/stt_queue.py`) log exception class names only on STT, intent, OpenAI client initialization, and PyTorch thread-configuration failures.
+- Consumer paths (`modules/voice_processor.py`, `modules/intent_processor.py`, `modules/voice_commands.py`, `modules/transcription_server.py`, `modules/music_player.py`, `modules/bot_client.py`, `translator/stt.py`, `translator/translate.py`, `translator/tts.py`, `translator/manager.py`, `utils/stt_backends.py`, `utils/stt_queue.py`) log controlled error codes and exception class names only on STT, translation, TTS, delivery, intent, voice-command, HTTP, OpenAI client initialization, and PyTorch thread-configuration failures.
+- Translator text deliveries are strictly scoped to each `(user_id, consent_gen)` destination channel with guild and permission checks before sending; active TTS clips are tracked by `(user_id, consent_gen, playback_token, voice_client)` and stopped individually on revocation.
+- Physical voice-channel membership is revalidated before dispatching voice commands and inside `TranslatorSession._is_current()`, with `on_voice_state_update` revoking departing or moved users immediately.
 
 ## 6. Opt-In, Atomic Translation History (`translator/database.py`)
 - Translation history storage is **disabled by default** (`save_history = 0`).

@@ -2,7 +2,7 @@
 
 This document describes the modular backend architecture of **Sewy** as implemented in the `0.2.0-beta.2` development candidate (Gate 0A + Blocks A–D).
 
-> **Scope note:** Automated regression tests (`176` base / `179` optional real-package suites) and 6 GitHub Actions jobs verify these contracts offline. Live end-to-end Discord + Oracle ARM64 validation for this candidate is still pending.
+> **Scope note:** Automated regression tests and the 6-job GitHub Actions matrix verify these contracts offline (see [docs/TESTING.md](TESTING.md) for current suite counts and job definitions). Live end-to-end Discord + Oracle ARM64 validation for this candidate is still pending.
 
 ---
 
