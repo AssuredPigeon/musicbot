@@ -112,6 +112,7 @@ class MusicPlayer:
 
         self.voice_receivers: dict[int, VoiceReceiver] = {}
         self._voice_text_channels: dict[int, int] = {}
+        self.cleanup_task: asyncio.Task[Any] | None = None
 
         self._vsm.register_vc_lifecycle_callback(
             self._on_vc_lifecycle_change, key="music_player"
@@ -277,6 +278,8 @@ class MusicPlayer:
             log_exception("Error verificando tamaño de caché", e)
 
     async def start_cleanup_task(self) -> None:
+        if self.cleanup_task is not None and not self.cleanup_task.done():
+            return
         self.cleanup_task = asyncio.create_task(self._periodic_cache_cleanup())
         logger.info("Tarea de limpieza de caché iniciada")
 

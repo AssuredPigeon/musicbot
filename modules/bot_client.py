@@ -33,12 +33,21 @@ intents.members = True # Necesario para eventos de miembros (como on_member_join
 # Inicializar bot con prefijos, descripcion y los permisos disponibels (intenciones)
 bot = commands.Bot(command_prefix=config.BOT_PREFIX, description=config.BOT_DESCRIPTION, intents=intents)
 
-async def load_extensions():
+_startup_initialized: bool = False
+_startup_lock: asyncio.Lock | None = None
+_cookie_monitor: CookieMonitor | None = None
 
-    setup_help(bot)
-    await welcome_system.setup(bot)
-    await ticket_system.setup(bot)
-    dev_commands.setup(bot)  #Para actualizas los slahs
+
+async def load_extensions(target_bot=None):
+    b = target_bot or bot
+    if b.tree.get_command("help") is None:
+        setup_help(b)
+    if b.get_cog("WelcomeSystem") is None:
+        await welcome_system.setup(b)
+    if b.get_cog("TicketSystem") is None and b.get_cog("TicketAdmin") is None:
+        await ticket_system.setup(b)
+    if b.get_cog("DevCommands") is None:
+        await dev_commands.setup(b)  # Para actualizar los slash commands
 
 # Crear instancias compartidas
 music_player = MusicPlayer(bot) #Para el manejo de la logica de reproduccion y cola de musica
@@ -47,64 +56,78 @@ auto_message_system = AutoMessageSystem(bot)  # Inicializamos el sistema de mens
 
 @bot.event
 async def on_ready():
-    """Evento que se dispara cuando el bot se ha conectado"""
+    """Evento que se dispara cuando el bot se ha conectado (idempotente ante reconexiones)."""
+    global _startup_initialized, _startup_lock, _cookie_monitor
+
     logger.info(f'Bot conectado como {bot.user}')
 
-    # Cargar extensiones después de la conexión
-    try:
-        await load_extensions()
-        logger.info("Extensiones cargadas correctamente")
-    except Exception as e:
-        log_exception("Error al cargar extensiones", e)
-
-    # Cargar modulo de traduccion (separado del music bot)
-    try:
-        await bot.load_extension("translator.commands")
-        logger.info("Modulo de traduccion cargado correctamente")
-    except Exception as e:
-        log_exception("Error al cargar el modulo de traduccion", e)
-
-    # Establecer estado/actividad
+    # Establecer estado/actividad (seguro repetir en reconexiones)
     await bot.change_presence(activity=discord.Activity(
-        type=discord.ActivityType.listening, 
+        type=discord.ActivityType.listening,
         name=f"{config.BOT_PREFIX}help | /help"
     ))
 
-    # Sincronizar los comandos slash con Discord
-        # Descomenta y ajusta la siguiente línea si quieres sincronizar para un servidor específico
-        # guild_synced = await bot.tree.sync(guild=discord.Object(id=TU_ID_DE_SERVIDOR))
-        # logger.info(f"Sincronizados {len(guild_synced)} comandos slash para servidor específico")
-    try:
-        synced = await bot.tree.sync()
-        logger.info(f"Sincronizados {len(synced)} comandos slash")
-    except Exception as e:
-        log_exception("Error al sincronizar comandos slash", e)
+    if _startup_lock is None:
+        _startup_lock = asyncio.Lock()
 
-    await music_player.start_cleanup_task()
-    stt_queue_manager.start(bot.loop)
+    async with _startup_lock:
+        if _startup_initialized:
+            logger.info("Reconexión completada; inicialización única ya ejecutada.")
+            return
 
-    # Registrar la instancia única de VoiceCommandHandler en el MusicPlayer
-    # Esto conecta el pipeline de voz: AudioSink -> Whisper (cola única) -> IntentProcessor -> MusicPlayer
-    music_player.register_voice_command_handler(voice_command_handler)
-    logger.info("VoiceCommandHandler único registrado en MusicPlayer")
+        extensions_ok = True
+        try:
+            await load_extensions(bot)
+            logger.info("Extensiones cargadas correctamente")
+        except Exception as e:
+            extensions_ok = False
+            log_exception("Error al cargar extensiones", e)
 
-    # Verificar estado de cookies de YouTube al arrancar
-    cookie_health = check_cookies_health(config.COOKIES_PATH)
-    logger.info(f"[Cookies] {cookie_health['message']}")
-    if cookie_health["status"] in ("expired", "expiring_soon", "missing"):
-        logger.warning("Las cookies de YouTube requieren atención. Ejecuta scripts/refresh_cookies.sh")
+        # Cargar modulo de traduccion (separado del music bot)
+        try:
+            if "translator.commands" not in getattr(bot, "extensions", {}):
+                await bot.load_extension("translator.commands")
+            logger.info("Modulo de traduccion cargado correctamente")
+        except Exception as e:
+            extensions_ok = False
+            log_exception("Error al cargar el modulo de traduccion", e)
 
-    # Iniciar monitor periódico de cookies (revisa cada 24h y avisa al owner por DM)
-    cookie_monitor = CookieMonitor(bot, check_interval_hours=24)
-    cookie_monitor.start()
-    logger.info("CookieMonitor iniciado (verificación cada 24 horas)")
+        # Sincronizar los comandos slash con Discord una sola vez por arranque
+        try:
+            synced = await bot.tree.sync()
+            logger.info(f"Sincronizados {len(synced)} comandos slash")
+        except Exception as e:
+            extensions_ok = False
+            log_exception("Error al sincronizar comandos slash", e)
 
-    # Cargar los mensajes automáticos cuando el bot esté listo
-    try:
-        await auto_message_system.load_auto_messages()
-        logger.info("Sistema de mensajes automáticos cargado")
-    except Exception as e:
-        log_exception("Error al cargar mensajes automáticos", e)
+        await music_player.start_cleanup_task()
+        stt_queue_manager.start(bot.loop)
+
+        # Registrar la instancia única de VoiceCommandHandler en el MusicPlayer
+        music_player.register_voice_command_handler(voice_command_handler)
+        logger.info("VoiceCommandHandler único registrado en MusicPlayer")
+
+        # Verificar estado de cookies de YouTube al arrancar
+        cookie_health = check_cookies_health(config.COOKIES_PATH)
+        logger.info(f"[Cookies] {cookie_health['message']}")
+        if cookie_health["status"] in ("expired", "expiring_soon", "missing"):
+            logger.warning("Las cookies de YouTube requieren atención. Ejecuta scripts/refresh_cookies.sh")
+
+        # Iniciar monitor periódico de cookies una sola vez (revisa cada 24h y avisa al owner por DM)
+        if _cookie_monitor is None:
+            _cookie_monitor = CookieMonitor(bot, check_interval_hours=24)
+        _cookie_monitor.start()
+        logger.info("CookieMonitor iniciado (verificación cada 24 horas)")
+
+        # Cargar los mensajes automáticos cuando el bot esté listo
+        try:
+            await auto_message_system.load_auto_messages()
+            logger.info("Sistema de mensajes automáticos cargado")
+        except Exception as e:
+            log_exception("Error al cargar mensajes automáticos", e)
+
+        if extensions_ok:
+            _startup_initialized = True
 
 # 4. Comando de prueba adicional para verificar que los slash commands funcionan
 @bot.tree.command(name="ping", description="Comprueba si el bot está respondiendo")
@@ -169,8 +192,11 @@ async def join(ctx):
             return
             
         voice_channel = ctx.author.voice.channel
-        await music_player.join_voice_channel(voice_channel)
-        await ctx.send(f"Me he unido a {voice_channel.name}")
+        joined = await music_player.join_voice_channel(voice_channel)
+        if joined:
+            await ctx.send(f"Me he unido a {voice_channel.name}")
+        else:
+            await ctx.send("No pude unirme al canal de voz.")
     except Exception as e:
         log_exception("Error en comando join", e)
         await ctx.send("No pude unirme al canal de voz.")
@@ -374,8 +400,11 @@ async def slash_join(interaction: discord.Interaction):
             
         voice_channel = interaction.user.voice.channel
         await interaction.response.defer(thinking=True)
-        await music_player.join_voice_channel(voice_channel)
-        await interaction.followup.send(f"Me he unido a {voice_channel.name}")
+        joined = await music_player.join_voice_channel(voice_channel)
+        if joined:
+            await interaction.followup.send(f"Me he unido a {voice_channel.name}")
+        else:
+            await interaction.followup.send("No pude unirme al canal de voz.", ephemeral=True)
     except Exception as e:
         log_exception("Error en comando slash join", e)
         if interaction.response.is_done():

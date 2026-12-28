@@ -175,6 +175,8 @@ class CookieMonitor:
 
     def start(self):
         """Inicia la tarea de monitoreo en segundo plano."""
+        if self._task is not None and not self._task.done():
+            return
         self._task = asyncio.create_task(self._monitor_loop())
         logger.info("CookieMonitor iniciado.")
 

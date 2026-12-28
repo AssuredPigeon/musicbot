@@ -40,7 +40,8 @@ class DevCommands(commands.Cog):
             logger.error(f"Error al sincronizar comandos slash: {e}")
             await ctx.send(f"Error al sincronizar: {str(e)}")
 
-def setup(bot):
+async def setup(bot):
     """Configuración del módulo"""
-    bot.add_cog(DevCommands(bot))
+    if bot.get_cog("DevCommands") is None:
+        await bot.add_cog(DevCommands(bot))
     logger.info("Módulo de comandos de desarrollo cargado")
