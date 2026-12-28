@@ -1,48 +1,42 @@
-# Security & Privacy Controls — Sewy
+# Security & Privacy Controls — Sewy (`0.2.0-beta.2` Candidate)
 
-Sewy handles live microphone audio, speech transcripts, internal HTTP requests, and user preferences. The Gate 0A Beta release enforces defensive defaults across audio capture, logging, SQLite persistence, and the internal HTTP endpoint.
+Sewy handles live microphone audio, speech transcripts, internal HTTP requests, and user preferences. The `0.2.0-beta.2` candidate enforces defensive privacy-by-default controls across DAVE decryption, audio capture, STT processing, logging, SQLite persistence, and the internal HTTP endpoint.
 
 ---
 
-## 1. Authorized & Bounded Audio Capture
+## 1. DAVE Fail-Closed Reception (`utils/dave_guard.py`)
+- When optional `discord-ext-voice-recv` PR #65 is installed, `utils/dave_guard.py` enforces fail-closed packet decryption: packets rejected by DAVE (`UnencryptedWhenPassthroughDisabled` or decryption errors) are dropped and never forwarded to Opus.
+- Capture readiness checks verify active DAVE protocol negotiation (`proto >= 1`, `ready`, `can_encrypt`) before authorizing inbound voice capture.
+
+## 2. Authorized, Bounded & Consent-Scoped Audio Capture
 - **`DiscordAudioSink`** (`modules/voice_receiver.py`) only buffers PCM packets for explicitly authorized `user_id`s. An empty `allowed_users` set captures **no one**.
-- **`TranslatorAudioSink`** (`translator/audio_sink.py`) tracks `active_users`. When the last participant leaves, the set becomes empty (`set()`), never `None`, preventing accidental capture of non-participating channel members.
-- Both sinks cap per-user PCM accumulation (`DEFAULT_MAX_BUFFER_BYTES`: ~16 s stereo 48 kHz in `DiscordAudioSink`, ~10 s in `TranslatorAudioSink`) to bound memory consumption and discard excess data safely.
+- **`TranslatorAudioSink`** (`translator/audio_sink.py`) tracks `active_users` (never widened to `None`), propagates per-user monotonic `consent_gen` end-to-end through `_tts_player_loop()`, and enforces aggregate per-user byte budgets covering active, pending, queued, and in-flight `ndarray.nbytes`.
+- Voice command capture processes audio in RAM without writing temporary WAV files during local STT.
 
-## 2. Log Hygiene & Temporary Audio Cleanup
-- Literal user speech transcripts are omitted from operational `INFO`/`DEBUG` logs and error messages.
-- Voice command capture and TTS synthesis write to unique temporary WAV/MP3 files that are removed in `finally` blocks, including on task cancellation or write errors.
+## 3. Best-Effort `0x00` Wiping & Thread-Safe Buffer Ownership
+- `zero_bytearray()` and `zero_numpy_array()` overwrite application-owned mutable audio buffers with `0x00` on revoke, cancel, error, drain, and completion paths.
+- `STTQueueManager.transcribe()` isolates a private copy of submitted `numpy.ndarray` inputs by default (or takes explicit exclusive ownership via `take_buffer_ownership=True`). Once dispatched to the native worker thread, **only** the worker's `finally` block wipes the buffer after native inference returns, eliminating use-after-wipe races on `CancelledError` or `asyncio.run()` shutdown.
+- **Limitation:** Immutable `bytes` returned by external libraries, internal temporary arrays inside DSP/inference libraries, and allocator arenas cannot be guaranteed cryptographically erased in CPython.
 
-## 3. Opt-In, Atomic Translation History (`translator/database.py`)
+## 4. Revocation During Load, Offline Mode & External API Policy
+- Lazy `backend.load()` runs separately from inference with a revocation barrier on the event loop plus a thread-safe `cancel_event` check in both backends, preventing revoked audio from starting inference after model loading finishes.
+- **No automatic external API fallback:** When `WHISPER_USE_API=false`, local STT failures never route audio to OpenAI's API.
+- **Offline mode (`STT_LOCAL_FILES_ONLY=true`):** Enforced fail-closed in both `faster_whisper` and `openai_whisper` (`STTOfflineModelMissingError` raised before calling `whisper.load_model()` if local model files are missing).
+
+## 5. Log Hygiene & End-to-End Exception Sanitization
+- Literal speech transcripts and raw audio samples are excluded from operational logs.
+- STT errors are sanitized through `STTErrorCode` and `sanitize_stt_error()`, returning controlled `<code_name>:<ExceptionClass>` identifiers instead of arbitrary third-party exception messages.
+- Consumer paths (`modules/voice_processor.py`, `modules/intent_processor.py`, `translator/stt.py`, `translator/manager.py`, `utils/stt_backends.py`, `utils/stt_queue.py`) log exception class names only on STT, intent, OpenAI client initialization, and PyTorch thread-configuration failures.
+
+## 6. Opt-In, Atomic Translation History (`translator/database.py`)
 - Translation history storage is **disabled by default** (`save_history = 0`).
-- Users control storage explicitly via `/translate history_optin enabled:True|False`:
-  - `False` disables persistence and atomically purges existing translation history for that user.
-  - `/translate history` verifies `save_history` before querying stored entries.
-  - In-flight translation writes re-check consent inside SQLite at write time, preventing a revocation during processing from being overwritten by a late write.
-- **Atomic schema & migration safety:**
-  - `init_db()` and `save_user_settings()` use `isolation_level=None` with explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transactions to serialize concurrent writers and prevent partial DDL+DML state.
-  - Schema versioning uses `PRAGMA user_version` (`SCHEMA_VERSION = 1`).
-  - Legacy databases missing `save_history` atomically add the column with `DEFAULT 0` and purge pre-consent history.
-  - **Policy B (unversioned partial/ambiguous schemas):** If `save_history` already exists while `user_version < 1`, existing history is purged once, `save_history` is reset to `0`, and `user_version` is set to `1` so users explicitly re-consent.
-  - Databases with `user_version > SCHEMA_VERSION` raise `RuntimeError` without mutating data.
-  - Rollback failures are logged using exception class names (`type(rb_exc).__name__`) without leaking sensitive payloads.
-- **Strict flag validation:** `_normalize_strict_flag()` accepts only `bool` or exact `int` values `0`/`1`, rejecting subclasses such as `IntEnum` and malformed inputs.
-- **Cancellation semantics:** Documented against `aiosqlite`'s FIFO worker thread (cancelling before `COMMIT` enqueues `ROLLBACK`; cancelling after `COMMIT` is enqueued preserves all-or-nothing atomicity).
+- `/translate history_optin enabled:True|False` enables storage or atomically disables & purges existing history for that user.
+- In-flight translation writes re-check consent atomically inside SQLite at write time.
+- `init_db()` and `save_user_settings()` use `isolation_level=None` with explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transactions, `PRAGMA user_version = 1`, Policy B purge on ambiguous unversioned schemas, future schema rejection, and strict `0`/`1`/`bool` flag validation.
 
-## 4. Internal HTTP Endpoint (`modules/transcription_server.py`)
-- **Loopback only:** Binds to `127.0.0.1:5050` (not intended for public internet exposure).
-- **Fail-closed authentication:**
-  - `.env.example` ships with `TRANSCRIPTION_API_TOKEN=` empty.
-  - When unset, `/transcription` rejects requests with HTTP `503`.
-  - When set, requests must provide the shared secret in `X-Transcription-Token`, compared in constant time via `hmac.compare_digest` (shared-token verification, not per-request HMAC signing; HTTP `401` on missing/mismatch).
-- **Input validation & caps:**
-  - `MAX_CONTENT_LENGTH = 16 KB` (HTTP `413` above limit).
-  - Strict JSON type checking (`user_id` and `guild_id` positive non-bool ints; non-empty string `transcription` capped at `300` chars).
-  - Parsed intents must belong to `ALLOWED_HTTP_INTENTS` (`play_song`, `pause`, `resume`, `skip`, `stop`, `volume`, `queue`, `help`).
-- **Idempotency & post-timeout cancellation gate:**
-  - Bounded `request_id` ledger (`LEDGER_TTL_S = 300.0`, `LEDGER_MAX_ENTRIES = 500`) prevents duplicate executions on retry.
-  - Calls into `bot.loop` via `asyncio.run_coroutine_threadsafe(..., timeout=8.0)` with an atomic cancellation event gate so timed-out requests abort before invoking `VoiceCommandHandler` if execution has not yet begun.
+## 7. Internal HTTP Endpoint (`modules/transcription_server.py`)
+- Loopback-only (`127.0.0.1:5050`), fail-closed `TRANSCRIPTION_API_TOKEN` auth (HTTP `503` when empty; constant-time comparison via `hmac.compare_digest` on `X-Transcription-Token`), `16 KB` cap, `300`-char text limit, `ALLOWED_HTTP_INTENTS` allow-list, and bounded `request_id` idempotency ledger with post-timeout cancellation gate.
 
-## 5. Secrets & Operational Hygiene
-- `.env`, `cookies.txt`, SQLite database files, and model caches are excluded via `.gitignore`.
+## 8. Secrets & Operational Hygiene
+- `.env`, `cookies.txt`, SQLite databases, and model caches are excluded via `.gitignore`.
 - CI runs with `permissions: contents: read` and requires zero Discord tokens, API keys, or cloud credentials.

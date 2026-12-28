@@ -1,35 +1,31 @@
 # Roadmap — Sewy (Discord Music Bot)
 
-Public milestone tracking for **Sewy**. Items marked *planned* are not yet implemented or live-validated.
+Public milestone tracking for **Sewy**. Items marked *pending* are not yet completed or live-validated.
 
 ---
 
-## Completed in Gate 0A Beta (`0.2.0-beta.1`)
-- Centralized `VoiceSessionManager` with lock separation, post-connect/post-move reconciliation, playback arbitration, and drained shutdown (`aclose()`).
-- Centralized `STTQueueManager` with single lazy Whisper instance, single-thread serialization, admission control, and overload hysteresis.
-- Authorized bounded `AudioSink` capture, log redaction, and temp WAV/MP3 cleanup on cancellation.
-- Opt-in translation history with atomic SQLite migrations (`BEGIN IMMEDIATE`, `PRAGMA user_version = 1`, Policy B purge, strict flag validation).
-- Hardened loopback `/transcription` API (fail-closed shared-token auth via `X-Transcription-Token` / `hmac.compare_digest`, caps, intent allow-list, idempotency).
-- `61`-test automated regression suite with GitHub Actions CI (Python `3.10` & `3.11`, real `aiosqlite` & `Flask`).
-- ARM64 offline validation with real installed dependencies (`TestDoubles=[]`) and isolated DAVE dependency evaluation.
+## Completed in `0.2.0-beta.2` Candidate (Blocks A–D on `dev/voice-dave-integration`)
+- **Block A — DAVE & isolation:** `discord.py[voice]==2.7.1`, pinned `davey==0.1.7`, optional `requirements-voice-recv.txt`, `utils/dave_guard.py`, multi-guild isolation, atomic session creation/reconciliation, and synchronous revocation.
+- **Block B — Audio & segmentation:** `scipy.signal.resample_poly`, `utils/audio_segmentation.py` (onset/pre-roll/trailing-silence/DTX), RAM-only voice commands, per-user `consent_gen`, coalesced dispatch queues, aggregate byte budgets, and `0x00` best-effort wiping.
+- **Block C — STT backends & safety:** Discord-agnostic `utils/stt_backends.py`, optional `faster-whisper` (`requirements-faster-whisper.txt`), post-`load()` revocation barrier, native-lifetime & generation-scoped shutdown (`P2.1` included), sanitized STT exceptions/logs, `STT_LOCAL_FILES_ONLY` fail-closed in both backends, and zero automatic local → external API fallback.
+- **Block D — Spanish commands & docs:** Unicode normalization preserving `ñ`, Spanish numbers (`0`–`100`), strengthened negation guards, title/artist preservation, removal of permissive keyword fallback, `test_block_d_intent_spanish.py`, and updated public documentation for the `0.2.0-beta.2` candidate.
+- **CI:** 6 GitHub Actions jobs across Python `3.10` and `3.11` (`176` base, `179` real `voice_recv` PR #65, `179` real `faster-whisper` API offline).
+
+## Completed Earlier in Gate 0A (`0.2.0-beta.1`)
+- Centralized `VoiceSessionManager` & `STTQueueManager`, opt-in atomic SQLite history (`PRAGMA user_version = 1`, Policy B), hardened loopback `/transcription` endpoint, and initial `61`-test regression suite.
 
 ---
 
-## Next Milestones (In Progress / Planned)
+## Next Milestones (Pending)
 
-### 1. Discord DAVE (E2EE) Compatibility — *In Progress*
-- Evaluate live outbound voice playback using `discord.py >= 2.7.0` + `davey`.
-- Verify live inbound DAVE audio reception and decryption strategy (tracking upstream `discord-ext-voice-recv` progress vs. pinned evaluated release).
-- Guard `VoiceSessionManager` connect/upgrade behavior cleanly when standard vs. receive-capable voice clients are needed.
-- Promote verified dependency pins in a dedicated development branch and Pull Request.
+### 1. Consolidated Candidate Review (`review/voice-dave-beta.2`) — *Pending*
+- Freeze candidate snapshot on `review/voice-dave-beta.2` for cross-block review before any merge to `main` or release tag.
 
-### 2. Live Discord Functional Validation — *Planned*
-- Validate end-to-end `/play`, `/skip`, `/stop`, queueing, and YouTube extraction (with refreshed cookies) in a live Discord guild.
-- Validate `/listen` hands-free voice commands and `/translate` speech-to-speech (`Whisper` -> `deep-translator` -> `edge-tts`) with multiple concurrent users.
-- Verify deferred disconnect races, reconnect recovery, and clean PM2 shutdown/restart behavior.
+### 2. Live Discord & Oracle Cloud ARM64 Validation — *Pending*
+- Validate live outbound playback, YouTube extraction (with refreshed cookies), inbound `/listen` commands, `/translate` (STT → translation → TTS) over active DAVE, live revocation, and memory stability under PM2 (`max_memory_restart: "1G"`).
 
-### 3. Controlled Post-Refactor Benchmarks — *Planned*
-- Re-run identical audio inputs and full-stack runtime conditions on ARM64 to publish apples-to-apples memory (`VmRSS`/`VmHWM`), latency, RTF, and event-loop jitter comparisons against the pre-refactor baseline.
+### 3. Controlled Post-Refactor Benchmarks — *Pending*
+- Re-run identical audio inputs and full-stack runtime conditions on ARM64 to publish apples-to-apples comparisons against the pre-refactor diagnostic baseline.
 
-### 4. Production Promotion (v1.0) — *Planned*
-- Promote Sewy from Beta to a tagged stable release once DAVE voice compatibility, live Discord scenarios, and controlled ARM64 benchmarks pass.
+### 4. Stable Public Release (`0.2.0`) — *Pending*
+- Promote from `0.2.0-beta.2` candidate to a tagged stable release only after consolidated review, live Discord/ARM64 validation, and controlled benchmarks pass.

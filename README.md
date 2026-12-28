@@ -1,15 +1,15 @@
 # Sewy — Voice-Controlled Discord Music Bot
 
-> **Status: Beta (Development Release — Gate 0A)**
+> **Status: `0.2.0-beta.2` Candidate (Development Release — Blocks A–D)**
 >
-> Core architecture, concurrency hardening, privacy controls, regression suite (`61/61`), and GitHub Actions CI are complete. **Discord DAVE (E2EE) live voice validation is currently in progress** — do not treat this release as stable or production-validated yet.
+> DAVE voice integration (`discord.py 2.7.1` + `davey 0.1.7` + fail-closed guard), DSP resampling & endpointing, configurable local STT backends (`openai_whisper` / optional `faster-whisper`), Spanish command normalization, `176` base automated tests (`179` with optional integrations), and **6 GitHub Actions CI jobs** are complete on the development branch. **Live Discord + Oracle ARM64 validation is still pending** — do not treat this candidate as stable or production-validated yet.
 
-[![Gate 0A Regression Tests](https://github.com/AssuredPigeon/musicbot/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/AssuredPigeon/musicbot/actions/workflows/tests.yml)
-![Status](https://img.shields.io/badge/status-beta%20(development)-orange)
+[![Regression Tests (Gate 0A + Blocks A-D)](https://github.com/AssuredPigeon/musicbot/actions/workflows/tests.yml/badge.svg?branch=dev/voice-dave-integration)](https://github.com/AssuredPigeon/musicbot/actions/workflows/tests.yml)
+![Status](https://img.shields.io/badge/status-0.2.0--beta.2%20candidate-orange)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11-blue)
-![Tests](https://img.shields.io/badge/regression%20tests-61%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/base%20tests-176%20passing-brightgreen)
 
-**Sewy** is a modular Discord bot for music playback, hands-free voice command control (OpenAI Whisper), and real-time speech-to-speech translation. Engineered as a backend systems project with explicit async concurrency guarantees, single-instance serialized speech inference, privacy-by-default persistence, and automated regression testing.
+**Sewy** is a modular Discord bot for music playback, hands-free voice command control (local Whisper / optional `faster-whisper`), and real-time speech-to-speech translation. Engineered with explicit async concurrency guarantees, single-instance serialized speech inference, privacy-by-default persistence, sanitized error handling, and automated CI regression testing.
 
 ---
 
@@ -17,22 +17,23 @@
 
 | Document | Scope |
 |---|---|
-| [Architecture](docs/ARCHITECTURE.md) | Module layout, `VoiceSessionManager`, `STTQueueManager`, playback arbitration, and shutdown lifecycle |
-| [Voice Processing](docs/VOICE_PROCESSING.md) | Audio capture sinks, VAD/resampling, Whisper queue, real-time translation pipeline, and **DAVE (E2EE) status** |
-| [Benchmarks](docs/BENCHMARKS.md) | Pre-refactor baseline diagnostics vs. preliminary offline post-refactor ARM64 validation (separate experimental conditions) |
-| [Testing & CI](docs/TESTING.md) | 61-test regression matrix, GitHub Actions workflow, ARM64 real-dependency verification, and offline vs. live scope |
-| [Security & Privacy](docs/SECURITY.md) | Capture authorization, log hygiene, opt-in SQLite history with atomic migrations, and loopback `/transcription` hardening |
-| [Roadmap](docs/ROADMAP.md) | Remaining validation work for Sewy (DAVE compatibility, live Discord verification, final benchmarks) |
-| [Changelog](CHANGELOG.md) | Gate 0A engineering milestones and Beta release notes |
+| [Architecture](docs/ARCHITECTURE.md) | Module layout, `VoiceSessionManager`, `STTQueueManager`, `STTBackend` abstraction, `AudioSegmenter`, and shutdown lifecycle |
+| [Voice Processing](docs/VOICE_PROCESSING.md) | DAVE (E2EE) status, `resample_poly` & endpointing/DTX, configurable local STT backends, Spanish `IntentProcessor`, and translation pipeline |
+| [Benchmarks](docs/BENCHMARKS.md) | Pre-refactor diagnostic baseline vs. preliminary offline ARM64 measurements (separate experimental conditions) |
+| [Testing & CI](docs/TESTING.md) | `176`/`179`-test regression matrix, 6-job GitHub Actions workflow, optional real-package checks, and offline vs. live boundary |
+| [Security & Privacy](docs/SECURITY.md) | DAVE fail-closed guard, per-user consent generations, thread-safe `0x00` buffer ownership, sanitized errors, offline mode, and `/transcription` hardening |
+| [Roadmap](docs/ROADMAP.md) | Status of `0.2.0-beta.2` candidate and remaining consolidated review / live Discord + ARM64 validation steps |
+| [Changelog](CHANGELOG.md) | Release notes for `0.2.0-beta.2` (Candidate), `0.2.0-beta.1`, and `0.1.0` |
 
 ---
 
-## Known Limitations (Beta)
+## Known Limitations (`0.2.0-beta.2` Candidate)
 
-- **Discord DAVE (E2EE) voice validation in progress:** Discord enforces DAVE end-to-end encryption on voice calls (since March 1, 2026). `requirements.txt` is currently pinned to `discord.py==2.5.2` and `discord-ext-voice-recv==0.4.2a145` while live outbound and inbound DAVE compatibility are being evaluated. See [docs/VOICE_PROCESSING.md](docs/VOICE_PROCESSING.md#discord-dave-e2ee-compatibility-status) for details.
-- **Offline vs. live validation:** Automated tests (`61/61`) and ARM64 offline audio/Whisper checks pass, but live Discord RTP/Opus playback, inbound DAVE voice commands, `edge-tts` delivery, and sustained multi-user sessions are **not yet validated**.
-- **Preliminary benchmarks only:** Post-refactor ARM64 measurements were collected offline with synthetic audio under conditions different from the initial diagnostic baseline; final head-to-head benchmarks are pending. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-- **No paid API keys required by default:** Local Whisper (`base`) runs on CPU without external transcription APIs; OpenAI API mode is opt-in.
+- **Live Discord & Oracle ARM64 validation pending:** Automated tests (`176` base / `179` optional real-package suites across Python `3.10` and `3.11`) pass in CI, including real `discord.py 2.7.1`, `davey 0.1.7`, optional `discord-ext-voice-recv` PR #65, and optional `faster-whisper` API signature checks. End-to-end live Discord RTP/Opus playback, inbound DAVE voice commands, `edge-tts` delivery, and sustained multi-user sessions on Oracle ARM64 are **not yet validated for this candidate**.
+- **Optional dependencies for voice receive and accelerated STT:** Core music playback runs with `requirements.txt` alone. Voice reception (`/listen` and `/translate`) requires the optional `requirements-voice-recv.txt`, and CTranslate2 INT8 STT requires the optional `requirements-faster-whisper.txt`.
+- **No automatic fallback to paid external APIs:** When `WHISPER_USE_API=false` (default), Sewy **never** falls back from a local STT backend to the OpenAI API. Missing optional backends fail closed locally.
+- **Preliminary benchmarks only:** Post-refactor ARM64 measurements in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) were collected offline under conditions different from the initial diagnostic baseline; final controlled head-to-head benchmarks remain pending.
+- **No release published yet:** `0.2.0-beta.2` is currently a development candidate awaiting consolidated review before tagging or merging.
 
 ---
 
@@ -40,53 +41,54 @@
 
 | Feature | Details |
 |---|---|
-| **Voice commands** | Control music playback by speaking — local Whisper (`base`) with single-instance serialized queue |
-| **Music playback** | YouTube search, Spotify metadata lookup, URL playback, per-guild isolated queues |
-| **Playback arbitration** | Explicit music-over-TTS ownership tokens, preemption windows, and deferred disconnects |
-| **Authorized audio capture** | Per-user `AudioSink` allow-lists with bounded byte buffers and thread-safe event-loop dispatch |
-| **LRU audio cache** | Avoids redundant downloads while protecting in-use audio files until playback threads finish |
-| **Real-time translation** | Speech-to-speech pipeline (`Whisper` -> `deep-translator` -> `edge-tts`) with personal glossaries |
-| **Privacy-by-default history** | Translation history is **opt-in** (`save_history = 0` by default) with atomic SQLite migration and purge |
-| **Hardened internal endpoint** | Loopback-only Flask `/transcription` API with fail-closed shared-token auth (`X-Transcription-Token` via `hmac.compare_digest`), caps, and idempotency ledger |
-| **Automated regression suite** | `61` concurrency, lifecycle, privacy, and security tests enforced by GitHub Actions (Python `3.10` & `3.11`) |
+| **DAVE-compatible voice stack** | `discord.py[voice]==2.7.1` + pinned `davey==0.1.7` + fail-closed DAVE decryption guard (`utils/dave_guard.py`) |
+| **DSP & speech endpointing** | Antialiased `scipy.signal.resample_poly` (`48 kHz -> 16 kHz`), VAD onset/pre-roll/trailing-silence segmentation, DTX gap handling (`utils/audio_segmentation.py`) |
+| **Configurable local STT** | Discord-agnostic `STTBackend` interface (`auto`, `faster_whisper`, `openai_whisper`) with single lazy load, serialized worker, separated timings, and zero automatic external API fallback |
+| **Spanish voice commands** | Unicode normalization preserving `ñ`, spoken Spanish numbers (`0`–`100`), negation guards, courtesy prefix/suffix handling, and reduced false `play_song` triggers |
+| **Music playback & arbitration** | YouTube search, Spotify metadata, URL playback, per-guild queues, LRU cache protection, music-over-TTS ownership tokens, and deferred disconnects |
+| **Real-time translation** | Speech-to-speech pipeline (`STT` -> `deep-translator` -> `edge-tts`) with per-user consent generations, bounded dispatch queues, and personal glossaries |
+| **Privacy by default** | RAM-only voice commands, best-effort `0x00` wiping with thread-safe worker buffer ownership, sanitized STT exceptions/logs, and opt-in SQLite history (`save_history = 0`) |
+| **Hardened internal endpoint** | Loopback-only Flask `/transcription` API with fail-closed `X-Transcription-Token` auth (`hmac.compare_digest`), caps, intent allow-list, and idempotency ledger |
+| **Automated CI** | `6` GitHub Actions jobs across Python `3.10` & `3.11`: base (no optional `faster-whisper`/`voice_recv`), real `voice_recv` PR #65, and real `faster-whisper` API check |
 
 ---
 
 ## Architecture Overview
 
 ```text
-+-------------------------------------------------------------------+
-|                        Discord Gateway                            |
-|                  (discord.py / WebSocket)                         |
-+-------------------------------+-----------------------------------+
-                                |
-                   +------------v------------+
-                   |       Bot Client        |  modules/bot_client.py
-                   |   Slash + Prefix cmds   |  main.py (coordinated shutdown)
-                   +----+---------------+----+
-                        |               |
-       +----------------v---+       +---v--------------------+
-       | VoiceSessionManager|       |    STTQueueManager     |
-       | utils/             |       |    utils/stt_queue.py  |
-       | - VC lifecycle     |       | - Single lazy Whisper  |
-       | - Sink ownership   |       | - Serialized worker    |
-       | - Playback arbiter |       | - Overload hysteresis  |
-       | - Deferred disc.   |       | - Lag / RTF telemetry  |
-       +---+------------+---+       +---+----------------+---+
-           |            |               ^                ^
-   +-------v------+   +-v---------------+-+   +----------+---------+
-   | MusicPlayer  |   |   Voice Pipeline  |   | Translator Session |
-   | modules/     |   | modules/          |   | translator/        |
-   | Queue / LRU  |   | DiscordAudioSink  |   | TranslatorAudioSink|
-   | Spotify / YT |   | VoiceReceiver     |   | deep-translator    |
-   | History DB   |   | IntentProcessor   |   | edge-tts           |
-   +--------------+   | VoiceCmdHandler   |   | SQLite (opt-in)    |
-                      +---------+---------+   +--------------------+
-                                ^
-                      +---------+---------+
-                      | Flask Endpoint    |  modules/transcription_server.py
-                      | 127.0.0.1:5050    |  X-Transcription-Token + 16 KB cap
-                      +-------------------+
++----------------------------------------------------------------------+
+|                          Discord Gateway                             |
+|                (discord.py 2.7.1 + davey 0.1.7)                      |
++----------------------------------+-----------------------------------+
+                                   |
+                      +------------v------------+
+                      |       Bot Client        |  modules/bot_client.py
+                      |   Slash + Prefix cmds   |  main.py (coordinated shutdown)
+                      +----+---------------+----+
+                           |               |
+          +----------------v---+       +---v--------------------+
+          | VoiceSessionManager|       |    STTQueueManager     |
+          | utils/             |       |    utils/stt_queue.py  |
+          | - VC lifecycle     |       | - STTBackend interface |
+          | - DAVE ready guard |       | - Generation-scoped    |
+          | - Sink ownership   |       |   shutdown & restart   |
+          | - Playback arbiter |       | - Exclusive worker     |
+          | - Deferred disc.   |       |   buffer ownership     |
+          +---+------------+---+       | - Sanitized errors     |
+              |            |           +---+----------------+---+
+      +-------v------+   +-v---------------+-+   +----------+---------+
+      | MusicPlayer  |   |   Voice Pipeline  |   | Translator Session |
+      | modules/     |   | modules/          |   | translator/        |
+      | Queue / LRU  |   | DiscordAudioSink  |   | TranslatorAudioSink|
+      | Spotify / YT |   | AudioSegmenter    |   | deep-translator    |
+      | History DB   |   | IntentProcessor   |   | edge-tts           |
+      +--------------+   | VoiceCmdHandler   |   | SQLite (opt-in)    |
+                         +---------+---------+   +--------------------+
+                                   ^
+                         +---------+---------+
+                         | Flask Endpoint    |  modules/transcription_server.py
+                         | 127.0.0.1:5050    |  X-Transcription-Token + 16 KB cap
+                         +-------------------+
 ```
 
 For full invariants, lock hierarchy, state machines, and shutdown ordering, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -114,23 +116,28 @@ python -m venv .venv
 .venv\Scripts\activate        # Windows
 # source .venv/bin/activate   # Linux / macOS
 
-# 3. Install dependencies
+# 3. Install base dependencies (music playback + local openai-whisper)
 pip install -r requirements.txt
 
-# 4. Configure environment variables
+# 4. Optional: enable voice reception (/listen and /translate)
+pip install --no-deps -r requirements-voice-recv.txt
+
+# 5. Optional: enable accelerated local faster-whisper (CTranslate2 INT8)
+pip install -r requirements-faster-whisper.txt
+
+# 6. Configure environment variables
 cp .env.example .env
 # Edit .env with your credentials
 
-# 5. Run the bot
+# 7. Run the bot
 python main.py
 ```
 
 ### Running the Regression Suite
 
 ```bash
-# Requires real flask and aiosqlite for full coverage
-pip install "flask>=3.0,<4" "aiosqlite>=0.20,<1"
-python -m unittest discover -s tests -v
+pip install "flask>=3.0,<4" "aiosqlite>=0.20,<1" "discord.py[voice]==2.7.1" "davey==0.1.7" "numpy>=1.24.0" "scipy>=1.10.0"
+python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ### Docker
@@ -178,14 +185,16 @@ docker run --env-file .env sewy-musicbot
 
 | Spoken example | Action |
 |---|---|
-| `"reproduce Shape of You"` | Play `"Shape of You"` |
-| `"pausa"` | Pause playback |
-| `"continua"` | Resume playback |
-| `"salta"` | Skip current song |
-| `"deten la musica"` | Stop and disconnect |
-| `"volumen 70"` | Set volume to 70% |
+| `"reproduce Niña Bonita"` | Play `"niña bonita"` (accents and `ñ` preserved) |
+| `"pon la de no me dejes"` | Play song titles containing `"no"` |
+| `"pausa"` / `"pausa la música, por favor"` | Pause playback |
+| `"continúa la música"` / `"reanuda"` | Resume playback |
+| `"salta"` / `"siguiente canción"` | Skip current song |
+| `"detén la música"` / `"apaga la música"` | Stop playback |
+| `"volumen 70"` / `"pon el volumen a setenta y cinco"` | Set volume (supports digits and Spanish words `0`–`100`) |
+| `"sube el volumen al cien por ciento"` | Set volume to 100% |
 | `"muestra la cola"` | Show queue |
-| `"deten escucha"` | Deactivate voice command mode |
+| `"ayuda"` | List available voice commands |
 
 ---
 
@@ -205,9 +214,26 @@ SPOTIFY_CLIENT_SECRET=your_spotify_client_secret_here
 # Database
 DATABASE_URL=sqlite:///musicbot.db
 
-# Speech-to-Text (local Whisper by default; OpenAI API optional)
+# Speech-to-Text (local by default; NEVER falls back automatically to external API)
 WHISPER_USE_API=false
 OPENAI_API_KEY=your_openai_api_key_here
+
+# Optional local STT backend configuration
+# Values: auto | faster_whisper | openai_whisper
+# - auto: uses faster_whisper when installed, otherwise openai_whisper
+# STT_BACKEND=auto
+# STT_MODEL_SIZE=base
+# STT_MODEL_PATH=
+# STT_DEVICE=cpu
+# STT_COMPUTE_TYPE=int8
+# STT_CPU_THREADS=2
+# STT_BEAM_SIZE=1
+# STT_BEST_OF=1
+# STT_TEMPERATURE=0.0
+# STT_CONDITION_ON_PREVIOUS_TEXT=false
+# STT_VAD_FILTER=false
+# STT_LOCAL_FILES_ONLY=false  # true = fail-closed without network downloads in both backends
+# STT_DOWNLOAD_ROOT=
 
 # Internal loopback HTTP endpoint /transcription
 # Empty = disabled (fail-closed, HTTP 503). Set a long random secret to enable.
@@ -230,18 +256,13 @@ YouTube may require authenticated cookies to avoid bot detection and rate limiti
 
 ## Deployment Notes (ARM64 / PM2)
 
-Sewy is designed to run on a constrained **Oracle Cloud ARM64** VM (`2 vCPUs`, `~11.7 GB RAM`, `4 GB swap`, `Oracle Linux Server 8.10`) under **PM2** with a configured memory restart threshold (`max_memory_restart: "1G"` in `musicbot_pm2.json`).
+Sewy is designed to run on a constrained **Oracle Cloud ARM64** VM (`2 vCPUs`, `~11.7 GB RAM`, `4 GB swap`, `Oracle Linux Server 8.10`, `glibc 2.28`) under **PM2** with a configured memory restart threshold (`max_memory_restart: "1G"` in `musicbot_pm2.json`).
 
-```bash
-pm2 start musicbot_pm2.json
-pm2 status
-pm2 logs discord-musicbot
-```
-
-> Live deployment of the Gate 0A Beta release is intentionally deferred until Discord DAVE (E2EE) validation is completed.
+- `requirements-faster-whisper.txt` includes Python `3.10` upper-bound markers for `onnxruntime` and `av` compatible with Oracle Linux 8 ARM64 (`glibc 2.28`).
+- Live deployment of `0.2.0-beta.2` is intentionally deferred until consolidated review and live Discord validation are completed.
 
 ---
 
 ## License & Status
 
-Developed by AssuredPigeon as **Sewy**, a Beta voice-controlled Discord music bot. Production stability claims are withheld until live DAVE voice validation and comparative benchmarks are complete.
+Developed by AssuredPigeon as **Sewy**, a Beta voice-controlled Discord music bot. Production stability claims are withheld until consolidated review, live DAVE voice validation, and controlled ARM64 benchmarks are complete.

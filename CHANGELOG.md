@@ -2,6 +2,36 @@
 
 All notable public changes to **Sewy** (Discord Music Bot) are documented in this file.
 
+## [0.2.0-beta.2] — Candidate (Blocks A–D, Unreleased)
+
+> **Status: Development Candidate (NOT tagged, merged, or live-validated).** Consolidated review and live Discord + Oracle ARM64 validation are still pending.
+
+### Added
+- **DAVE voice stack & guard (Block A):** Upgraded `discord.py[voice]==2.7.1` with pinned `davey==0.1.7`, added optional `requirements-voice-recv.txt` (`discord-ext-voice-recv` PR #65), and added `utils/dave_guard.py` (fail-closed decryption guard and DAVE readiness check).
+- **DSP & speech endpointing (Block B):** Added `scipy>=1.10.0`, antialiased `scipy.signal.resample_poly` (`48 kHz -> 16 kHz`) in `utils/audio_utils.py`, `utils/audio_segmentation.py` (`AudioSegmenter` with onset frames, pre-roll, trailing silence, and DTX gap handling), and bounded coalesced dispatch queues in `TranslatorAudioSink`.
+- **Configurable local STT backends (Block C):** Added Discord-agnostic `utils/stt_backends.py` (`STTBackend`, `STTBackendConfig`, `OpenAIWhisperBackend`, optional `FasterWhisperBackend`), optional `requirements-faster-whisper.txt`, separated timing metrics (`model_load_s`, `queue_wait_s`, `inference_s`/`latency_s`, `total_s`), and `STT_*` configuration options in `config.py` / `.env.example`.
+- **Expanded automated regression suite & CI:** Added `tests/test_block_a_dave_and_guild_isolation.py`, `tests/voice_recv_real_integration_tests.py`, `tests/test_block_b_audio_segmentation.py`, `tests/test_block_c_stt_backends.py`, `tests/faster_whisper_real_integration_tests.py`, and `tests/test_block_d_intent_spanish.py`. Expanded GitHub Actions to **6 jobs** across Python `3.10` and `3.11` (`176` base tests, `179` in real `voice_recv` and optional `faster-whisper` jobs).
+
+### Changed
+- **Multi-guild & revocation safety (Block A):** Atomic session creation (`get_or_create_session()`), safe empty-session reconciliation, synchronous revocation on `/stop_listen` and `/translate leave`, and pre-`defer()` request tickets.
+- **RAM-only voice commands & consent isolation (Block B):** Voice command audio stays in RAM with best-effort `0x00` wiping; translator tracks per-user monotonic `consent_gen` end-to-end and enforces aggregate per-user byte budgets including in-flight `ndarray.nbytes`.
+- **STT safety, privacy & lifecycle (Block C):**
+  - Strictly forbids automatic fallback from local STT backends to the external OpenAI API.
+  - Consumes `faster-whisper` lazy segment generators completely inside the worker thread.
+  - Enforces post-`load()` cancellation barriers with event-loop affinity and thread-safe `cancel_event` propagation.
+  - Tracks real native worker lifetime separately from `asyncio.Future` cancellation so `shutdown()` / `asyncio.run()` never wipe active buffers or unload models prematurely.
+  - Handles idle/early worker cancellation, interrupted/concurrent `shutdown()`, and Python `3.10` compatibility (`asyncio.gather(lag_task, return_exceptions=True)`).
+  - Scopes shutdown/finalization by lifecycle generation (`_lifecycle_gen`) so overlapping restarts never receive stale `ShutdownResult` values.
+  - Sanitizes STT exceptions/logs end-to-end via `STTErrorCode` and `sanitize_stt_error()`.
+  - Enforces `STT_LOCAL_FILES_ONLY=true` fail-closed in both `faster_whisper` and `openai_whisper` backends.
+- **Spanish `IntentProcessor` improvements (Block D):** Unicode normalization preserving `ñ`, spoken Spanish numbers (`0`–`100`) for volume, optional courtesy prefixes/suffixes, control-before-`play_song` precedence, strengthened negation guards, preservation of song/artist accents and embedded negations, removal of the permissive `TRIGGER_KEYWORDS` fallback, and sanitized error logging.
+- **Public documentation:** Updated `README.md`, `CHANGELOG.md`, `docs/ARCHITECTURE.md`, `docs/VOICE_PROCESSING.md`, `docs/TESTING.md`, `docs/SECURITY.md`, and `docs/ROADMAP.md`.
+
+### Known Issues / Pending Validation
+- Consolidated review on `review/voice-dave-beta.2` is pending.
+- Live Discord voice validation (outbound music playback, inbound `/listen` commands, `/translate` STT->TR->TTS) and sustained Oracle ARM64 runtime verification remain pending before tagging a stable `0.2.0` release.
+- Controlled post-refactor head-to-head benchmarks on ARM64 remain pending.
+
 ## [0.2.0-beta.1] — Gate 0A (Beta Development Release)
 
 > **Status: Beta (NOT production-validated).** Live Discord **DAVE (E2EE)** voice compatibility testing is still in progress.
@@ -15,17 +45,11 @@ All notable public changes to **Sewy** (Discord Music Bot) are documented in thi
 - **Public engineering documentation:** `ARCHITECTURE.md`, `VOICE_PROCESSING.md`, `BENCHMARKS.md`, `TESTING.md`, `SECURITY.md`, and `ROADMAP.md`.
 
 ### Changed
-- **Authorized bounded audio capture:** `DiscordAudioSink` (`modules/voice_receiver.py`) and `TranslatorAudioSink` (`translator/audio_sink.py`) now enforce explicit per-user authorization (empty allow-list captures no one), bounded byte buffers (`DEFAULT_MAX_BUFFER_BYTES`), and thread-safe dispatch via `loop.call_soon_threadsafe(...)`.
-- **Opt-in atomic translation persistence:** `translator/database.py` now defaults `save_history = 0`, tracks `PRAGMA user_version = 1`, executes migrations and partial preference updates inside explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transactions (`isolation_level=None`), enforces Policy B purge on ambiguous unversioned schemas, rejects future schema versions without mutation, and validates flags strictly (`bool` or exact `int` `0`/`1`).
-- **Hardened `/transcription` endpoint:** `modules/transcription_server.py` enforces loopback binding (`127.0.0.1:5050`), fail-closed `TRANSCRIPTION_API_TOKEN` authentication via `hmac.compare_digest` (HTTP `503` when unset), `16 KB` payload cap, `300`-char text limit, intent allow-list (`ALLOWED_HTTP_INTENTS`), and `request_id` idempotency with an atomic post-timeout cancellation gate.
+- **Authorized bounded audio capture:** `DiscordAudioSink` (`modules/voice_receiver.py`) and `TranslatorAudioSink` (`translator/audio_sink.py`) enforce explicit per-user authorization, bounded byte buffers, and thread-safe dispatch via `loop.call_soon_threadsafe(...)`.
+- **Opt-in atomic translation persistence:** `translator/database.py` defaults `save_history = 0`, tracks `PRAGMA user_version = 1`, executes migrations and partial preference updates inside explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transactions, enforces Policy B purge on ambiguous unversioned schemas, rejects future schema versions without mutation, and validates flags strictly.
+- **Hardened `/transcription` endpoint:** `modules/transcription_server.py` enforces loopback binding (`127.0.0.1:5050`), fail-closed `TRANSCRIPTION_API_TOKEN` authentication via `hmac.compare_digest`, `16 KB` payload cap, `300`-char text limit, intent allow-list (`ALLOWED_HTTP_INTENTS`), and `request_id` idempotency with post-timeout cancellation gating.
 - **Coordinated shutdown & cleanup:** `main.py`, `modules/bot_client.py`, `modules/music_player.py`, `modules/voice_commands.py`, and `translator/manager.py` coordinate task draining, unique temp WAV/MP3 cleanup on cancellation, and multi-guild `guild_id` propagation.
 - **Log hygiene:** Removed literal speech transcripts from operational `INFO`/`DEBUG` logs and error messages.
-- **Test compatibility:** Audio playback assertions in `tests/test_block_0a_regression.py` now use constructor spies instead of stub-specific attributes, enabling `61/61` execution against real `discord.py` on ARM64.
-- **`.env.example`:** Default `TRANSCRIPTION_API_TOKEN=` left empty (fail-closed).
-
-### Known Issues / Pending Validation
-- **Discord DAVE (E2EE):** `requirements.txt` remains pinned to `discord.py==2.5.2` and `discord-ext-voice-recv==0.4.2a145` while live outbound (`discord.py 2.7.1` + `davey`) and inbound voice-receive compatibility are being tested.
-- **Live Discord runtime & final benchmarks:** Pending completion after DAVE compatibility is validated in a live voice channel.
 
 ## [0.1.0] — Pre-Gate 0A Baseline
 - Initial Discord music bot with YouTube/Spotify playback, LRU cache, local/API Whisper voice commands, Flask `/transcription` endpoint, and real-time translation module.
