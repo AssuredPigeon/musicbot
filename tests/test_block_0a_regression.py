@@ -439,6 +439,10 @@ def _probe_or_stub_deps():
                 sys.modules["spotipy.oauth2"].SpotifyClientCredentials = object
             elif mod_name == "yt_dlp":
                 m.YoutubeDL = object
+            elif mod_name == "requests":
+                m.RequestException = type("RequestException", (Exception,), {})
+                m.get = None
+                m.post = None
             sys.modules[mod_name] = m
             STUBBED_MODULES.append(mod_name)
 
