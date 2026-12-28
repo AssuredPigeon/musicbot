@@ -277,7 +277,7 @@ class IntentProcessor:
         self._negation_guard = re.compile(
             r"^(?:no|nunca|jamas|tampoco|mejor\s+no)\b"
             r"(?:(?:\s+\w+){0,3}\s+"
-            r"(?:reproduc\w*|pong\w*|pon|play|escuch\w*|toc\w*|paus\w*|salt\w*|skip|"
+            r"(?:reproduc\w*|reproduz\w*|pong\w*|pon|play|escuch\w*|toc\w*|paus\w*|salt\w*|skip|"
             r"cambi\w*|termin\w*|deten\w*|par\w*|sub\w*|baj\w*|ajust\w*|reanud\w*|"
             r"continu\w*|sig\w*|apag\w*|nada|ningun\w*)\b|\s*$)"
         )
@@ -286,7 +286,7 @@ class IntentProcessor:
         # No bloquea títulos con negación embebida ("no woman no cry", "no me dejes", "no me olvides").
         self._trailing_cancel_guard = re.compile(
             r"(?:^|\s)(?:mejor\s+no|olvidalo|dejalo(?:\s+asi)?|cancela(?:\s+eso)?|"
-            r"(?:(?:y|pero)\s+)?no\s+(?:reproduc\w*|pong\w*|hagas|ejecut\w*|paus\w*|salt\w*|sub\w*|baj\w*)"
+            r"(?:(?:y|pero)\s+)?no\s+(?:reproduc\w*|reproduz\w*|pong\w*|hagas|ejecut\w*|paus\w*|salt\w*|sub\w*|baj\w*)"
             r"(?:\s+\w+){0,2})$"
         )
 

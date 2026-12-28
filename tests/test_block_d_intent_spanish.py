@@ -1,18 +1,20 @@
-"""Bloque D — Regresiones públicas independientes para IntentProcessor en español.
+"""Bloque D — Regresiones públicas independientes para IntentProcessor en español (Rondas 1 y 2).
 
 Cubre:
-  1. Normalización Unicode, puntuación y preservación estricta de la letra ñ.
-  2. Comandos musicales positivos con/sin tildes y cortesía opcional.
-  3. Conversión de números en español (0–100) y prioridad de volume sobre play_song.
-  4. Protección contra negaciones y reducción de falsos play_song.
-  5. Entradas conversacionales y ambiguas -> unknown.
-  6. Preservación de títulos musicales, artistas y negaciones dentro de títulos.
-  7. Compatibilidad con VoiceCommandHandler, ALLOWED_HTTP_INTENTS y logs sanitizados.
+  1. Normalización Unicode NFC/NFD preservando estrictamente la letra ñ y Ñ (P1.16).
+  2. Comandos musicales positivos con/sin tildes, cortesía opcional y ejemplos del README.
+  3. Conversión y validación estricta de números en español (0–100) sin fallthrough (P1.13).
+  4. Validación defensiva en VoiceCommandHandler, MusicPlayer._process_basic_voice_command() y /transcription.
+  5. Protección contra negaciones iniciales, cortesía y cancelaciones finales explícitas (P1.14).
+  6. Preservación de títulos musicales, artistas, paréntesis, tildes, ñ y 'de' inicial (P1.15).
+  7. Reducción conservadora de ambigüedad en queue y toca/tocar (P2.2).
+  8. Logs sanitizados ante excepciones internas.
 """
 
 from __future__ import annotations
 
 import logging
+import unicodedata
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -25,11 +27,12 @@ from modules.intent_processor import (
     normalize_spanish_text,
     parse_spanish_number,
 )
+from modules.music_player import MusicPlayer
 from modules.voice_commands import VoiceCommandHandler
 
 
 class TestBlockDSpanishNormalizationAndNumbers(unittest.TestCase):
-    def test_normalize_spanish_preserves_enye_and_strips_accents(self):
+    def test_normalize_spanish_preserves_enye_nfc_and_nfd(self):
         self.assertEqual(normalize_spanish_text("¡Continúa la Música!"), "continua la musica")
         self.assertEqual(normalize_spanish_text("Niña Bonita"), "niña bonita")
         self.assertEqual(normalize_spanish_text("¿Año Nuevo en España?"), "año nuevo en españa")
@@ -37,14 +40,23 @@ class TestBlockDSpanishNormalizationAndNumbers(unittest.TestCase):
         self.assertEqual(normalize_spanish_text(""), "")
         self.assertEqual(normalize_spanish_text("   ¡¿...?!   "), "")
 
-    def test_parse_spanish_numbers_0_to_100(self):
-        cases = [
+        nfc = unicodedata.normalize("NFC", "Niña Año Sueño")
+        nfd = unicodedata.normalize("NFD", "Niña Año Sueño")
+        self.assertNotEqual(nfc, nfd)
+        self.assertEqual(normalize_spanish_text(nfc), "niña año sueño")
+        self.assertEqual(normalize_spanish_text(nfd), "niña año sueño")
+
+    def test_parse_spanish_numbers_0_to_100_and_invalid_rejected(self):
+        valid_cases = [
             ("0", 0),
+            ("0%", 0),
             ("cero", 0),
             ("50", 50),
             ("50%", 50),
             ("cincuenta", 50),
             ("setenta y cinco", 75),
+            ("100", 100),
+            ("100%", 100),
             ("cien", 100),
             ("cien por ciento", 100),
             ("dieciséis", 16),
@@ -58,13 +70,28 @@ class TestBlockDSpanishNormalizationAndNumbers(unittest.TestCase):
             ("treinta y uno", 31),
             ("noventa y nueve", 99),
         ]
-        for raw, expected in cases:
+        for raw, expected in valid_cases:
             with self.subTest(raw=raw):
                 self.assertEqual(parse_spanish_number(raw), expected)
 
-        for non_numeric in ("", "alto", "música", "más fuerte", "treinta y nada"):
-            with self.subTest(non_numeric=non_numeric):
-                self.assertIsNone(parse_spanish_number(non_numeric))
+        invalid_cases = [
+            "",
+            "-0",
+            "-5",
+            "101",
+            "999",
+            "12.5",
+            "12,5",
+            "ciento veinte",
+            "al máximo",
+            "alto",
+            "música",
+            "más fuerte",
+            "treinta y nada",
+        ]
+        for invalid in invalid_cases:
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(parse_spanish_number(invalid))
 
 
 class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
@@ -92,6 +119,9 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
             ("apaga la música", "stop"),
             ("para todo", "stop"),
             ("muestra la cola", "queue"),
+            ("enseña la cola", "queue"),
+            (unicodedata.normalize("NFD", "Enseña la cola"), "queue"),
+            ("¿Qué hay en la cola?", "queue"),
             ("qué canciones hay en la cola", "queue"),
             ("cola", "queue"),
             ("ayuda", "help"),
@@ -104,19 +134,46 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res["intent"], expected_intent)
                 self.assertEqual(res["entities"], [])
 
-    async def test_volume_commands_and_priority_over_play_song(self):
-        cases = [
+    async def test_readme_voice_command_examples(self):
+        readme_cases = [
+            ("reproduce Niña Bonita", "play_song", [{"type": "song", "value": "niña bonita"}]),
+            ("pon la de no me dejes", "play_song", [{"type": "song", "value": "la de no me dejes"}]),
+            ("pausa", "pause", []),
+            ("pausa la música, por favor", "pause", []),
+            ("continúa la música", "resume", []),
+            ("reanuda", "resume", []),
+            ("salta", "skip", []),
+            ("siguiente canción", "skip", []),
+            ("detén la música", "stop", []),
+            ("apaga la música", "stop", []),
+            ("volumen 70", "volume", [{"type": "volume_level", "value": 70}]),
+            ("pon el volumen a setenta y cinco", "volume", [{"type": "volume_level", "value": 75}]),
+            ("sube el volumen al cien por ciento", "volume", [{"type": "volume_level", "value": 100}]),
+            ("muestra la cola", "queue", []),
+            ("ayuda", "help", []),
+        ]
+        for text, expected_intent, expected_entities in readme_cases:
+            with self.subTest(text=text):
+                res = await self.ip.process_text(text)
+                self.assertEqual(res["intent"], expected_intent)
+                self.assertEqual(res["entities"], expected_entities)
+
+    async def test_volume_bounds_and_no_fallthrough_to_play_song_or_max(self):
+        valid_cases = [
+            ("volumen 0", 0),
+            ("pon el volumen a 0%", 0),
+            ("baja el volumen a cero", 0),
             ("volumen 50", 50),
             ("volumen cincuenta", 50),
             ("pon el volumen a 50", 50),
             ("pon el volumen a setenta y cinco", 75),
             ("sube el volumen al cien por ciento", 100),
-            ("baja el volumen a cero", 0),
+            ("pon el volumen a 100%", 100),
             ("volumen veintidos", 22),
             ("ajusta el volumen a dieciséis", 16),
             ("cambia el volumen a treinta por favor", 30),
         ]
-        for text, expected_level in cases:
+        for text, expected_level in valid_cases:
             with self.subTest(text=text):
                 res = await self.ip.process_text(text)
                 self.assertEqual(res["intent"], "volume")
@@ -126,11 +183,55 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_bare["intent"], "volume")
         self.assertEqual(res_bare["entities"], [])
 
-        # Complemento conversacional no numérico no debe forzar volume
-        res_chat = await self.ip.process_text("volumen está muy raro hoy")
-        self.assertEqual(res_chat["intent"], "unknown")
+        # P1.13: volúmenes inválidos JAMÁS deben disparar set_volume(1.0) ni play_song
+        mp = AsyncMock()
+        handler = VoiceCommandHandler(bot=None, music_player=mp)
+        invalid_volume_phrases = [
+            "volumen 999",
+            "pon el volumen a 101",
+            "pon el volumen a -5",
+            "pon el volumen a ciento veinte",
+            "pon el volumen a 12.5",
+            "pon el volumen a 12,5",
+            "pon el volumen al máximo",
+            "volumen está muy raro hoy",
+        ]
+        for phrase in invalid_volume_phrases:
+            with self.subTest(invalid_phrase=phrase):
+                res = await self.ip.process_text(phrase)
+                self.assertEqual(res["intent"], "unknown")
+                self.assertEqual(res["entities"], [])
+                await handler.handle_voice_command(1, 10, res["intent"], res["entities"], phrase)
+        self.assertEqual(mp.set_volume.await_count, 0)
+        self.assertEqual(mp.play_song.await_count, 0)
 
-    async def test_negations_and_empty_targets_avoid_false_actions(self):
+        # Extremos válidos llegan exactamente a 0.0 y 1.0
+        for phrase, expected_float in (("baja el volumen a cero", 0.0), ("pon el volumen a 100%", 1.0)):
+            res = await self.ip.process_text(phrase)
+            await handler.handle_voice_command(1, 10, res["intent"], res["entities"], phrase)
+        self.assertEqual([c.args[0] for c in mp.set_volume.await_args_list], [0.0, 1.0])
+
+        # Validación defensiva directa en VoiceCommandHandler y MusicPlayer._process_basic_voice_command
+        mp_def = AsyncMock()
+        handler_def = VoiceCommandHandler(bot=None, music_player=mp_def)
+        fake_player = MusicPlayer.__new__(MusicPlayer)
+        fake_player.set_volume = AsyncMock(return_value="ok")
+        fake_player._notify_user = AsyncMock()
+        for bad_val in (999, 101, -5, True, False, "50", 12.5, None):
+            with self.subTest(bad_val=bad_val):
+                reply = await handler_def.handle_voice_command(
+                    1, 10, "volume", [{"type": "volume_level", "value": bad_val}], "volumen"
+                )
+                self.assertIn("0 al 100", reply)
+                await fake_player._process_basic_voice_command(
+                    10, 1, "volume", [{"type": "volume_level", "value": bad_val}]
+                )
+        self.assertEqual(mp_def.set_volume.await_count, 0)
+        self.assertEqual(fake_player.set_volume.await_count, 0)
+
+    async def test_negations_courtesy_and_trailing_cancellations(self):
+        mp = AsyncMock()
+        handler = VoiceCommandHandler(bot=None, music_player=mp)
         cases = [
             "no reproduzcas nada",
             "por favor no pongas música",
@@ -140,6 +241,13 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
             "jamás detengas la música",
             "mejor no",
             "no pongas nada",
+            "pon nada por favor",
+            "reproduce nada, por favor",
+            "pon ninguna canción, por favor",
+            "pon música, mejor no",
+            "pon música y no reproduzcas nada",
+            "pon rock, olvídalo",
+            "reproduce jazz, déjalo así",
             "reproduce nada",
             "pon nada",
             "reproduce",
@@ -150,13 +258,21 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
                 res = await self.ip.process_text(text)
                 self.assertEqual(res["intent"], "unknown")
                 self.assertEqual(res["entities"], [])
+                await handler.handle_voice_command(1, 10, res["intent"], res["entities"], text)
+        self.assertEqual(mp.play_song.await_count, 0)
+        self.assertEqual(mp.set_volume.await_count, 0)
 
     async def test_conversational_and_ambiguous_inputs_return_unknown(self):
+        mp = AsyncMock()
+        handler = VoiceCommandHandler(bot=None, music_player=mp)
         cases = [
             "hola, ¿cómo estás?",
             "me gusta mucho esta música",
             "qué buena canción",
             "¿qué pasa?",
+            "¿Qué hay?",
+            "Toca trabajar mañana",
+            "Toca esperar a que termine",
             "para qué sirve esto",
             "quiero dormir",
             "japon musica anime",
@@ -172,18 +288,30 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
                 res = await self.ip.process_text(text)
                 self.assertEqual(res["intent"], "unknown")
                 self.assertEqual(res["entities"], [])
+                await handler.handle_voice_command(1, 10, res["intent"], res["entities"], text)
+        self.assertEqual(mp.play_song.await_count, 0)
+        self.assertEqual(mp.get_queue.await_count, 0)
 
-    async def test_song_titles_artists_and_embedded_negations_preserved(self):
+    async def test_song_titles_artists_parentheses_and_embedded_negations_preserved(self):
         cases = [
+            ("Pon De Música Ligera", "de música ligera"),
+            ("Pon De Música Ligera de Soda Stereo", "de música ligera de soda stereo"),
+            ("Pon la canción de Soda Stereo", "soda stereo"),
+            ("Reproduce Sweet Dreams (Are Made of This)", "sweet dreams (are made of this)"),
+            ("Reproduce Despacito, por favor", "despacito"),
             ("pon la de no me dejes", "la de no me dejes"),
             ("reproduce No Woman No Cry", "no woman no cry"),
+            ("pon No me olvides", "no me olvides"),
+            ("pon No Te Apartes De Mí", "no te apartes de mí"),
             ("reproduce Shape of You", "shape of you"),
             ("pon música de japon", "música de japon"),
             ("reproduce Niña Bonita de Chino y Nacho", "niña bonita de chino y nacho"),
+            (unicodedata.normalize("NFD", "Reproduce Niña Bonita"), "niña bonita"),
             ("pon Canción de Otoño - Silvio Rodríguez", "canción de otoño - silvio rodríguez"),
             ("reproduce Don't Stop Me Now", "don't stop me now"),
             ("reprodúceme Sueño de Año Nuevo", "sueño de año nuevo"),
             ("quiero escuchar La Canción", "la canción"),
+            ("Toca la canción Despacito", "despacito"),
         ]
         for text, expected_song in cases:
             with self.subTest(text=text):
@@ -219,7 +347,6 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
         mp.play_song.assert_awaited_once_with("niña bonita", 1, guild_id=10)
         mp.set_volume.assert_awaited_once_with(0.5, 10)
 
-        # Excepción interna con centinela no debe filtrarse en logs
         sentinel = "FRASE_PRIVADA_INTENT_CENTINELA_99"
         captured: list[str] = []
 
