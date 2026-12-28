@@ -43,6 +43,16 @@ MAX_PENDING_SPEECH_PER_USER = 4
 DTX_POLL_INTERVAL_S = 0.10
 
 
+@dataclass
+class _ActiveTTSPlayback:
+    user_id: int
+    job_token: int
+    consent_gen: int | None
+    playback_token: int
+    voice_client: Any
+    done_event: asyncio.Event
+
+
 class TranslatorSession:
     """
     Sesion de traduccion para un guild.
@@ -92,6 +102,8 @@ class TranslatorSession:
         self._tts_task: asyncio.Task[Any] | None = None
         self._dtx_poll_task: asyncio.Task[Any] | None = None
         self._text_channel_id: int | None = None
+        self._user_text_channels: dict[tuple[int, int], int] = {}
+        self._active_tts: _ActiveTTSPlayback | None = None
 
         # Métricas fail-closed thread-safe en cierre de loop
         self._closed_loop_metrics_lock = threading.Lock()
@@ -225,7 +237,7 @@ class TranslatorSession:
                     "Sesión de traducción cancelada antes de activarse."
                 )
             if user_id is not None:
-                self.add_user(user_id)
+                self.add_user(user_id, text_channel_id=text_channel_id)
             release_pending_translate_join(join_ticket)
             return
 
@@ -248,7 +260,7 @@ class TranslatorSession:
             # Re-check bajo lock: si otra solicitud concurrente ya activó el sink, reutilizarlo
             if self._can_reuse_active_sink(voice_channel):
                 if user_id is not None:
-                    self.add_user(user_id)
+                    self.add_user(user_id, text_channel_id=text_channel_id)
                 release_pending_translate_join(join_ticket)
                 return
 
@@ -311,7 +323,7 @@ class TranslatorSession:
             self._active_op_id = op_id
             self._listening_active = True
             if user_id is not None:
-                self.add_user(user_id)
+                self.add_user(user_id, text_channel_id=text_channel_id)
             release_pending_translate_join(join_ticket)
 
             if self._tts_task is None or self._tts_task.done():
@@ -386,6 +398,51 @@ class TranslatorSession:
         for uid in tracked:
             self._user_consent_gen[uid] = self._user_consent_gen.get(uid, 0) + 1
 
+    def _stop_active_tts_if_matches(
+        self,
+        *,
+        user_id: int | None = None,
+        max_gen_exclusive: int | None = None,
+    ) -> bool:
+        """Detiene exclusivamente el clip TTS activo que coincida con usuario/generación y token (P0.14)."""
+        active = self._active_tts
+        if active is None:
+            return False
+        if user_id is not None and active.user_id != user_id:
+            return False
+        if (
+            max_gen_exclusive is not None
+            and active.consent_gen is not None
+            and active.consent_gen >= max_gen_exclusive
+        ):
+            return False
+        if (
+            self._vsm.get_playback_owner(self.guild_id) != "tts"
+            or self._vsm.get_playback_token(self.guild_id) != active.playback_token
+        ):
+            return False
+
+        self._active_tts = None
+        self._vsm.release_playback(
+            self.guild_id,
+            playback_token=active.playback_token,
+            owner="tts",
+        )
+        stop_fn = getattr(active.voice_client, "stop", None)
+        if callable(stop_fn):
+            try:
+                stop_fn()
+            except Exception as exc:
+                logger.warning(
+                    "Error deteniendo clip TTS revocado (code=tts_stop_error, guild=%s, user=%s, exc=%s).",
+                    self.guild_id,
+                    active.user_id,
+                    type(exc).__name__,
+                )
+        if not active.done_event.is_set():
+            active.done_event.set()
+        return True
+
     def _handle_sink_revoked(self):
         """Llamado por VoiceSessionManager si /listen toma el control del sink."""
         self._start_gen += 1
@@ -395,6 +452,9 @@ class TranslatorSession:
         self._active_op_id = None
         self._session_token = None
         self._bump_all_consent_generations()
+        self._user_text_channels.clear()
+        self._text_channel_id = None
+        self._stop_active_tts_if_matches()
         if self._dtx_poll_task and not self._dtx_poll_task.done():
             self._dtx_poll_task.cancel()
         self._dtx_poll_task = None
@@ -422,6 +482,9 @@ class TranslatorSession:
         self._active_op_id = None
         self._bump_all_consent_generations()
         self._active_users.clear()
+        self._user_text_channels.clear()
+        self._text_channel_id = None
+        self._stop_active_tts_if_matches()
         self._wipe_pending_speech()
         if self.sink is not None:
             self.sink.set_active_users(set())
@@ -491,7 +554,7 @@ class TranslatorSession:
 
         logger.info(f"[Guild {self.guild_id}] Sesion de traduccion detenida.")
 
-    def add_user(self, user_id: int):
+    def add_user(self, user_id: int, *, text_channel_id: int | None = None):
         is_new_authorization = user_id not in self._active_users
         if is_new_authorization:
             new_gen = self._user_consent_gen.get(user_id, 0) + 1
@@ -500,6 +563,13 @@ class TranslatorSession:
             self._user_consent_gen[user_id] = new_gen
         else:
             new_gen = self._user_consent_gen.get(user_id, 0)
+        for k in [k for k in self._user_text_channels.keys() if k[0] == user_id and k[1] < new_gen]:
+            self._user_text_channels.pop(k, None)
+        bound_ch = text_channel_id if text_channel_id is not None else (
+            self._text_channel_id if is_new_authorization else None
+        )
+        if bound_ch is not None:
+            self._user_text_channels[(user_id, new_gen)] = bound_ch
         self._active_users.add(user_id)
         if self.sink:
             self.sink.sync_user_generation(user_id, new_gen)
@@ -511,6 +581,9 @@ class TranslatorSession:
             new_gen = max(new_gen, self.sink.get_user_generation(user_id) + 1)
         self._user_consent_gen[user_id] = new_gen
         self._active_users.discard(user_id)
+        for k in [k for k in self._user_text_channels.keys() if k[0] == user_id]:
+            self._user_text_channels.pop(k, None)
+        self._stop_active_tts_if_matches(user_id=user_id, max_gen_exclusive=new_gen)
         self._wipe_pending_speech(user_id, max_gen_exclusive=new_gen)
         self._cancel_user_workers(user_id, max_gen_exclusive=new_gen)
         if self.sink:
@@ -793,10 +866,17 @@ class TranslatorSession:
                         len(translated),
                     )
 
-                    # 3. Enviar al canal de texto y revalidar antes de sintetizar
+                    # 3. Enviar al canal de texto del usuario/generación y revalidar antes de sintetizar (P0.13)
                     deferred = not self._can_play_tts()
                     await self._send_to_text_channel(
-                        user_id, text, translated, detected_lang, target_lang, deferred_tts=deferred
+                        user_id,
+                        text,
+                        translated,
+                        detected_lang,
+                        target_lang,
+                        deferred_tts=deferred,
+                        job_token=job_token,
+                        consent_gen=effective_gen,
                     )
                     if not self._is_current(user_id, job_token, effective_gen):
                         self._wipe_pending_speech(exact_key=wkey)
@@ -911,7 +991,11 @@ class TranslatorSession:
                         continue
 
                     source = None
+                    active_tts: _ActiveTTSPlayback | None = None
                     try:
+                        if not self._is_current(user_id, job_token, consent_gen):
+                            logger.debug("[%s] Clip TTS revocado justo antes de play().", user_id)
+                            continue
                         source = discord.FFmpegPCMAudio(audio_path)
                         done = asyncio.Event()
                         loop = asyncio.get_running_loop()
@@ -954,9 +1038,20 @@ class TranslatorSession:
                                     exc,
                                 )
 
+                        active_tts = _ActiveTTSPlayback(
+                            user_id=user_id,
+                            job_token=job_token,
+                            consent_gen=consent_gen,
+                            playback_token=pb_token,
+                            voice_client=vc_selected,
+                            done_event=done,
+                        )
+                        self._active_tts = active_tts
                         vc_selected.play(source, after=_after)
                         await done.wait()
                     finally:
+                        if active_tts is not None and self._active_tts is active_tts:
+                            self._active_tts = None
                         if source is not None:
                             cleanup_fn = getattr(source, "cleanup", None)
                             if callable(cleanup_fn):
@@ -988,15 +1083,41 @@ class TranslatorSession:
         src_lang: str,
         tgt_lang: str,
         deferred_tts: bool = False,
+        *,
+        job_token: int | None = None,
+        consent_gen: int | None = None,
     ):
-        """Muestra la traduccion en el canal de texto."""
-        if not self._text_channel_id:
+        """Muestra la traduccion exclusivamente en el canal de texto vinculado a (user_id, consent_gen) (P0.13)."""
+        effective_gen = (
+            self._user_consent_gen.get(user_id, 0) if consent_gen is None else int(consent_gen)
+        )
+        if job_token is not None and not self._is_current(user_id, job_token, effective_gen):
+            return
+        target_channel_id = self._user_text_channels.get((user_id, effective_gen))
+        if not target_channel_id:
             return
         guild = self.bot.get_guild(self.guild_id)
         if not guild:
             return
-        channel = guild.get_channel(self._text_channel_id)
+        channel = guild.get_channel(target_channel_id)
         if not channel:
+            return
+        ch_guild = getattr(channel, "guild", None)
+        if ch_guild is not None and getattr(ch_guild, "id", None) != self.guild_id:
+            return
+        if callable(getattr(guild, "get_member", None)) and callable(
+            getattr(channel, "permissions_for", None)
+        ):
+            member = guild.get_member(user_id)
+            if member is not None:
+                perms = channel.permissions_for(member)
+                if (
+                    getattr(perms, "view_channel", None) is False
+                    or getattr(perms, "read_messages", None) is False
+                ):
+                    return
+
+        if job_token is not None and not self._is_current(user_id, job_token, effective_gen):
             return
 
         try:
