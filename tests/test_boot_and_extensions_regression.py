@@ -1,0 +1,372 @@
+"""Boot, extension loading, reconnection idempotency, and join regressions.
+
+Covers live-boot defects found on Oracle ARM64 with discord.py 2.7.1:
+  - P1.19: translator.commands duplicate bot.tree.add_command(cog.translate_group).
+  - P2.8: dev_commands.setup() async + awaited caller in bot_client.load_extensions().
+  - P2.7: /join and !join respect join_voice_channel() boolean return.
+  - Reconnection idempotency in bot_client.on_ready() (single extension load,
+    single tree.sync, single cleanup task, single CookieMonitor).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import logging
+import os
+import tempfile
+import types
+import unittest
+import warnings
+from unittest.mock import AsyncMock, patch
+
+import tests.test_block_0a_regression as base_reg
+
+from modules import bot_client, dev_commands
+from translator import commands as tr_commands
+from translator import database as tr_db
+
+EXPECTED_TRANSLATE_SUBCOMMANDS = {
+    "join",
+    "leave",
+    "lang",
+    "voice",
+    "voices",
+    "status",
+    "history",
+    "history_optin",
+    "glossary_add",
+    "glossary_remove",
+    "glossary_list",
+}
+
+
+class _FakeCommandAlreadyRegistered(Exception):
+    pass
+
+
+class _FakeTree:
+    """Faithful minimal CommandTree that detects duplicate top-level registration."""
+
+    def __init__(self):
+        self._commands: dict[str, object] = {}
+        self.sync = AsyncMock(return_value=[])
+
+    def command(self, name=None, description=None, **_kwargs):
+        def decorator(fn):
+            cmd_name = name or fn.__name__
+            cmd = types.SimpleNamespace(name=cmd_name, description=description, callback=fn)
+            self.add_command(cmd)
+            return cmd
+
+        return decorator
+
+    def add_command(self, cmd):
+        cmd_name = getattr(cmd, "name", None)
+        if cmd_name in self._commands:
+            raise _FakeCommandAlreadyRegistered(f"Command '{cmd_name}' already registered.")
+        self._commands[cmd_name] = cmd
+
+    def get_command(self, name: str):
+        return self._commands.get(name)
+
+    def get_commands(self):
+        return list(self._commands.values())
+
+
+class _FakeOfflineBot:
+    """Faithful minimal commands.Bot used only on hosts without discord.py installed."""
+
+    def __init__(self):
+        self.user = types.SimpleNamespace(id=1586113752711962767, name="Sewy")
+        self.loop = None
+        self.cogs: dict[str, object] = {}
+        self.extensions: dict[str, object] = {}
+        self.tree = _FakeTree()
+        self.help_command = None
+        self.change_presence = AsyncMock()
+
+    async def add_cog(self, cog):
+        cog_name = cog.__class__.__name__
+        self.cogs[cog_name] = cog
+        # Emulate discord.py 2.7.1 Cog.__cog_app_commands_group__ auto-registration
+        for attr_name in dir(cog):
+            if attr_name.startswith("_"):
+                continue
+            val = getattr(cog, attr_name, None)
+            if val is not None and hasattr(val, "commands") and hasattr(val, "name"):
+                if isinstance(val.commands, list) and val.name == "translate":
+                    self.tree.add_command(val)
+
+    def get_cog(self, name: str):
+        return self.cogs.get(name)
+
+    async def load_extension(self, name: str):
+        if name in self.extensions:
+            raise RuntimeError(f"Extension '{name}' already loaded")
+        mod = importlib.import_module(name)
+        await mod.setup(self)
+        self.extensions[name] = mod
+
+
+def _has_real_discord() -> bool:
+    if "discord" not in base_reg.REAL_MODULES:
+        return False
+    import discord  # type: ignore
+
+    return bool(getattr(discord, "__version__", None)) and hasattr(discord, "Intents")
+
+
+def _make_test_bot():
+    if _has_real_discord():
+        import discord
+        from discord.ext import commands
+
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.voice_states = True
+        b = commands.Bot(command_prefix="!", intents=intents)
+        return b, True
+    return _FakeOfflineBot(), False
+
+
+def _get_translate_groups(target_bot) -> list:
+    return [c for c in target_bot.tree.get_commands() if getattr(c, "name", None) == "translate"]
+
+
+def _get_subcommand_names(group) -> set[str]:
+    cmds = getattr(group, "commands", [])
+    return {getattr(c, "name", None) for c in cmds}
+
+
+class _ErrorCaptureHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.records: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(self.format(record))
+
+
+class TestBootAndExtensionsRegression(unittest.IsolatedAsyncioTestCase):
+    async def _run_with_temp_db(self, coro_fn):
+        fd, tmp_db = tempfile.mkstemp(prefix="test_boot_tr_", suffix=".db")
+        os.close(fd)
+        try:
+            with patch.object(tr_db, "DB_PATH", tmp_db), patch.object(tr_commands, "init_db", tr_db.init_db):
+                await coro_fn()
+        finally:
+            try:
+                os.unlink(tmp_db)
+            except OSError:
+                pass
+
+    async def test_translator_extension_real_load_and_eleven_subcommands(self):
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            self.assertTrue(
+                _has_real_discord(),
+                "CI must execute translator.commands load test against real discord.py 2.7.1",
+            )
+
+        async def _inner():
+            target_bot, is_real = _make_test_bot()
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                await target_bot.load_extension("translator.commands")
+
+            runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+            self.assertEqual(runtime_warnings, [])
+            self.assertIn("translator.commands", target_bot.extensions)
+            self.assertIsNotNone(target_bot.get_cog("TranslatorCog"))
+
+            groups = _get_translate_groups(target_bot)
+            self.assertEqual(len(groups), 1)
+            if is_real:
+                self.assertEqual(_get_subcommand_names(groups[0]), EXPECTED_TRANSLATE_SUBCOMMANDS)
+            else:
+                # Verify source defines all 11 subcommands even when discord.app_commands is stubbed
+                src_path = os.path.abspath(tr_commands.__file__)
+                with open(src_path, "r", encoding="utf-8") as f:
+                    src = f.read()
+                for sub in EXPECTED_TRANSLATE_SUBCOMMANDS:
+                    self.assertIn(f'name="{sub}"', src)
+
+        await self._run_with_temp_db(_inner)
+
+    async def test_dev_commands_async_setup_without_runtime_warning(self):
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            self.assertTrue(
+                _has_real_discord(),
+                "CI must execute dev_commands.setup() against real discord.py 2.7.1",
+            )
+
+        target_bot, _is_real = _make_test_bot()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            await dev_commands.setup(target_bot)
+            # Second invocation must remain idempotent
+            await dev_commands.setup(target_bot)
+
+        runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        self.assertEqual(runtime_warnings, [])
+        self.assertIsNotNone(target_bot.get_cog("DevCommands"))
+
+    async def test_on_ready_full_boot_and_reconnection_idempotency_real_discord(self):
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            self.assertTrue(
+                _has_real_discord(),
+                "CI must execute on_ready() boot & reconnect test against real discord.py 2.7.1",
+            )
+
+        async def _inner():
+            target_bot, is_real = _make_test_bot()
+            if is_real:
+                target_bot.change_presence = AsyncMock()
+                target_bot.tree.sync = AsyncMock(return_value=[])
+            target_bot.loop = asyncio.get_running_loop()
+
+            saved_bot = bot_client.bot
+            saved_init = bot_client._startup_initialized
+            saved_lock = bot_client._startup_lock
+            saved_monitor = bot_client._cookie_monitor
+            saved_cleanup = bot_client.music_player.cleanup_task
+
+            err_handler = _ErrorCaptureHandler()
+            err_handler.setFormatter(logging.Formatter("%(name)s:%(levelname)s:%(message)s"))
+            root_logger = logging.getLogger()
+            root_logger.addHandler(err_handler)
+
+            try:
+                bot_client.bot = target_bot
+                bot_client._startup_initialized = False
+                bot_client._startup_lock = None
+                bot_client._cookie_monitor = None
+                bot_client.music_player.cleanup_task = None
+
+                with warnings.catch_warnings(record=True) as caught, patch.object(
+                    bot_client.auto_message_system, "load_auto_messages", new_callable=AsyncMock
+                ), patch.object(
+                    bot_client.stt_queue_manager, "start"
+                ), patch.object(
+                    bot_client,
+                    "check_cookies_health",
+                    return_value={"status": "ok", "message": "ok"},
+                ), patch.object(
+                    bot_client.music_player, "register_voice_command_handler"
+                ):
+                    warnings.simplefilter("always", RuntimeWarning)
+
+                    # 1st connection
+                    await bot_client.on_ready()
+
+                    self.assertIsNotNone(target_bot.get_cog("DevCommands"))
+                    self.assertIsNotNone(target_bot.get_cog("WelcomeSystem"))
+                    self.assertIsNotNone(target_bot.get_cog("TicketSystem"))
+                    self.assertIsNotNone(target_bot.get_cog("TicketAdmin"))
+                    self.assertIsNotNone(target_bot.get_cog("TranslatorCog"))
+                    self.assertEqual(len(_get_translate_groups(target_bot)), 1)
+                    if is_real:
+                        self.assertEqual(
+                            _get_subcommand_names(_get_translate_groups(target_bot)[0]),
+                            EXPECTED_TRANSLATE_SUBCOMMANDS,
+                        )
+                    self.assertIsNotNone(target_bot.tree.get_command("help"))
+                    self.assertEqual(target_bot.tree.sync.await_count, 1)
+
+                    first_cleanup_task = bot_client.music_player.cleanup_task
+                    first_monitor = bot_client._cookie_monitor
+                    first_monitor_task = first_monitor._task if first_monitor is not None else None
+                    self.assertIsNotNone(first_cleanup_task)
+                    self.assertIsNotNone(first_monitor_task)
+
+                    # 2nd connection (simulated reconnect)
+                    await bot_client.on_ready()
+
+                    self.assertIs(bot_client.music_player.cleanup_task, first_cleanup_task)
+                    self.assertIs(bot_client._cookie_monitor, first_monitor)
+                    self.assertIs(bot_client._cookie_monitor._task, first_monitor_task)
+                    self.assertEqual(target_bot.tree.sync.await_count, 1)
+                    self.assertEqual(len(_get_translate_groups(target_bot)), 1)
+                    self.assertIsNotNone(target_bot.get_cog("DevCommands"))
+
+                runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+                self.assertEqual(runtime_warnings, [])
+                self.assertEqual(err_handler.records, [])
+            finally:
+                root_logger.removeHandler(err_handler)
+                if bot_client._cookie_monitor is not None:
+                    bot_client._cookie_monitor.stop()
+                    if bot_client._cookie_monitor._task is not None:
+                        try:
+                            await bot_client._cookie_monitor._task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                if bot_client.music_player.cleanup_task is not None:
+                    bot_client.music_player.cleanup_task.cancel()
+                    try:
+                        await bot_client.music_player.cleanup_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                bot_client.bot = saved_bot
+                bot_client._startup_initialized = saved_init
+                bot_client._startup_lock = saved_lock
+                bot_client._cookie_monitor = saved_monitor
+                bot_client.music_player.cleanup_task = saved_cleanup
+
+        await self._run_with_temp_db(_inner)
+
+    async def test_join_slash_and_prefix_respect_join_voice_channel_boolean_return(self):
+        fake_channel = types.SimpleNamespace(id=100, name="Pruebas")
+        fake_voice = types.SimpleNamespace(channel=fake_channel)
+
+        def _make_interaction():
+            resp = types.SimpleNamespace(
+                defer=AsyncMock(),
+                send_message=AsyncMock(),
+                is_done=lambda: True,
+            )
+            followup = types.SimpleNamespace(send=AsyncMock())
+            return types.SimpleNamespace(
+                user=types.SimpleNamespace(voice=fake_voice),
+                response=resp,
+                followup=followup,
+            )
+
+        def _make_ctx():
+            return types.SimpleNamespace(
+                author=types.SimpleNamespace(voice=fake_voice),
+                send=AsyncMock(),
+            )
+
+        slash_cb = getattr(bot_client.slash_join, "callback", bot_client.slash_join)
+        prefix_cb = getattr(bot_client.join, "callback", bot_client.join)
+
+        # Success case (True)
+        with patch.object(
+            bot_client.music_player, "join_voice_channel", new_callable=AsyncMock, return_value=True
+        ):
+            inter_ok = _make_interaction()
+            await slash_cb(inter_ok)
+            inter_ok.followup.send.assert_awaited_once_with("Me he unido a Pruebas")
+
+            ctx_ok = _make_ctx()
+            await prefix_cb(ctx_ok)
+            ctx_ok.send.assert_awaited_once_with("Me he unido a Pruebas")
+
+        # Failure case (False) — must NOT claim success
+        with patch.object(
+            bot_client.music_player, "join_voice_channel", new_callable=AsyncMock, return_value=False
+        ):
+            inter_fail = _make_interaction()
+            await slash_cb(inter_fail)
+            inter_fail.followup.send.assert_awaited_once_with(
+                "No pude unirme al canal de voz.", ephemeral=True
+            )
+
+            ctx_fail = _make_ctx()
+            await prefix_cb(ctx_fail)
+            ctx_fail.send.assert_awaited_once_with("No pude unirme al canal de voz.")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -342,7 +342,8 @@ def _probe_or_stub_deps():
             pass
 
         class _HelpCommand:
-            pass
+            def __init__(self, **_kw):
+                pass
 
         cmds_mod.Bot = _Bot
         cmds_mod.Cog = _Cog
@@ -362,10 +363,15 @@ def _probe_or_stub_deps():
 
         class _Group:
             def __init__(self, **kw):
-                pass
+                self.name = kw.get("name")
+                self.description = kw.get("description")
+                self.commands = []
 
             def command(self, *a, **kw):
-                return _cmd_dec(*a, **kw)
+                def _dec(fn):
+                    self.commands.append(types.SimpleNamespace(name=kw.get("name", fn.__name__), callback=fn))
+                    return fn
+                return _dec
 
         app_mod.Group = _Group
         app_mod.command = _cmd_dec
