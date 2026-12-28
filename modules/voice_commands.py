@@ -72,10 +72,12 @@ class VoiceCommandHandler:
 
             # ── Volumen ────────────────────────────────────────
             elif intent == "volume":
-                vol_entity = next((e for e in entities if e["type"] == "volume_level"), None)
-                if vol_entity:
-                    level = max(0, min(100, int(vol_entity["value"]))) / 100.0
-                    return await self.music_player.set_volume(level, guild_id)
+                vol_entity = next((e for e in entities if e.get("type") == "volume_level"), None)
+                if vol_entity is not None:
+                    raw_val = vol_entity.get("value")
+                    if isinstance(raw_val, int) and not isinstance(raw_val, bool) and 0 <= raw_val <= 100:
+                        level = raw_val / 100.0
+                        return await self.music_player.set_volume(level, guild_id)
                 return "🔊 Di un nivel de volumen del 0 al 100, por ejemplo: *'volumen 70'*"
 
             # ── Cola ───────────────────────────────────────────

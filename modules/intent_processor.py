@@ -2,6 +2,14 @@
 #
 # Intenciones soportadas (coinciden con VoiceCommandHandler y ALLOWED_HTTP_INTENTS):
 #   play_song, pause, resume, skip, stop, volume, queue, help, unknown
+#
+# Alcance público conservador:
+#   - Normalización Unicode NFC-first preservando estrictamente la letra 'ñ'.
+#   - Rango estricto de volumen 0–100 (sin fallthrough hacia play_song ante errores).
+#   - Protección ante negaciones iniciales y cancelaciones finales explícitas.
+#   - Preservación de títulos musicales, artistas, apóstrofos, guiones, paréntesis, tildes y ñ.
+#   - Frases coloquiales ambiguas con "pon" libre (p. ej. "pon atención", "pon la mesa")
+#     quedan documentadas como limitación conocida de un parser basado en reglas.
 
 from __future__ import annotations
 
@@ -76,9 +84,11 @@ _EMPTY_OR_NEGATIVE_TARGETS = {
     "algo",
 }
 
-_EDGE_PUNCT_RE = re.compile(r"^[\s¡!¿?.,;:\"'()\[\]{}]+|[\s¡!¿?.,;:\"'()\[\]{}]+$")
-_NOISE_PUNCT_RE = re.compile(r"[¡!¿?.,;:\"'()\[\]{}]")
+# Solo recorta delimitadores de oración al borde; preserva (), [], guiones y apóstrofos de títulos.
+_EDGE_PUNCT_RE = re.compile(r'^[\s¡!¿?.,;:"]+|[\s¡!¿?.,;:"]+$')
+_NOISE_PUNCT_RE = re.compile(r'[¡!¿?.,;:"()\[\]{}]')
 _SPACES_RE = re.compile(r"\s+")
+_DECIMAL_NUMBER_RE = re.compile(r"\d[.,]\d")
 _COURTESY_PREFIX_RE = re.compile(
     r"^(?:(?:oye|hey|hola|sewy|por\s+favor|disculpa|perd[oó]n)(?:[,:\s]+|$))+",
     re.IGNORECASE,
@@ -86,37 +96,54 @@ _COURTESY_PREFIX_RE = re.compile(
 _COURTESY_SUFFIX_RE = re.compile(r"(?:[,\s]+por\s+favor)+$", re.IGNORECASE)
 
 
+def _strip_accents_preserve_enye(text: str) -> str:
+    """Normaliza a NFC primero para preservar ñ/Ñ precompuestas y descompuestas (NFD)."""
+    if not text:
+        return ""
+    nfc_lower = unicodedata.normalize("NFC", text).lower()
+    protected = nfc_lower.replace("ñ", _ENYE_PLACEHOLDER)
+    decomposed = unicodedata.normalize("NFD", protected)
+    without_accents = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return without_accents.replace(_ENYE_PLACEHOLDER, "ñ")
+
+
 def normalize_spanish_text(text: str) -> str:
     """
     Normaliza texto en español para comparación de comandos:
-      - Convierte a minúsculas.
-      - Elimina tildes/diacríticos (NFD) preservando estrictamente la letra 'ñ'.
+      - Normaliza a NFC y convierte a minúsculas.
+      - Elimina tildes/diacríticos preservando estrictamente 'ñ' (NFC y NFD).
       - Retira puntuación de ruido y colapsa espacios múltiples.
     """
     if not text:
         return ""
-    lowered = text.lower().replace("ñ", _ENYE_PLACEHOLDER)
-    decomposed = unicodedata.normalize("NFD", lowered)
-    without_accents = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    restored = without_accents.replace(_ENYE_PLACEHOLDER, "ñ")
+    restored = _strip_accents_preserve_enye(text)
     cleaned = _NOISE_PUNCT_RE.sub(" ", restored)
     return _SPACES_RE.sub(" ", cleaned).strip()
 
 
 def _clean_display_text(text: str) -> str:
-    """Limpia puntuación externa y espacios preservando tildes, ñ, guiones y apóstrofos."""
+    """Normaliza a NFC, colapsa espacios y recorta solo delimitadores externos de oración."""
     if not text:
         return ""
-    collapsed = _SPACES_RE.sub(" ", text.strip().lower())
+    nfc = unicodedata.normalize("NFC", text)
+    collapsed = _SPACES_RE.sub(" ", nfc.strip().lower())
     return _EDGE_PUNCT_RE.sub("", collapsed).strip()
 
 
 def parse_spanish_number(phrase: str) -> int | None:
     """
-    Convierte un número en dígitos o palabras en español (rango 0–100) a entero.
-    Acepta sufijo opcional '%' o 'por ciento'. Devuelve None si no es numérico.
+    Convierte un número en dígitos o palabras en español al rango cerrado [0, 100].
+    Rechaza negativos (-5), decimales (12.5 / 12,5), valores > 100 y texto no numérico.
     """
-    norm = normalize_spanish_text(phrase.replace("%", " "))
+    if not phrase:
+        return None
+    raw = unicodedata.normalize("NFC", phrase).strip()
+    if not raw:
+        return None
+    if "-" in raw or _DECIMAL_NUMBER_RE.search(raw):
+        return None
+
+    norm = normalize_spanish_text(raw.replace("%", " "))
     if not norm:
         return None
     norm = re.sub(r"\s+por\s+ciento$", "", norm).strip()
@@ -124,7 +151,8 @@ def parse_spanish_number(phrase: str) -> int | None:
         return None
 
     if re.fullmatch(r"\d+", norm):
-        return int(norm)
+        value = int(norm)
+        return value if 0 <= value <= 100 else None
 
     if norm in _UNITS:
         return _UNITS[norm]
@@ -156,18 +184,14 @@ class IntentProcessor:
     """
 
     def __init__(self) -> None:
-        # Los patrones de control se evalúan sobre texto normalizado (sin tildes, ñ preservada)
-        # y ANTES de play_song para evitar falsos play_song en comandos como "pon el volumen a 50".
+        # Evaluado sobre texto sin tildes pero preservando '-', '.', ',' y '%' (P1.13)
+        self._volume_pattern = re.compile(
+            r"^(?:(?:sube|baja|ajusta|cambia|pon|poner|fija|establece)\s+(?:el\s+)?)?"
+            r"volumen(?:\s+(?:a|al|en))?(?:\s+(.+))?$"
+        )
+
+        # Controles distintos de volume (evaluados sobre texto normalizado con ñ preservada)
         self._control_intents: list[tuple[str, list[re.Pattern[str]]]] = [
-            (
-                "volume",
-                [
-                    re.compile(
-                        r"^(?:(?:sube|baja|ajusta|cambia|pon|poner|fija|establece)\s+(?:el\s+)?)?"
-                        r"volumen(?:\s+(?:a|al|en))?(?:\s+(.+))?$"
-                    ),
-                ],
-            ),
             (
                 "pause",
                 [
@@ -212,10 +236,13 @@ class IntentProcessor:
                 "queue",
                 [
                     re.compile(
-                        r"^(?:(?:muestra|mostrar|ver|lista|listar|ensena|ensenar|dime)\s+(?:la\s+)?)?"
+                        r"^(?:(?:muestra|mostrar|ver|lista|listar|enseña|enseñar|ensena|ensenar|dime)\s+(?:la\s+)?)?"
                         r"(?:cola|queue|lista)(?:\s+de\s+reproduccion)?$"
                     ),
-                    re.compile(r"^(?:que|cuales)(?:\s+canciones)?\s+(?:hay|estan)(?:\s+en\s+la\s+cola)?$"),
+                    # Exigir referencia explícita a cola/lista para evitar falsos queue en "¿Qué hay?" (P2.2)
+                    re.compile(
+                        r"^(?:que|cuales)(?:\s+(?:canciones|temas|pistas))?\s+(?:hay|estan)\s+en\s+(?:la\s+)?(?:cola|lista)$"
+                    ),
                 ],
             ),
             (
@@ -227,23 +254,26 @@ class IntentProcessor:
             ),
         ]
 
-        # Patrones de play_song evaluados sobre texto en minúsculas con tildes y ñ preservadas
-        # para conservar intactos títulos musicales y nombres de artistas.
+        # Patrones de play_song preservando tildes, ñ, (), ' y '-' y SIN consumir "de" libre al inicio (P1.15).
+        # Para "toca/tocar" se exige marcador musical explícito para evitar "toca trabajar mañana" (P2.2).
         self._play_song_patterns: list[re.Pattern[str]] = [
             re.compile(
-                r"^(?:reproduce|reproducir|play|pon|poner|ponme|reprod[uú]ceme|toca|tocar)"
-                r"(?:\s+la\s+canci[oó]n)?(?:\s+de)?\s+(.+)$",
+                r"^(?:reproduce|reproducir|play|pon|poner|ponme|reprod[uú]ceme)"
+                r"(?:\s+la\s+canci[oó]n(?:\s+de)?)?\s+(.+)$",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"^(?:toca|tocar)\s+(?:la\s+canci[oó]n(?:\s+de)?|m[uú]sica(?:\s+de)?)\s+(.+)$",
                 re.IGNORECASE,
             ),
             re.compile(
                 r"^(?:quiero|me\s+gustar[ií]a|podr[ií]as?|puedes)\s+"
-                r"(?:escuchar|o[ií]r|poner|reproducir)(?:\s+la\s+canci[oó]n)?(?:\s+de)?\s+(.+)$",
+                r"(?:escuchar|o[ií]r|poner|reproducir)(?:\s+la\s+canci[oó]n(?:\s+de)?)?\s+(.+)$",
                 re.IGNORECASE,
             ),
         ]
 
         # Guarda contra negaciones explícitas al inicio (sobre texto normalizado sin tildes).
-        # No bloquea títulos negados que aparecen después de un verbo de reproducción explícito.
         self._negation_guard = re.compile(
             r"^(?:no|nunca|jamas|tampoco|mejor\s+no)\b"
             r"(?:(?:\s+\w+){0,3}\s+"
@@ -252,10 +282,24 @@ class IntentProcessor:
             r"continu\w*|sig\w*|apag\w*|nada|ningun\w*)\b|\s*$)"
         )
 
+        # Guarda conservadora contra cancelaciones explícitas al final (P1.14).
+        # No bloquea títulos con negación embebida ("no woman no cry", "no me dejes", "no me olvides").
+        self._trailing_cancel_guard = re.compile(
+            r"(?:^|\s)(?:mejor\s+no|olvidalo|dejalo(?:\s+asi)?|cancela(?:\s+eso)?|"
+            r"(?:(?:y|pero)\s+)?no\s+(?:reproduc\w*|pong\w*|hagas|ejecut\w*|paus\w*|salt\w*|sub\w*|baj\w*)"
+            r"(?:\s+\w+){0,2})$"
+        )
+
     @staticmethod
-    def _strip_courtesy(text: str) -> str:
+    def _strip_courtesy_prefix(text: str) -> str:
         without_prefix = _COURTESY_PREFIX_RE.sub("", text).strip()
         candidate = without_prefix if without_prefix else text
+        return _EDGE_PUNCT_RE.sub("", candidate).strip()
+
+    @staticmethod
+    def _strip_courtesy_suffix(text: str) -> str:
+        without_suffix = _COURTESY_SUFFIX_RE.sub("", text).strip()
+        candidate = without_suffix if without_suffix else text
         return _EDGE_PUNCT_RE.sub("", candidate).strip()
 
     async def process_text(self, text: str) -> dict:
@@ -273,40 +317,39 @@ class IntentProcessor:
             if not display_text:
                 return {"intent": "unknown", "entities": []}
 
-            display_cmd = self._strip_courtesy(display_text)
+            display_cmd = self._strip_courtesy_prefix(display_text)
+            display_cmd = self._strip_courtesy_suffix(display_cmd)
             norm_cmd = normalize_spanish_text(display_cmd)
             if not norm_cmd:
                 return {"intent": "unknown", "entities": []}
 
-            if self._negation_guard.search(norm_cmd):
-                logger.debug("Frase negada ignorada por guarda inicial (len=%d)", len(norm_cmd))
+            if self._negation_guard.search(norm_cmd) or self._trailing_cancel_guard.search(norm_cmd):
+                logger.debug("Frase negada o cancelada ignorada por guarda (len=%d)", len(norm_cmd))
                 return {"intent": "unknown", "entities": []}
 
-            # Retirar sufijo opcional "por favor" solo para evaluar comandos de control
-            norm_control = _COURTESY_SUFFIX_RE.sub("", norm_cmd).strip()
+            # 1. Volumen: cualquier coincidencia estructural falla cerrado si el nivel es inválido (P1.13).
+            vol_input = _SPACES_RE.sub(" ", _strip_accents_preserve_enye(display_cmd)).strip()
+            vol_match = self._volume_pattern.match(vol_input)
+            if vol_match:
+                raw_level = vol_match.group(1)
+                if raw_level is None:
+                    return {"intent": "volume", "entities": []}
+                parsed_level = parse_spanish_number(raw_level)
+                if parsed_level is None:
+                    return {"intent": "unknown", "entities": []}
+                return {
+                    "intent": "volume",
+                    "entities": [{"type": "volume_level", "value": parsed_level}],
+                }
+
+            # 2. Resto de comandos de control (pause, resume, skip, stop, queue, help)
             for intent_name, patterns in self._control_intents:
                 for pattern in patterns:
-                    match = pattern.match(norm_control)
-                    if not match:
-                        continue
+                    if pattern.match(norm_cmd):
+                        logger.debug("Intención detectada: %s", intent_name)
+                        return {"intent": intent_name, "entities": []}
 
-                    if intent_name == "volume":
-                        raw_level = match.group(1)
-                        if raw_level is None:
-                            return {"intent": "volume", "entities": []}
-                        parsed_level = parse_spanish_number(raw_level)
-                        if parsed_level is None:
-                            # Si el complemento no es numérico, evitar disparar volumen erróneamente
-                            continue
-                        return {
-                            "intent": "volume",
-                            "entities": [{"type": "volume_level", "value": parsed_level}],
-                        }
-
-                    logger.debug("Intención detectada: %s", intent_name)
-                    return {"intent": intent_name, "entities": []}
-
-            # Evaluar play_song preservando tildes, ñ y puntuación interna del título/artista
+            # 3. Reproducción musical preservando título/artista y negaciones embebidas (P1.15)
             for pattern in self._play_song_patterns:
                 match = pattern.match(display_cmd)
                 if not match:
