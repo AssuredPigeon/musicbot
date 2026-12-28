@@ -7,6 +7,32 @@ import config
 
 logger = logging.getLogger('musicbot.youtube')
 
+
+class _SilentYDLLogger:
+    """Suprime salida cruda de yt-dlp (URLs, queries y errores externos en stdout/stderr)."""
+
+    def debug(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
+SILENT_YDL_LOGGER = _SilentYDLLogger()
+
+
+def build_safe_ydl_options(base_options: dict | None = None) -> dict:
+    """Devuelve copia de opciones yt-dlp con quiet/no_warnings/noprogress y logger silencioso."""
+    opts = dict(base_options) if base_options else {}
+    opts["quiet"] = True
+    opts["no_warnings"] = True
+    opts["noprogress"] = True
+    opts["logger"] = SILENT_YDL_LOGGER
+    return opts
+
 async def search_youtube(query, max_results=1):
     """
     Busca una canción en YouTube
@@ -20,16 +46,14 @@ async def search_youtube(query, max_results=1):
     """
     try:
         # Opciones para YoutubeDL
-        ydl_opts = {
+        ydl_opts = build_safe_ydl_options({
             'format': 'bestaudio',
-            'quiet': True,
-            'no_warnings': True,
             'default_search': 'ytsearch', 
             'extract_flat': True,
             'max_downloads': max_results,
             'skip_download': True,
             'cookiefile': config.COOKIES_PATH
-        }
+        })
         
         # Buscar con límite de tiempo para evitar bloqueos
         async def search():
@@ -102,13 +126,11 @@ async def extract_youtube_info(url):
         Diccionario con información o None si hay error
     """
     try:
-        ydl_opts = {
+        ydl_opts = build_safe_ydl_options({
             'format': 'bestaudio',
-            'quiet': True,
-            'no_warnings': True,
             'skip_download': True,
             'cookiefile': config.COOKIES_PATH
-        }
+        })
         
         # Extraer información con límite de tiempo
         async def extract():

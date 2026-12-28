@@ -39,7 +39,7 @@ from utils.voice_session_manager import (
     _probe_vc_connected,
     voice_session_manager,
 )
-from utils.youtube_utils import search_youtube
+from utils.youtube_utils import build_safe_ydl_options, search_youtube
 
 logger = logging.getLogger("musicbot.player")
 
@@ -617,7 +617,7 @@ class MusicPlayer:
             try:
                 dl_tok = stt_queue_manager.begin_download()
                 try:
-                    with yt_dlp.YoutubeDL(options) as ydl:
+                    with yt_dlp.YoutubeDL(build_safe_ydl_options(options)) as ydl:
                         logger.info(
                             "Intento %d/%d de extracción de audio (url_len=%d).",
                             i + 1,
@@ -696,7 +696,7 @@ class MusicPlayer:
                         source_target = cached_file
                     else:
                         cookies_path = config.COOKIES_PATH
-                        custom_options = config.YDL_OPTIONS.copy()
+                        custom_options = build_safe_ydl_options(config.YDL_OPTIONS)
                         if os.path.exists(cookies_path) and os.path.getsize(cookies_path) > 0:
                             custom_options["cookiefile"] = cookies_path
 
@@ -847,9 +847,9 @@ class MusicPlayer:
                                         cleanup_fn()
                                     except Exception as cleanup_exc:
                                         logger.warning(
-                                            "[Guild %s] Error limpiando fuente tras fallo de inicio: %s",
+                                            "[Guild %s] Error limpiando fuente tras fallo de inicio (code=source_cleanup_error, exc=%s).",
                                             guild_id,
-                                            cleanup_exc,
+                                            type(cleanup_exc).__name__,
                                         )
                             self._vsm.release_playback(guild_id, playback_token=pb_token)
                             if self._track_playback_tokens.get(guild_id) == pb_token:
@@ -864,10 +864,12 @@ class MusicPlayer:
 
                 except Exception as exc:
                     self._in_use_cache_files.pop(cache_key, None)
-                    log_exception(
-                        f"Error reproduciendo {song.get('title', 'Canción')} en {guild_id} "
-                        f"(intento {retry_count + 1}/{max_retries + 1})",
-                        exc,
+                    logger.error(
+                        "Error reproduciendo canción (code=playback_error, guild=%s, attempt=%d/%d, exc=%s).",
+                        guild_id,
+                        retry_count + 1,
+                        max_retries + 1,
+                        type(exc).__name__,
                     )
                     if not self._is_current(guild_id, op_token):
                         return
@@ -883,7 +885,7 @@ class MusicPlayer:
 
                     if retry_count >= max_retries:
                         exc_text = str(exc)
-                        if "cookies de YouTube" in exc_text:
+                        if is_cookie_error(exc_text) or "cookies de YouTube" in exc_text:
                             safe_msg = (
                                 "🍪 Las cookies de YouTube han expirado o son inválidas. "
                                 "Ejecuta `scripts/refresh_cookies.sh` para renovarlas."
@@ -933,24 +935,34 @@ class MusicPlayer:
     ) -> None:
         """
         Ejecutado exclusivamente en el hilo del event loop (vía loop.call_soon_threadsafe).
-        Libera token y ruta protegida en _in_use_cache_files; actualiza estado solo si _is_current.
+        Libera token y ruta protegida en _in_use_cache_files; actualiza estado y notifica solo si _is_current.
         """
-        if error:
-            log_exception(f"Error durante la reproducción en {guild_id}", error)
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(
-                    self._notify_error(guild_id, f"Error durante la reproducción: {str(error)}")
-                )
-            except RuntimeError:
-                pass
-
         self._vsm.release_playback(guild_id, playback_token=pb_token)
         if self._track_playback_tokens.get(guild_id) == pb_token:
             self._track_playback_tokens[guild_id] = None
         self._in_use_cache_files.pop((guild_id, op_token.song_token), None)
 
-        if not self._is_current(guild_id, op_token):
+        is_current = self._is_current(guild_id, op_token)
+        if error:
+            logger.error(
+                "Error durante la reproducción (code=playback_after_error, guild=%s, current=%s, exc=%s).",
+                guild_id,
+                is_current,
+                type(error).__name__,
+            )
+            if is_current:
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(
+                        self._notify_error(
+                            guild_id,
+                            "Error durante la reproducción (code=playback_after_error).",
+                        )
+                    )
+                except RuntimeError:
+                    pass
+
+        if not is_current:
             return
 
         self._active_op_tokens[guild_id] = None
@@ -1256,7 +1268,11 @@ class MusicPlayer:
             if target_channel:
                 await target_channel.send(f"❌ {message}")
         except Exception as e:
-            log_exception("Error notificando error", e)
+            logger.warning(
+                "Error notificando fallo en canal de texto (code=playback_notify_error, guild=%s, exc=%s).",
+                guild_id,
+                type(e).__name__,
+            )
 
     async def get_recommendations(self, user_id: int, num_recommendations: int = 3) -> str:
         try:
