@@ -36,6 +36,7 @@ bot = commands.Bot(command_prefix=config.BOT_PREFIX, description=config.BOT_DESC
 _startup_initialized: bool = False
 _startup_lock: asyncio.Lock | None = None
 _cookie_monitor: CookieMonitor | None = None
+_auto_messages_loaded: bool = False
 
 
 async def load_extensions(target_bot=None):
@@ -44,7 +45,7 @@ async def load_extensions(target_bot=None):
         setup_help(b)
     if b.get_cog("Welcome") is None:
         await welcome_system.setup(b)
-    if b.get_cog("TicketSystem") is None and b.get_cog("ticket") is None:
+    if b.get_cog("TicketSystem") is None or b.get_cog("ticket") is None:
         await ticket_system.setup(b)
     if b.get_cog("DevCommands") is None:
         await dev_commands.setup(b)  # Para actualizar los slash commands
@@ -57,7 +58,7 @@ auto_message_system = AutoMessageSystem(bot)  # Inicializamos el sistema de mens
 @bot.event
 async def on_ready():
     """Evento que se dispara cuando el bot se ha conectado (idempotente ante reconexiones)."""
-    global _startup_initialized, _startup_lock, _cookie_monitor
+    global _startup_initialized, _startup_lock, _cookie_monitor, _auto_messages_loaded
 
     logger.info(f'Bot conectado como {bot.user}')
 
@@ -92,13 +93,19 @@ async def on_ready():
             extensions_ok = False
             log_exception("Error al cargar el modulo de traduccion", e)
 
-        # Sincronizar los comandos slash con Discord una sola vez por arranque
-        try:
-            synced = await bot.tree.sync()
-            logger.info(f"Sincronizados {len(synced)} comandos slash")
-        except Exception as e:
-            extensions_ok = False
-            log_exception("Error al sincronizar comandos slash", e)
+        # Sincronizar los comandos slash con Discord solo si todas las extensiones cargaron
+        if extensions_ok:
+            try:
+                synced = await bot.tree.sync()
+                logger.info(f"Sincronizados {len(synced)} comandos slash")
+            except Exception as e:
+                extensions_ok = False
+                log_exception("Error al sincronizar comandos slash", e)
+        else:
+            logger.warning(
+                "Omitiendo sincronización global de comandos slash por inicialización "
+                "incompleta de extensiones (code=startup_sync_skipped_incomplete)."
+            )
 
         await music_player.start_cleanup_task()
         stt_queue_manager.start(bot.loop)
@@ -119,12 +126,14 @@ async def on_ready():
         _cookie_monitor.start()
         logger.info("CookieMonitor iniciado (verificación cada 24 horas)")
 
-        # Cargar los mensajes automáticos cuando el bot esté listo
-        try:
-            await auto_message_system.load_auto_messages()
-            logger.info("Sistema de mensajes automáticos cargado")
-        except Exception as e:
-            log_exception("Error al cargar mensajes automáticos", e)
+        # Cargar los mensajes automáticos cuando el bot esté listo (una sola vez)
+        if not _auto_messages_loaded:
+            try:
+                await auto_message_system.load_auto_messages()
+                _auto_messages_loaded = True
+                logger.info("Sistema de mensajes automáticos cargado")
+            except Exception as e:
+                log_exception("Error al cargar mensajes automáticos", e)
 
         if extensions_ok:
             _startup_initialized = True

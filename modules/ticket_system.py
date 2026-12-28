@@ -256,5 +256,7 @@ class TicketAdmin(commands.GroupCog, name="ticket"):
         await ctx.send(f"✅ Canal de logs configurado: {log_channel.mention}")
 
 async def setup(bot):
-    await bot.add_cog(TicketSystem(bot))
-    await bot.add_cog(TicketAdmin(bot))
+    if bot.get_cog("TicketSystem") is None:
+        await bot.add_cog(TicketSystem(bot))
+    if bot.get_cog("ticket") is None:
+        await bot.add_cog(TicketAdmin(bot))
