@@ -1,6 +1,6 @@
 # Testing & Continuous Integration — Sewy (`0.2.0-beta.2` Candidate)
 
-Sewy enforces **`188` base automated tests** (`191` with optional real integrations) across **6 GitHub Actions jobs** (`.github/workflows/tests.yml`) on Python `3.10` and `3.11`.
+Sewy enforces **`192` base automated tests** (`195` with optional real integrations) across **6 GitHub Actions jobs** (`.github/workflows/tests.yml`) on Python `3.10` and `3.11`.
 
 ---
 
@@ -8,12 +8,12 @@ Sewy enforces **`188` base automated tests** (`191` with optional real integrati
 
 | Job | Python | Extra Dependencies | Guard / Minimum |
 |---|---|---|---|
-| `Regression Suite Base` | `3.10` | Real `aiosqlite`, `Flask`, `discord.py 2.7.1`, `davey 0.1.7`, `numpy`, `scipy` (NO `faster-whisper` or `voice_recv`) | `>= 188` tests, `0` skipped, confirms `faster_whisper` absent |
-| `Regression Suite Base` | `3.11` | Same as above | `>= 188` tests, `0` skipped, confirms `faster_whisper` absent |
-| `Voice Recv Real PR #65 Integration` | `3.10` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 191` tests, `0` skipped |
-| `Voice Recv Real PR #65 Integration` | `3.11` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 191` tests, `0` skipped |
-| `Faster-Whisper Optional Integration` | `3.10` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 191` tests, `0` skipped |
-| `Faster-Whisper Optional Integration` | `3.11` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 191` tests, `0` skipped |
+| `Regression Suite Base` | `3.10` | Real `aiosqlite`, `Flask`, `discord.py 2.7.1`, `davey 0.1.7`, `numpy`, `scipy` (NO `faster-whisper` or `voice_recv`) | `>= 192` tests, `0` skipped, confirms `faster_whisper` absent |
+| `Regression Suite Base` | `3.11` | Same as above | `>= 192` tests, `0` skipped, confirms `faster_whisper` absent |
+| `Voice Recv Real PR #65 Integration` | `3.10` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 195` tests, `0` skipped |
+| `Voice Recv Real PR #65 Integration` | `3.11` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 195` tests, `0` skipped |
+| `Faster-Whisper Optional Integration` | `3.10` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 195` tests, `0` skipped |
+| `Faster-Whisper Optional Integration` | `3.11` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 195` tests, `0` skipped |
 
 CI runs with `permissions: contents: read`, `fail-fast: false`, `timeout-minutes: 10`, and fails immediately if any required package falls back to a test double or any test is skipped.
 
