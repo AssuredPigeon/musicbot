@@ -39,6 +39,34 @@ _cookie_monitor: CookieMonitor | None = None
 _auto_messages_loaded: bool = False
 
 
+REQUIRED_STARTUP_COGS: tuple[str, ...] = (
+    "Welcome",
+    "TicketSystem",
+    "ticket",
+    "DevCommands",
+    "Translator",
+)
+REQUIRED_STARTUP_EXTENSIONS: tuple[str, ...] = ("translator.commands",)
+REQUIRED_STARTUP_SLASH_COMMANDS: tuple[str, ...] = ("help", "translate")
+
+
+def _get_missing_startup_components(target_bot=None) -> list[str]:
+    b = target_bot or bot
+    missing: list[str] = []
+    for cog_name in REQUIRED_STARTUP_COGS:
+        if b.get_cog(cog_name) is None:
+            missing.append(f"cog:{cog_name}")
+    loaded_exts = getattr(b, "extensions", {})
+    for ext_name in REQUIRED_STARTUP_EXTENSIONS:
+        if ext_name not in loaded_exts:
+            missing.append(f"extension:{ext_name}")
+    tree = getattr(b, "tree", None)
+    for cmd_name in REQUIRED_STARTUP_SLASH_COMMANDS:
+        if tree is None or tree.get_command(cmd_name) is None:
+            missing.append(f"command:{cmd_name}")
+    return missing
+
+
 async def load_extensions(target_bot=None):
     b = target_bot or bot
     if b.tree.get_command("help") is None:
@@ -92,6 +120,15 @@ async def on_ready():
         except Exception as e:
             extensions_ok = False
             log_exception("Error al cargar el modulo de traduccion", e)
+
+        missing_components = _get_missing_startup_components(bot)
+        if missing_components:
+            extensions_ok = False
+            logger.warning(
+                "Componentes obligatorios ausentes tras carga de arranque "
+                "(code=startup_missing_components, missing=%s).",
+                ",".join(missing_components),
+            )
 
         # Sincronizar los comandos slash con Discord solo si todas las extensiones cargaron
         if extensions_ok:

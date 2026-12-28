@@ -587,8 +587,12 @@ class WelcomeSystem(commands.Cog, name="Welcome"):  # Añadido nombre explícito
 async def setup(bot):
     """Registra la extensión con el bot"""
     try:
-        # Registrar el cog con el bot
-        await bot.add_cog(WelcomeSystem(bot))
+        if bot.get_cog("Welcome") is None:
+            await bot.add_cog(WelcomeSystem(bot))
         logger.info("Módulo de bienvenida cargado correctamente")
     except Exception as e:
-        logger.error(f"Error al cargar el módulo de bienvenida: {str(e)}")
+        logger.error(
+            "Error al cargar el módulo de bienvenida (code=welcome_setup_error, exc=%s).",
+            type(e).__name__,
+        )
+        raise
