@@ -14,6 +14,7 @@ Cubre:
 from __future__ import annotations
 
 import logging
+import threading
 import unicodedata
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -82,6 +83,11 @@ class TestBlockDSpanishNormalizationAndNumbers(unittest.TestCase):
             "999",
             "12.5",
             "12,5",
+            ".99",
+            ",5",
+            ".75",
+            "50.",
+            "50,",
             "ciento veinte",
             "al máximo",
             "alto",
@@ -296,7 +302,8 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
         cases = [
             ("Pon De Música Ligera", "de música ligera"),
             ("Pon De Música Ligera de Soda Stereo", "de música ligera de soda stereo"),
-            ("Pon la canción de Soda Stereo", "soda stereo"),
+            ("Pon la canción De Música Ligera", "de música ligera"),
+            ("Pon la canción de Soda Stereo", "de soda stereo"),
             ("Reproduce Sweet Dreams (Are Made of This)", "sweet dreams (are made of this)"),
             ("Reproduce Despacito, por favor", "despacito"),
             ("pon la de no me dejes", "la de no me dejes"),
@@ -310,7 +317,8 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
             ("pon Canción de Otoño - Silvio Rodríguez", "canción de otoño - silvio rodríguez"),
             ("reproduce Don't Stop Me Now", "don't stop me now"),
             ("reprodúceme Sueño de Año Nuevo", "sueño de año nuevo"),
-            ("quiero escuchar La Canción", "la canción"),
+            ("Reproduce la canción Volumen 50", "volumen 50"),
+            ("Pon la canción Volumen 50", "volumen 50"),
             ("Toca la canción Despacito", "despacito"),
         ]
         for text, expected_song in cases:
@@ -318,6 +326,132 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
                 res = await self.ip.process_text(text)
                 self.assertEqual(res["intent"], "play_song")
                 self.assertEqual(res["entities"], [{"type": "song", "value": expected_song}])
+
+    async def test_volume_60_case_matrix_and_leading_decimals_across_consumers(self):
+        prefixes = [
+            "Pon el volumen",
+            "Ponme el volumen",
+            "¿Puedes poner el volumen",
+            "¿Podrías poner el volumen",
+        ]
+        separators = [" a ", ": ", ", a "]
+        values = ["50", "101", "-5", "12.5", ".75"]
+
+        mp_handler = AsyncMock()
+        handler = VoiceCommandHandler(bot=None, music_player=mp_handler)
+        mp_srv = AsyncMock()
+        srv_handler = VoiceCommandHandler(bot=None, music_player=mp_srv)
+        fake_player = MusicPlayer.__new__(MusicPlayer)
+        fake_player.set_volume = AsyncMock(return_value="ok")
+        fake_player._notify_user = AsyncMock()
+
+        valid_count = 0
+        invalid_count = 0
+
+        with (
+            patch.object(transcription_server, "intent_processor", self.ip),
+            patch.object(transcription_server, "voice_command_handler", srv_handler),
+        ):
+            for prefix in prefixes:
+                suffix = "?" if prefix.startswith("¿") else ""
+                for sep in separators:
+                    for val in values:
+                        phrase = f"{prefix}{sep}{val}{suffix}"
+                        with self.subTest(phrase=phrase):
+                            res = await self.ip.process_text(phrase)
+                            srv_res = await transcription_server._process_and_handle(
+                                1, 10, phrase, threading.Event(), threading.Lock(), {}
+                            )
+                            await handler.handle_voice_command(
+                                1, 10, res["intent"], res["entities"], phrase
+                            )
+                            await fake_player._process_basic_voice_command(
+                                10, 1, res["intent"], res["entities"]
+                            )
+                            if val == "50":
+                                valid_count += 1
+                                self.assertEqual(res["intent"], "volume")
+                                self.assertEqual(res["entities"], [{"type": "volume_level", "value": 50}])
+                                self.assertEqual(srv_res["status"], "executed")
+                                self.assertEqual(srv_res["intent"], "volume")
+                            else:
+                                invalid_count += 1
+                                self.assertEqual(res["intent"], "unknown")
+                                self.assertEqual(res["entities"], [])
+                                self.assertEqual(srv_res["status"], "rejected_intent")
+                                self.assertEqual(srv_res["intent"], "unknown")
+
+            self.assertEqual(valid_count, 12)
+            self.assertEqual(invalid_count, 48)
+            self.assertEqual(mp_handler.set_volume.await_count, 12)
+            self.assertEqual(mp_srv.set_volume.await_count, 12)
+            self.assertEqual(fake_player.set_volume.await_count, 12)
+            self.assertTrue(all(c.args[0] == 0.5 for c in mp_handler.set_volume.await_args_list))
+            self.assertTrue(all(c.args[0] == 0.5 for c in mp_srv.set_volume.await_args_list))
+            self.assertTrue(all(c.args[0] == 0.5 for c in fake_player.set_volume.await_args_list))
+            self.assertEqual(mp_handler.play_song.await_count, 0)
+            self.assertEqual(mp_srv.play_song.await_count, 0)
+
+            for leading_decimal_phrase in (
+                "Pon el volumen a .99",
+                "Pon el volumen a ,5",
+                "Pon el volumen: ,5",
+            ):
+                with self.subTest(phrase=leading_decimal_phrase):
+                    res = await self.ip.process_text(leading_decimal_phrase)
+                    self.assertEqual(res["intent"], "unknown")
+                    self.assertEqual(res["entities"], [])
+                    srv_res = await transcription_server._process_and_handle(
+                        1, 10, leading_decimal_phrase, threading.Event(), threading.Lock(), {}
+                    )
+                    self.assertEqual(srv_res["status"], "rejected_intent")
+                    await handler.handle_voice_command(
+                        1, 10, res["intent"], res["entities"], leading_decimal_phrase
+                    )
+
+            self.assertEqual(mp_handler.set_volume.await_count, 12)
+            self.assertEqual(mp_srv.set_volume.await_count, 12)
+            self.assertEqual(mp_handler.play_song.await_count, 0)
+            self.assertEqual(mp_srv.play_song.await_count, 0)
+
+    async def test_delimited_titles_and_incomplete_structural_targets(self):
+        positive_quoted = [
+            ('Reproduce "Olvídalo"', "olvídalo"),
+            ('Reproduce "Mejor No"', "mejor no"),
+            ("Reproduce «Olvídalo»", "olvídalo"),
+            ("Reproduce «Mejor No»", "mejor no"),
+            ('Reproduce "Olvídalo", por favor', "olvídalo"),
+            ('Quiero escuchar "La Canción"', "la canción"),
+            ('Pon la canción "De Música Ligera"', "de música ligera"),
+            ('Pon la canción de "De Música Ligera"', "de música ligera"),
+        ]
+        for text, expected_song in positive_quoted:
+            with self.subTest(positive=text):
+                res = await self.ip.process_text(text)
+                self.assertEqual(res["intent"], "play_song")
+                self.assertEqual(res["entities"], [{"type": "song", "value": expected_song}])
+
+        rejected = [
+            'No reproduzcas "Olvídalo"',
+            'Reproduce "   "',
+            'Reproduce ""',
+            'Reproduce "Olvídalo" y mejor no',
+            "Pon la canción, por favor",
+            "Pon la canción Por Favor",
+            "Pon la canción de",
+            "quiero escuchar La Canción",
+            "Pon la música",
+            "Pon la pista",
+        ]
+        mp = AsyncMock()
+        handler = VoiceCommandHandler(bot=None, music_player=mp)
+        for text in rejected:
+            with self.subTest(rejected=text):
+                res = await self.ip.process_text(text)
+                self.assertEqual(res["intent"], "unknown")
+                self.assertEqual(res["entities"], [])
+                await handler.handle_voice_command(1, 10, res["intent"], res["entities"], text)
+        self.assertEqual(mp.play_song.await_count, 0)
 
     async def test_consumer_compatibility_and_sanitized_error_log(self):
         mp = AsyncMock()
