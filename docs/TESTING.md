@@ -1,6 +1,6 @@
 # Testing & Continuous Integration — Sewy (`0.2.0-beta.2` Candidate)
 
-Sewy enforces **`303` base automated tests** (`310` with real `voice_recv` PR #65, `306` with optional `faster-whisper`) across **6 GitHub Actions jobs** (`.github/workflows/tests.yml`) on Python `3.10` and `3.11`.
+Sewy enforces **`309` base automated tests** (`316` with real `voice_recv` PR #65, `312` with optional `faster-whisper`) across **6 GitHub Actions jobs** (`.github/workflows/tests.yml`) on Python `3.10` and `3.11`.
 
 ---
 
@@ -8,12 +8,12 @@ Sewy enforces **`303` base automated tests** (`310` with real `voice_recv` PR #6
 
 | Job | Python | Extra Dependencies | Guard / Minimum |
 |---|---|---|---|
-| `Regression Suite Base` | `3.10` | Real `aiosqlite`, `Flask`, `discord.py 2.7.1`, `davey 0.1.7`, `numpy`, `scipy` (NO `faster-whisper` or `voice_recv`) | `>= 303` tests, `0` skipped, confirms `faster_whisper` absent |
-| `Regression Suite Base` | `3.11` | Same as above | `>= 303` tests, `0` skipped, confirms `faster_whisper` absent |
-| `Voice Recv Real PR #65 Integration` | `3.10` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 310` tests, `0` skipped |
-| `Voice Recv Real PR #65 Integration` | `3.11` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 310` tests, `0` skipped |
-| `Faster-Whisper Optional Integration` | `3.10` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 306` tests, `0` skipped |
-| `Faster-Whisper Optional Integration` | `3.11` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 306` tests, `0` skipped |
+| `Regression Suite Base` | `3.10` | Real `aiosqlite`, `Flask`, `discord.py 2.7.1`, `davey 0.1.7`, `numpy`, `scipy` (NO `faster-whisper` or `voice_recv`) | `>= 309` tests, `0` skipped, confirms `faster_whisper` absent |
+| `Regression Suite Base` | `3.11` | Same as above | `>= 309` tests, `0` skipped, confirms `faster_whisper` absent |
+| `Voice Recv Real PR #65 Integration` | `3.10` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 316` tests, `0` skipped |
+| `Voice Recv Real PR #65 Integration` | `3.11` | Base + `requirements-voice-recv.txt` (`site-packages` verified) | `>= 316` tests, `0` skipped |
+| `Faster-Whisper Optional Integration` | `3.10` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 312` tests, `0` skipped |
+| `Faster-Whisper Optional Integration` | `3.11` | Base + `requirements-faster-whisper.txt` (NO model download) | `>= 312` tests, `0` skipped |
 
 CI runs with `permissions: contents: read`, `fail-fast: false`, `timeout-minutes: 10`, and fails immediately if any required package falls back to a test double or any test is skipped.
 
@@ -34,7 +34,7 @@ CI runs with `permissions: contents: read`, `fail-fast: false`, `timeout-minutes
 | `tests/test_boot_and_extensions_regression.py` | Live-boot regressions with real `discord.py 2.7.1` in CI: `translator.commands` load via `bot.load_extension()` with 1 `translate` group and 11 subcommands (`P1.19`), async `dev_commands.setup()` with zero `RuntimeWarning` (`P2.8`), `on_ready()` double-fire reconnection idempotency (extensions, `tree.sync`, cleanup task, `CookieMonitor`, `load_auto_messages`), skipping global `tree.sync()` on incomplete extension load with clean reconnect recovery (`P1.20`), `welcome_system.setup()` error propagation/sanitization and explicit pre-sync check for required startup cogs/extensions/commands including silent no-op recovery (`P1.20`), independent per-cog partial ticket system recovery (`P2.9`), and `/join` + `!join` boolean return handling (`P2.7`) |
 | `tests/test_p0_17_transport_isolation.py` | Transport-level consent isolation (`P0.17`, `P1.24`) and deterministic `BarrierSocketReader` lifecycle (`P2.13` → `P1`, `T-P017-49`–`57`): drain/barrier cutoff, RFC 3550 extended sequence tracking, decoder reset & dirty-SSRC safety, global bidirectional SSRC cap, delayed-`run()` `start()`/`resume()`/`stop()` ordering, irreversible `stop()`, `register()`/`unregister()` idle-vs-explicit pause semantics, atomic `acquire_for_commit()` exclusion, selective generation-scoped invalidation in `pause()`/`unregister()`, deterministic `T-P017-30` socket wrapping (`50×` at `50µs`), and `100×` `50µs` startup concurrency stress |
 | `tests/test_p1_22_transcript_guard.py` | Layered anomalous-transcript and music-query containment (`P1.22`, `T-P122-01`–`29`): length/density/short-loop/cycle/TTR/`zlib`/per-segment decoder metadata guards, no local fallback on anomalous API transcripts, HTTP `/transcription` Layer 1/Layer 2 `400` rejections preserving `request_id` idempotency, strict `urlsplit()` URL validation (`512` chars, scheme/host/credentials with structural outer-delimiter vs. internal-credential parsing covering the full 32-char ASCII punctuation matrix, raw-authority `#`/`?` inspection, Discord Markdown/wrapped/embedded/malformed URL rejection, and per-parameter nested query/fragment credential blocking with legitimate params and titles preserved), unified NFC evaluation consistency across NFC/NFD inputs (no NFKC), pre-join rejection on `!play`/`/play`/`play_song()`, positive controls, and sanitized logging |
-| `tests/test_p1_21_graceful_shutdown.py` | Coordinated graceful shutdown (`P1.21`, `T-P121-01`–`22`): real subprocess OS signals (`SIGTERM`/`SIGINT`/`SIGBREAK` and lock-free `signal.signal()` fallback), double/mixed signals mid-cleanup, Werkzeug `make_server(poll_interval=0.1)` `503` gate & in-flight handling without blocking the event loop, absolute monotonic deadline & DB reserve with stubborn tasks, bounded loop teardown, real `discord.py 2.7.1` parallel `VoiceConnectionState.disconnect()` & partial `Client.close()` fallback closing `ws`/`http`, partial Tortoise `init()` → `generate_schemas()` cleanup, `CookieMonitor`/`AutoMessageSystem`/`on_ready()` shutdown guards, `!apagar` delegation without `subprocess.run()`, `SHUTDOWN_PENDING` preservation, canary log privacy, and independent timing telemetry |
+| `tests/test_p1_21_graceful_shutdown.py` | Coordinated graceful shutdown (`P1.21`, `T-P121-01`–`28`): real subprocess OS signals (`SIGTERM`/`SIGINT`/`SIGBREAK` and lock-free `signal.signal()` fallback), double/mixed signals mid-cleanup, Werkzeug `make_server(poll_interval=0.1)` `503` gate & atomic admission-to-dispatch barrier (`R3`), `SystemExit`/occupied-port/readiness-timeout/late-start guards (`R5`), non-blocking event-loop shutdown, idempotency, absolute monotonic deadline & DB reserve with stubborn tasks, bounded loop teardown, real `discord.py 2.7.1` parallel `VoiceConnectionState.disconnect()` & partial `Client.close()` fallback closing `ws`/`http`, partial Tortoise `init()` → `generate_schemas()` cleanup, `CookieMonitor`/`AutoMessageSystem`/`on_ready()`/`interaction_check`/pre-admitted `/play`/voice shutdown guards (`R2`), unified `!apagar` and `/apagar` delegation without `subprocess.run()` (`R1`), real `STTQueueManager` margin & `SHUTDOWN_PENDING` telemetry (`R4`), canary sanitization across logs/traceback/stdout/stderr (`R6`), and independent timing telemetry |
 
 ---
 

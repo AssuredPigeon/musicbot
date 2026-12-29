@@ -486,7 +486,15 @@ class TestP121GracefulShutdown(unittest.IsolatedAsyncioTestCase):
             close_db_fn=AsyncMock(return_value=True),
         )
         rep = await coord.execute_shutdown(phases)
-        self.assertEqual(rep.details["stt_shutdown"], {"state": "SHUTDOWN_PENDING", "pending_inference": True})
+        self.assertEqual(
+            rep.details["stt_shutdown"],
+            {
+                "state": "SHUTDOWN_PENDING",
+                "pending_inference": True,
+                "native_active": False,
+                "model_loaded": False,
+            },
+        )
         self.assertEqual(rep.phases[3].status, "ok")
         self.assertEqual(rep.phases[-1].status, "ok")
 
@@ -800,6 +808,426 @@ class TestP121GracefulShutdown(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(rep["loop_close_elapsed_ms"], 0.0)
         self.assertGreaterEqual(process_ms, rep["coordinator_elapsed_ms"])
         self.assertLess(process_ms, 5000.0)
+
+    async def test_t_p121_23_unified_prefix_and_slash_apagar_no_pm2_or_tortoise(self):
+        coord = ShutdownCoordinator()
+        bot_client.register_shutdown_coordinator(coord)
+        owner_id = (
+            config.OWNER_ID[0]
+            if isinstance(config.OWNER_ID, (list, tuple, set))
+            else next(iter(config.OWNER_ID))
+        )
+
+        # 1) /apagar rejects non-owner
+        non_owner_inter = types.SimpleNamespace(
+            user=types.SimpleNamespace(id=owner_id + 88888),
+            response=types.SimpleNamespace(send_message=AsyncMock()),
+        )
+        # 2) /apagar accepts owner and delegates to coordinator
+        owner_inter = types.SimpleNamespace(
+            user=types.SimpleNamespace(id=owner_id),
+            response=types.SimpleNamespace(send_message=AsyncMock()),
+        )
+        # 3) !apagar accepts owner and delegates to coordinator
+        owner_ctx = types.SimpleNamespace(
+            author=types.SimpleNamespace(id=owner_id),
+            send=AsyncMock(),
+        )
+
+        with patch("modules.bot_client.subprocess.run") as mock_subproc, patch(
+            "modules.bot_client.Tortoise.close_connections", new_callable=AsyncMock
+        ) as mock_tortoise, patch.object(
+            bot_client.bot, "close", new_callable=AsyncMock
+        ) as mock_bot_close:
+            await bot_client.slash_shutdown.callback(non_owner_inter)
+            self.assertFalse(coord.shutdown_requested)
+            non_owner_inter.response.send_message.assert_awaited_once()
+
+            await bot_client.slash_shutdown.callback(owner_inter)
+            self.assertTrue(coord.shutdown_requested)
+            self.assertEqual(coord.report.first_signal, "discord_slash_command")
+            self.assertEqual(coord.report.signal_count, 1)
+
+            await bot_client.shutdown.callback(owner_ctx)
+            self.assertEqual(coord.report.first_signal, "discord_slash_command")
+            self.assertEqual(coord.report.signal_count, 2)
+
+            mock_subproc.assert_not_called()
+            mock_tortoise.assert_not_awaited()
+            mock_bot_close.assert_not_awaited()
+
+    async def test_t_p121_24_phase0_blocks_slash_voice_and_preadmitted_play(self):
+        from modules.voice_commands import VoiceCommandHandler
+
+        fake_mp = bot_client.music_player
+        orig_closing = fake_mp._closing
+        orig_vsm_closing = fake_mp._vsm._closing
+        try:
+            bot_client.begin_client_shutdown()
+            self.assertTrue(fake_mp._closing)
+            self.assertTrue(bot_client.is_client_shutting_down())
+
+            # Global slash interaction_check blocks /play but preserves /stop_listen (P0.17)
+            inter_play = types.SimpleNamespace(
+                command=types.SimpleNamespace(name="play"),
+                user=types.SimpleNamespace(id=1, voice=types.SimpleNamespace(channel=object())),
+                guild_id=12345,
+                response=types.SimpleNamespace(
+                    is_done=lambda: False,
+                    send_message=AsyncMock(),
+                    defer=AsyncMock(),
+                ),
+                followup=types.SimpleNamespace(send=AsyncMock()),
+            )
+            inter_stop_listen = types.SimpleNamespace(
+                command=types.SimpleNamespace(name="stop_listen"),
+                response=types.SimpleNamespace(is_done=lambda: False, send_message=AsyncMock()),
+            )
+            self.assertFalse(await bot_client.bot.tree.interaction_check(inter_play))
+            inter_play.response.send_message.assert_awaited_once()
+            self.assertTrue(await bot_client.bot.tree.interaction_check(inter_stop_listen))
+
+            with patch("modules.music_player.search_youtube", new_callable=AsyncMock) as mock_yt, patch(
+                "modules.music_player.get_spotify_token"
+            ) as mock_sp_tok, patch(
+                "modules.music_player.search_spotify_track"
+            ) as mock_sp_search, patch(
+                "modules.music_player.add_song_to_history", new_callable=AsyncMock
+            ) as mock_hist, patch.object(
+                fake_mp, "enqueue_song"
+            ) as mock_enqueue:
+                # Direct /play while shutting down
+                await bot_client.slash_play.callback(inter_play, "never gonna give you up")
+
+                # Pre-admitted /play that passes initial check and pauses in defer()
+                bot_client.reset_client_shutdown_state()
+                defer_entered = asyncio.Event()
+
+                async def _defer_triggering_shutdown(thinking=True):
+                    defer_entered.set()
+                    bot_client.begin_client_shutdown()
+
+                inter_preadmitted = types.SimpleNamespace(
+                    command=types.SimpleNamespace(name="play"),
+                    user=types.SimpleNamespace(id=1, voice=types.SimpleNamespace(channel=object())),
+                    guild_id=12345,
+                    response=types.SimpleNamespace(
+                        is_done=lambda: False,
+                        send_message=AsyncMock(),
+                        defer=AsyncMock(side_effect=_defer_triggering_shutdown),
+                    ),
+                    followup=types.SimpleNamespace(send=AsyncMock()),
+                )
+                await bot_client.slash_play.callback(inter_preadmitted, "never gonna give you up")
+                self.assertTrue(defer_entered.is_set())
+
+                # Direct VoiceCommandHandler & MusicPlayer.play_song() & join_voice_channel()
+                vch = VoiceCommandHandler(bot_client.bot, fake_mp)
+                vch_res = await vch.handle_voice_command(
+                    1, 12345, "play_song", [{"type": "song", "value": "test song"}], "pon test song"
+                )
+                self.assertIn("apagado", vch_res.lower())
+                mp_res = await fake_mp.play_song("test song", 1, guild_id=12345, source="written")
+                self.assertIn("apagado", mp_res.lower())
+                self.assertFalse(await fake_mp.join_voice_channel(object()))
+
+                mock_yt.assert_not_awaited()
+                mock_sp_tok.assert_not_called()
+                mock_sp_search.assert_not_called()
+                mock_hist.assert_not_awaited()
+                mock_enqueue.assert_not_called()
+
+            # P0.17 revocation remains callable during shutdown
+            had, _gens = fake_mp.mark_stop_listen_request(guild_id=12345, user_id=1)
+            self.assertFalse(had)
+        finally:
+            fake_mp._closing = orig_closing
+            fake_mp._vsm._closing = orig_vsm_closing
+
+    async def test_t_p121_25_http_admission_dispatch_race_returns_503_zero_late_exec(self):
+        self.assertTrue(_has_real_flask(), "Real Flask/Werkzeug required")
+        handler_mock = AsyncMock(return_value="should_never_run")
+        fake_bot = types.SimpleNamespace(loop=asyncio.get_running_loop())
+        fake_mp = types.SimpleNamespace(
+            voice_command_handler=types.SimpleNamespace(handle_voice_command=handler_mock)
+        )
+
+        paused_ev = threading.Event()
+        release_ev = threading.Event()
+
+        def _barrier_hook():
+            paused_ev.set()
+            release_ev.wait(timeout=3.0)
+
+        with patch.object(config, "TRANSCRIPTION_API_TOKEN", "tok-p121-25"):
+            ts_mod.start_transcription_server(
+                fake_bot, fake_mp, fake_mp.voice_command_handler, port=0, poll_interval=0.1
+            )
+            port = ts_mod.get_server_port()
+            self.assertIsNotNone(port)
+            ts_mod._before_dispatch_register_hook = _barrier_hook
+
+            def _send():
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/transcription",
+                    data=json.dumps({
+                        "user_id": 10,
+                        "guild_id": 20,
+                        "transcription": "pausa",
+                        "request_id": "req-race-r3",
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Transcription-Token": "tok-p121-25"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=4.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+            req_task = asyncio.create_task(asyncio.to_thread(_send))
+            reached = await asyncio.to_thread(paused_ev.wait, 2.0)
+            self.assertTrue(reached, "Request never reached dispatch registration barrier")
+
+            # Initiate shutdown while request is paused between before_request and dispatch registration
+            stop_task = asyncio.create_task(
+                ts_mod.stop_transcription_server_async(drain_timeout=0.15, stop_timeout=0.5)
+            )
+            await asyncio.sleep(0.08)
+            release_ev.set()
+
+            http_code, http_body = await req_task
+            stop_res = await stop_task
+
+            self.assertEqual(http_code, 503)
+            self.assertEqual(http_body.get("status"), "shutting_down")
+            self.assertEqual(handler_mock.await_count, 0)
+            self.assertFalse(stop_res["thread_alive"])
+            with ts_mod._ledger_lock:
+                self.assertNotIn("req-race-r3", ts_mod._request_ledger)
+
+    async def test_t_p121_26_real_stt_queue_margin_and_shutdown_pending_telemetry(self):
+        import numpy as np
+        from utils.stt_backends import STTBackendResponse
+        from utils.stt_queue import STTQueueManager
+
+        entered_native = threading.Event()
+        release_native = threading.Event()
+        captured_buf_ref: list = []
+
+        class _BlockedBackend:
+            name = "mock_blocked"
+
+            def __init__(self):
+                self._loaded = False
+
+            @property
+            def is_loaded(self) -> bool:
+                return self._loaded
+
+            def load(self) -> float:
+                self._loaded = True
+                return 0.001
+
+            def transcribe(self, request):
+                self._loaded = True
+                captured_buf_ref.append(request.audio_input)
+                entered_native.set()
+                release_native.wait(timeout=4.0)
+                return STTBackendResponse(
+                    text="hola",
+                    language="es",
+                    confidence=0.95,
+                    model_load_s=0.0,
+                    inference_s=0.01,
+                )
+
+            def unload(self) -> None:
+                self._loaded = False
+
+        backend = _BlockedBackend()
+        stt = STTQueueManager(backend=backend)
+        loop = asyncio.get_running_loop()
+        stt.start(loop)
+        audio = np.ones(1600, dtype=np.float32) * 0.5
+        tx_task = asyncio.create_task(stt.transcribe(audio))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered_native.wait, 2.0))
+            coord = ShutdownCoordinator(budget=ShutdownBudget(global_timeout_s=2.0, db_reserve_s=0.3))
+            phases = main_mod.build_shutdown_phases(
+                coordinator=coord,
+                bot_ref=types.SimpleNamespace(voice_clients=[], _closing_task=None, ws=None, http=None, close=AsyncMock()),
+                music_player_ref=types.SimpleNamespace(cleanup=AsyncMock()),
+                stt_queue_ref=stt,
+                vsm_ref=types.SimpleNamespace(begin_closing=lambda: None, aclose=AsyncMock()),
+                close_translator_fn=AsyncMock(),
+                stop_http_fn=AsyncMock(return_value={"stopped": True}),
+                begin_http_shutdown_fn=lambda: None,
+                begin_client_shutdown_fn=lambda: None,
+                stop_background_fn=AsyncMock(return_value={"ok": True}),
+                close_db_fn=AsyncMock(return_value=True),
+            )
+            # Shrink only Phase 3 cap to 0.25s -> inner_timeout=0.20s (margin=0.05s)
+            p3_orig = phases[3]
+            phases[3] = ShutdownPhase(p3_orig.name, 0.25, p3_orig.handler)
+
+            rep = await coord.execute_shutdown(phases)
+            self.assertEqual(rep.phases[3].status, "ok")
+            stt_detail = rep.details["stt_shutdown"]
+            self.assertEqual(stt_detail["state"], "SHUTDOWN_PENDING")
+            self.assertTrue(stt_detail["pending_inference"])
+            self.assertTrue(stt_detail["native_active"])
+            self.assertTrue(stt_detail["model_loaded"])
+            # Buffer MUST still be intact while native thread is blocked
+            self.assertEqual(len(captured_buf_ref), 1)
+            self.assertGreater(float(np.abs(captured_buf_ref[0]).sum()), 0.0)
+        finally:
+            release_native.set()
+
+        # After releasing native work, queue finalizes cleanly to STOPPED and wipes buffer (0x00)
+        await asyncio.wait({tx_task}, timeout=2.0)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and stt._state != "STOPPED":
+            await asyncio.sleep(0.02)
+        self.assertEqual(stt._state, "STOPPED")
+        self.assertFalse(backend.is_loaded)
+        self.assertEqual(float(np.abs(captured_buf_ref[0]).sum()), 0.0)
+
+    async def test_t_p121_27_werkzeug_port_conflict_systemexit_and_late_startup(self):
+        self.assertTrue(_has_real_flask(), "Real Flask/Werkzeug required")
+        fake_bot = types.SimpleNamespace(loop=asyncio.get_running_loop())
+        fake_mp = types.SimpleNamespace(voice_command_handler=object())
+
+        # Case A: Real occupied loopback port raises RuntimeError and fails run_bot_lifecycle() with exit_code=1
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        occupied_port = sock.getsockname()[1]
+        try:
+            with self.assertRaises(RuntimeError):
+                ts_mod.start_transcription_server(
+                    fake_bot, fake_mp, fake_mp.voice_command_handler, port=occupied_port, wait_ready_timeout=1.0
+                )
+            self.assertIsNone(ts_mod.get_server_port())
+
+            coord = ShutdownCoordinator(budget=ShutdownBudget(global_timeout_s=2.0, db_reserve_s=0.3))
+            rep = await main_mod.run_bot_lifecycle(
+                coordinator=coord,
+                init_orm_fn=AsyncMock(),
+                start_http_fn=lambda: ts_mod.start_transcription_server(
+                    fake_bot, fake_mp, fake_mp.voice_command_handler, port=occupied_port, wait_ready_timeout=1.0
+                ),
+                start_bot_fn=AsyncMock(),
+                phases=[ShutdownPhase("phase5_db_close", 0.2, AsyncMock(), is_db_phase=True)],
+                install_signals=False,
+            )
+            self.assertEqual(rep.exit_code, 1)
+            self.assertEqual(rep.fatal_error, "RuntimeError")
+        finally:
+            sock.close()
+
+        # Case B: Werkzeug raises SystemExit -> propagated immediately as RuntimeError
+        with patch.object(ts_mod, "make_server", side_effect=SystemExit(1)):
+            with self.assertRaises(RuntimeError) as ctx_sys:
+                ts_mod.start_transcription_server(
+                    fake_bot, fake_mp, fake_mp.voice_command_handler, port=0, wait_ready_timeout=1.0
+                )
+            self.assertIn("SystemExit", str(ctx_sys.exception))
+            self.assertIsNone(ts_mod.get_server_port())
+
+        # Case C: Delayed startup exceeding wait_ready_timeout -> aborts and prevents late serve_forever()
+        ts_mod.reset_shutdown_state()
+        entered_make = threading.Event()
+        release_make = threading.Event()
+        serve_called = threading.Event()
+        close_called = threading.Event()
+
+        class _LateServer:
+            server_port = 55555
+
+            def serve_forever(self, poll_interval=0.1):
+                serve_called.set()
+
+            def shutdown(self):
+                pass
+
+            def server_close(self):
+                close_called.set()
+
+        def _slow_make_server(*_args, **_kwargs):
+            entered_make.set()
+            release_make.wait(timeout=2.0)
+            return _LateServer()
+
+        with patch.object(ts_mod, "make_server", side_effect=_slow_make_server):
+            with self.assertRaises(RuntimeError) as ctx_to:
+                ts_mod.start_transcription_server(
+                    fake_bot, fake_mp, fake_mp.voice_command_handler, port=0, wait_ready_timeout=0.08
+                )
+            self.assertEqual(str(ctx_to.exception), "transcription_server_start_timeout")
+            self.assertTrue(entered_make.is_set())
+            release_make.set()
+            self.assertTrue(await asyncio.to_thread(close_called.wait, 1.5))
+            self.assertFalse(serve_called.is_set())
+            self.assertIsNone(ts_mod.get_server_port())
+
+    def test_t_p121_28_lifecycle_critical_errors_sanitize_logs_traceback_stdout_stderr(self):
+        canary = "CANARY_LIFECYCLE_R6_999"
+        script = r"""
+import asyncio, json, logging, sys
+sys.path.insert(0, sys.argv[1])
+import tests.test_block_0a_regression  # noqa: F401
+import main as main_mod
+from utils.shutdown_coordinator import ShutdownBudget, ShutdownCoordinator, ShutdownPhase, run_with_bounded_loop_teardown
+
+canary = sys.argv[2]
+mode = sys.argv[3]
+
+async def _init_orm():
+    if mode == "init_orm":
+        raise RuntimeError(canary)
+
+def _start_http():
+    if mode == "start_http":
+        raise RuntimeError(canary)
+
+async def _start_bot():
+    if mode == "bot_start":
+        raise RuntimeError(canary)
+
+coord = ShutdownCoordinator(budget=ShutdownBudget(global_timeout_s=1.0, db_reserve_s=0.2))
+rep, _ms = run_with_bounded_loop_teardown(
+    lambda _loop: main_mod.run_bot_lifecycle(
+        coordinator=coord,
+        init_orm_fn=_init_orm,
+        start_http_fn=_start_http,
+        start_bot_fn=_start_bot,
+        phases=[ShutdownPhase("phase5_db_close", 0.2, lambda _c: asyncio.sleep(0), is_db_phase=True)],
+        install_signals=False,
+    ),
+    budget=coord.budget,
+)
+print("REPORT:" + json.dumps(rep.to_dict()), flush=True)
+sys.exit(rep.exit_code)
+"""
+        for mode in ("init_orm", "start_http", "bot_start"):
+            proc = subprocess.Popen(
+                [sys.executable, "-c", script, str(ROOT_DIR), canary, mode],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            out, err = proc.communicate(timeout=10.0)
+            self.assertEqual(proc.returncode, 1, msg=f"mode={mode} out={out!r} err={err!r}")
+            self.assertNotIn(canary, out, msg=f"Canary leaked to stdout in mode={mode}")
+            self.assertNotIn(canary, err, msg=f"Canary leaked to stderr in mode={mode}")
+            self.assertNotIn("Traceback", err, msg=f"Traceback leaked to stderr in mode={mode}")
+            rep_lines = [ln for ln in out.splitlines() if ln.startswith("REPORT:")]
+            self.assertEqual(len(rep_lines), 1)
+            rep = json.loads(rep_lines[0][7:])
+            self.assertEqual(rep["exit_code"], 1)
+            self.assertEqual(rep["fatal_error"], "RuntimeError")
+            self.assertNotIn(canary, json.dumps(rep))
 
 
 if __name__ == "__main__":
