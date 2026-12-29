@@ -1930,6 +1930,7 @@ class TestSingletonsAndPython310Compat(unittest.TestCase):
         target_files = [
             "main.py",
             "config.py",
+            "utils/shutdown_coordinator.py",
             "utils/stt_queue.py",
             "utils/voice_session_manager.py",
             "modules/voice_receiver.py",

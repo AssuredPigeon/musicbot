@@ -56,7 +56,8 @@ This document describes the modular backend architecture of **Sewy** as implemen
 
 | Module | Path | Responsibility |
 |---|---|---|
-| Entry point | `main.py` | Loads singletons, wires lifecycle hooks, executes ordered shutdown (logging `SHUTDOWN_PENDING` if native STT work is still active) |
+| Entry point | `main.py` | Supervises startup (`init_orm()`, deferred HTTP server start, `bot.start()`), wires `ShutdownCoordinator`, and runs 6-phase bounded shutdown |
+| Shutdown coordinator | `utils/shutdown_coordinator.py` | Discord-agnostic OS signal coordinator (`loop.add_signal_handler` POSIX, lock-free `signal.signal` fallback), absolute monotonic deadline, bounded `asyncio.wait()` phases, and bounded event-loop teardown |
 | Bot client | `modules/bot_client.py` | Discord gateway client, slash/prefix commands, pre-`defer()` request tickets, shared singletons |
 | Voice session manager | `utils/voice_session_manager.py` | Per-guild `VoiceClient` lifecycle, lock discipline, sink ownership, playback arbitration, deferred disconnects |
 | DAVE guard | `utils/dave_guard.py` | Fail-closed DAVE decryption guard and readiness check for optional `discord-ext-voice-recv` PR #65 |
@@ -100,9 +101,13 @@ Two distinct per-guild async locks prevent deadlocks and keep ownership unambigu
 - **Native-lifetime & generation-scoped shutdown:** Real native activity (`_native_active`, `_native_done_event`) is tracked independently of `asyncio.Future` cancellation. Each `start()` increments `_lifecycle_gen`; `_on_worker_task_done()`, `_on_native_finished()`, `_finalize_shutdown_if_ready()`, and `shutdown()` are bound to their generation so overlapping restarts never receive stale `ShutdownResult` values or get mutated by an older shutdown.
 - **Admission & telemetry:** Queue cap (`max_queue_size=3`), staleness eviction (`max_queue_wait_s=4.0`), overload hysteresis (`rtf_overload_threshold=1.35`), and separated timings (`model_load_s`, `queue_wait_s`, `inference_s`/`latency_s`, `total_s`).
 
-### 5. Coordinated Shutdown Order
-On exit, `main.py` coordinates graceful draining across subsystems:
-1. Begin closing `VoiceSessionManager` and close all active translator sessions.
-2. Stop voice command loops, receivers, and active playback tasks in `MusicPlayer`.
-3. Shut down `STTQueueManager` (transitioning to `SHUTDOWN_PENDING` if native STT work is still active, deferring buffer wipe and model unload until the native thread exits).
-4. Drain `VoiceSessionManager.aclose()`, close the Discord client, and close ORM connections.
+### 5. Coordinated 6-Phase Shutdown (`15.0 s` Cooperative Budget)
+`main.py` delegates OS signals (`SIGINT`, `SIGTERM`, and Windows `SIGBREAK`) and `!apagar` to the Discord-agnostic `ShutdownCoordinator` (`utils/shutdown_coordinator.py`). Handlers installed via `signal.signal()` never acquire `threading.Lock` and instead dispatch via `loop.call_soon_threadsafe()`. Each phase executes as an explicit task observed via `asyncio.wait()` under an absolute monotonic deadline (avoiding `asyncio.wait_for()` blocking on slow cancellations), with a `1.0 s` reserve for Phase 5 and bounded event-loop teardown:
+0. **Admission & Background (`1.0 s`):** Close the HTTP `503` gate, stop `on_ready()` / `on_message()` admission, begin closing `VoiceSessionManager`, and cancel/drain `CookieMonitor` and `AutoMessageSystem.timed_tasks`.
+1. **Translator & Consent (`2.0 s`):** Close all active translator sessions and pending join tickets.
+2. **Music & HTTP Stop (`2.5 s`):** Clean up `MusicPlayer` (`<= 1.5 s`), then stop the Werkzeug `make_server(poll_interval=0.1)` HTTP server (`<= 1.0 s`) off the event loop with in-flight draining/cancellation.
+3. **STT Queue (`4.0 s`):** Shut down `STTQueueManager`, preserving `SHUTDOWN_PENDING` and exclusive buffer ownership while any native inference thread is still running.
+4. **Voice & Discord (`4.5 s`):** Drain `VoiceSessionManager.aclose()` (`<= 1.5 s`), disconnect `voice_clients` in parallel, and close `bot` (`<= 3.0 s`) without assuming `bot.is_closed()` finished closing `ws`/`http` (explicit bounded fallback on partial cancellation).
+5. **ORM (`1.0 s` reserved):** Conditionally close Tortoise connections only if acquired (including partial `init()` → `generate_schemas()` failures).
+
+> **Operational note (PM2):** Because native `ThreadPoolExecutor` threads may still finish during Python interpreter `atexit`, production deployments should configure a safety ceiling such as `kill_timeout: 20000` and `stop_exit_codes: [0]` (so owner `!apagar` / clean signal exit `0` is not auto-restarted). No `ecosystem.config.js` is shipped in the repository yet.
