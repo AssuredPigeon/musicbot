@@ -47,10 +47,18 @@ def register_shutdown_coordinator(coordinator) -> None:
     _shutdown_coordinator = coordinator
 
 
+def _is_shutting_down() -> bool:
+    return _shutting_down or (getattr(music_player, "_closing", False) is True)
+
+
 def begin_client_shutdown() -> None:
-    """Bloquea nuevas inicializaciones/reacciones de on_ready y on_message."""
+    """Bloquea nuevas inicializaciones, interacciones slash, comandos y voz."""
     global _shutting_down
     _shutting_down = True
+    if hasattr(music_player, "begin_closing"):
+        music_player.begin_closing()
+    else:
+        music_player._closing = True
 
 
 def is_client_shutting_down() -> bool:
@@ -62,8 +70,59 @@ def reset_client_shutdown_state() -> None:
     global _shutting_down, _shutdown_coordinator
     _shutting_down = False
     _shutdown_coordinator = None
+    if hasattr(music_player, "reset_closing_state"):
+        music_player.reset_closing_state()
     if hasattr(auto_message_system, "reset_shutdown_state"):
         auto_message_system.reset_shutdown_state()
+
+
+async def _shutdown_interaction_check(interaction: discord.Interaction) -> bool:
+    """Compuerta global de interacciones slash durante apagado (preserva /stop_listen)."""
+    if not _is_shutting_down():
+        return True
+    cmd_name = getattr(getattr(interaction, "command", None), "name", None)
+    if cmd_name == "stop_listen":
+        return True
+    try:
+        resp = getattr(interaction, "response", None)
+        if resp is not None and not resp.is_done():
+            await resp.send_message("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+    except Exception:
+        pass
+    return False
+
+
+if getattr(bot, "tree", None) is not None:
+    bot.tree.interaction_check = _shutdown_interaction_check
+
+
+async def _execute_owner_shutdown_command(*, user_id: int, send_reply, source: str) -> bool:
+    """Ruta única de apagado para !apagar y /apagar (R1 / D3)."""
+    if user_id not in config.OWNER_ID:
+        try:
+            await send_reply("No tienes permiso para apagar el bot.", ephemeral=True)
+        except TypeError:
+            await send_reply("No tienes permiso para apagar el bot.")
+        return False
+
+    try:
+        await send_reply("Apagando el bot...")
+    except Exception:
+        pass
+
+    # Delegar en el coordinador global para ejecutar las 6 fases sin cerrar ORM antes
+    # ni bloquear el event loop con subprocess.run(["pm2", ...]) (P1.21 / R1 / D3).
+    # Nota operativa: bajo PM2 se requiere stop_exit_codes: [0] para evitar reinicio automático.
+    if _shutdown_coordinator is not None:
+        _shutdown_coordinator.request_shutdown(
+            source,
+            reason="owner_apagar",
+            exit_code=0,
+        )
+    else:
+        begin_client_shutdown()
+        await bot.close()
+    return True
 
 
 async def stop_background_tasks(timeout: float = 0.75) -> dict:
@@ -296,6 +355,9 @@ async def on_command_error(ctx, error):
 async def join(ctx):
     """Comando para unirse al canal de voz del usuario"""
     try:
+        if _is_shutting_down():
+            await ctx.send("⚠️ El bot está en proceso de apagado.")
+            return
         if not ctx.author.voice:
             await ctx.send("Necesitas estar en un canal de voz primero.")
             return
@@ -314,6 +376,9 @@ async def join(ctx):
 async def play(ctx, *, query):
     """Reproducir una canción por texto"""
     try:
+        if _is_shutting_down():
+            await ctx.send("⚠️ El bot está en proceso de apagado.")
+            return
         if not ctx.author.voice:
             await ctx.send("Necesitas estar en un canal de voz primero.")
             return
@@ -336,6 +401,9 @@ async def play(ctx, *, query):
         # Unirse al canal si no lo está ya
         if not music_player.is_connected(ctx.guild.id):
             await music_player.join_voice_channel(voice_channel)
+        if _is_shutting_down():
+            await ctx.send("⚠️ El bot está en proceso de apagado.")
+            return
 
         # Procesar y reproducir
         response = await music_player.play_song(
@@ -353,6 +421,9 @@ async def play(ctx, *, query):
 async def listen(ctx):
     """Inicia modo de escucha para comandos de voz"""
     try:
+        if _is_shutting_down():
+            await ctx.send("⚠️ El bot está en proceso de apagado.")
+            return
         if not ctx.author.voice:
             await ctx.send("Necesitas estar en un canal de voz primero.")
             return
@@ -399,6 +470,9 @@ async def stop_listen(ctx):
 async def skip(ctx):
     """Saltar a la siguiente canción"""
     try:
+        if _is_shutting_down():
+            await ctx.send("⚠️ El bot está en proceso de apagado.")
+            return
         response = await music_player.skip(guild_id=ctx.guild.id if ctx.guild else None)
         await ctx.send(response)
     except Exception as e:
@@ -409,6 +483,9 @@ async def skip(ctx):
 async def stop(ctx):
     """Detener reproducción y desconectar"""
     try:
+        if _is_shutting_down():
+            await ctx.send("⚠️ El bot está en proceso de apagado.")
+            return
         response = await music_player.stop(guild_id=ctx.guild.id if ctx.guild else None)
         await ctx.send(response)
     except Exception as e:
@@ -419,6 +496,9 @@ async def stop(ctx):
 async def recommend(ctx):
     """Obtener recomendaciones basadas en el historial del usuario"""
     try:
+        if _is_shutting_down():
+            await ctx.send("⚠️ El bot está en proceso de apagado.")
+            return
         recommendations = await music_player.get_recommendations(ctx.author.id)
         if recommendations:
             await ctx.send(recommendations)
@@ -430,26 +510,11 @@ async def recommend(ctx):
 
 @bot.command(name="apagar")
 async def shutdown(ctx):
-    if ctx.author.id in config.OWNER_ID:  # Verificamos si el autor del comando tiene permisos
-        try:
-            await ctx.send("Apagando el bot...")
-        except Exception:
-            pass
-
-        # Delegar en el coordinador global para apagar ordenadamente sin cerrar ORM antes
-        # ni bloquear el event loop con subprocess.run(["pm2", ...]) (P1.21 / D3).
-        # Nota operativa: bajo PM2 se requiere stop_exit_codes: [0] para evitar reinicio automático.
-        if _shutdown_coordinator is not None:
-            _shutdown_coordinator.request_shutdown(
-                "discord_command",
-                reason="owner_apagar",
-                exit_code=0,
-            )
-        else:
-            begin_client_shutdown()
-            await bot.close()
-    else:
-        await ctx.send("No tienes permiso para apagar el bot.")
+    await _execute_owner_shutdown_command(
+        user_id=ctx.author.id,
+        send_reply=lambda msg, **_kw: ctx.send(msg),
+        source="discord_command",
+    )
 
 @bot.command(name="encender")
 async def start(ctx):
@@ -481,6 +546,9 @@ async def restart(ctx):
 async def slash_play(interaction: discord.Interaction, query: str):
     """Comando slash para reproducir música"""
     try:
+        if _is_shutting_down():
+            await interaction.response.send_message("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         if not interaction.user.voice:
             await interaction.response.send_message("Necesitas estar en un canal de voz primero.", ephemeral=True)
             return
@@ -505,10 +573,16 @@ async def slash_play(interaction: discord.Interaction, query: str):
 
         # Responder inmediatamente para evitar timeout
         await interaction.response.defer(thinking=True)
+        if _is_shutting_down():
+            await interaction.followup.send("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
 
         # Unirse al canal si no lo está ya
         if not music_player.is_connected(interaction.guild_id):
             await music_player.join_voice_channel(voice_channel)
+        if _is_shutting_down():
+            await interaction.followup.send("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
 
         # Procesar y reproducir
         response = await music_player.play_song(
@@ -526,7 +600,13 @@ async def slash_play(interaction: discord.Interaction, query: str):
 async def slash_skip(interaction: discord.Interaction):
     """Comando slash para saltar la canción actual"""
     try:
+        if _is_shutting_down():
+            await interaction.response.send_message("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         await interaction.response.defer(thinking=True)
+        if _is_shutting_down():
+            await interaction.followup.send("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         response = await music_player.skip(guild_id=interaction.guild_id)
         await interaction.followup.send(response)
     except Exception as e:
@@ -537,7 +617,13 @@ async def slash_skip(interaction: discord.Interaction):
 async def slash_stop(interaction: discord.Interaction):
     """Comando slash para detener la reproducción"""
     try:
+        if _is_shutting_down():
+            await interaction.response.send_message("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         await interaction.response.defer(thinking=True)
+        if _is_shutting_down():
+            await interaction.followup.send("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         response = await music_player.stop(guild_id=interaction.guild_id)
         await interaction.followup.send(response)
     except Exception as e:
@@ -548,12 +634,18 @@ async def slash_stop(interaction: discord.Interaction):
 async def slash_join(interaction: discord.Interaction):
     """Comando slash para unirse al canal de voz"""
     try:
+        if _is_shutting_down():
+            await interaction.response.send_message("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         if not interaction.user.voice:
             await interaction.response.send_message("Necesitas estar en un canal de voz primero.", ephemeral=True)
             return
             
         voice_channel = interaction.user.voice.channel
         await interaction.response.defer(thinking=True)
+        if _is_shutting_down():
+            await interaction.followup.send("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         joined = await music_player.join_voice_channel(voice_channel)
         if joined:
             await interaction.followup.send(f"Me he unido a {voice_channel.name}")
@@ -570,6 +662,9 @@ async def slash_join(interaction: discord.Interaction):
 async def slash_listen(interaction: discord.Interaction):
     """Comando slash para iniciar escucha de voz"""
     try:
+        if _is_shutting_down():
+            await interaction.response.send_message("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         if not interaction.user.voice:
             await interaction.response.send_message("Necesitas estar en un canal de voz primero.", ephemeral=True)
             return
@@ -594,6 +689,9 @@ async def slash_listen(interaction: discord.Interaction):
 
         try:
             await interaction.response.defer(thinking=True)
+            if _is_shutting_down():
+                await interaction.followup.send("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+                return
             response = await music_player.start_voice_command_mode(
                 interaction.user.id,
                 guild_id=guild_id,
@@ -656,7 +754,13 @@ async def slash_stop_listen(interaction: discord.Interaction):
 async def slash_recommend(interaction: discord.Interaction):
     """Comando slash para obtener recomendaciones"""
     try:
+        if _is_shutting_down():
+            await interaction.response.send_message("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         await interaction.response.defer(thinking=True)
+        if _is_shutting_down():
+            await interaction.followup.send("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         recommendations = await music_player.get_recommendations(interaction.user.id)
         if recommendations:
             await interaction.followup.send(recommendations)
@@ -669,17 +773,11 @@ async def slash_recommend(interaction: discord.Interaction):
 @bot.tree.command(name="apagar", description="Apaga el bot (solo para administradores)")
 async def slash_shutdown(interaction: discord.Interaction):
     """Comando slash para apagar el bot"""
-    if interaction.user.id in config.OWNER_ID:
-        await interaction.response.send_message("Apagando el bot...")
-
-        # Desconectar el bot de Discord
-        await Tortoise.close_connections()
-        await bot.close()
-
-        # Detener el proceso del bot en PM2
-        subprocess.run(["pm2", "stop", "discord-musicbot"])
-    else:
-        await interaction.response.send_message("No tienes permiso para apagar el bot.", ephemeral=True)
+    await _execute_owner_shutdown_command(
+        user_id=interaction.user.id,
+        send_reply=lambda msg, ephemeral=False: interaction.response.send_message(msg, ephemeral=ephemeral),
+        source="discord_slash_command",
+    )
 
 @bot.tree.command(name="encender", description="Enciende el bot (solo para administradores)")
 async def slash_start(interaction: discord.Interaction):
@@ -1893,6 +1991,8 @@ async def automsg_trigger_error(interaction: discord.Interaction, error):
 async def handle_voice_command(user_id, transcription, intent, entities, guild_id=None):
     """Procesa comandos recibidos por voz de forma aislada por servidor."""
     try:
+        if _is_shutting_down():
+            return
         guild = None
         if guild_id is not None:
             guild = bot.get_guild(guild_id)
@@ -1937,6 +2037,8 @@ async def handle_voice_command(user_id, transcription, intent, entities, guild_i
                         q_dec.reason,
                         q_dec.metrics.get("text_len", 0),
                     )
+                    return
+                if _is_shutting_down():
                     return
                 response = await music_player.play_song(
                     query, user_id, guild_id=guild.id, source="voice"

@@ -417,11 +417,19 @@ class MusicPlayer:
 
     # ── Conexión y consultas de estado ──────────────────────────
 
+    def begin_closing(self) -> None:
+        self._closing = True
+        self._vsm.begin_closing()
+
+    def reset_closing_state(self) -> None:
+        self._closing = False
+        self._vsm._closing = False
+
     def register_voice_command_handler(self, handler: Any) -> None:
         self.voice_command_handler = handler
 
     async def join_voice_channel(self, voice_channel: Any, require_receive: bool = False) -> bool:
-        if not voice_channel:
+        if (getattr(self, "_closing", False) is True) or not voice_channel:
             return False
         guild_id = voice_channel.guild.id
         try:
@@ -546,6 +554,9 @@ class MusicPlayer:
         source: str = "voice",
     ) -> str:
         try:
+            if getattr(self, "_closing", False) is True:
+                return "⚠️ El bot está en proceso de apagado."
+
             from utils.transcript_guard import evaluate_music_query
 
             q_dec = evaluate_music_query(query, source=source)
@@ -592,16 +603,27 @@ class MusicPlayer:
                 if not join_success:
                     return "No pude unirme a tu canal de voz."
 
+            if getattr(self, "_closing", False) is True:
+                return "⚠️ El bot está en proceso de apagado."
+
             search_result = await search_youtube(query)
+            if getattr(self, "_closing", False) is True:
+                return "⚠️ El bot está en proceso de apagado."
             if not search_result:
                 spotify_token = get_spotify_token()
+                if getattr(self, "_closing", False) is True:
+                    return "⚠️ El bot está en proceso de apagado."
                 if spotify_token:
                     spotify_result = search_spotify_track(query, spotify_token)
+                    if getattr(self, "_closing", False) is True:
+                        return "⚠️ El bot está en proceso de apagado."
                     if spotify_result:
                         search_query = f"{spotify_result['name']} {spotify_result['artist']}"
                         search_result = await search_youtube(search_query)
             if not search_result:
                 return "❌ No pude encontrar resultados para esa búsqueda."
+            if getattr(self, "_closing", False) is True:
+                return "⚠️ El bot está en proceso de apagado."
 
             song = {
                 "url": search_result["url"],
@@ -2068,6 +2090,8 @@ class MusicPlayer:
         self, guild_id: int, user_id: int, intent: str, entities: list[dict[str, Any]]
     ) -> None:
         try:
+            if getattr(self, "_closing", False) is True:
+                return
             response = None
             if intent == "play_song":
                 from utils.transcript_guard import evaluate_music_query

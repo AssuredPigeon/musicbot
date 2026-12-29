@@ -42,6 +42,14 @@ class VoiceCommandHandler:
             Mensaje de respuesta para enviar al canal de texto.
         """
         try:
+            if getattr(self.music_player, "_closing", False) is True:
+                logger.info(
+                    "Comando de voz rechazado por apagado en curso (code=voice_command_rejected_closing, guild=%s, user=%s).",
+                    guild_id,
+                    user_id,
+                )
+                return "⚠️ El bot está en proceso de apagado."
+
             logger.info(
                 "[Guild %s | Usuario %s] Comando: %s (len=%d)",
                 guild_id,
