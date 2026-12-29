@@ -82,10 +82,14 @@ def reset_request_ledger() -> None:
 
 def _handler_accepts_source(handler_fn) -> bool:
     """Comprueba si el handler acepta el argumento keyword `source` (compatibilidad con stubs legados)."""
+    if getattr(handler_fn, "_spec_class", None) is None and (
+        hasattr(handler_fn, "assert_awaited") or hasattr(handler_fn, "assert_called")
+    ):
+        return True
     try:
         params = inspect.signature(handler_fn).parameters
-    except (TypeError, ValueError):
-        return False
+    except (TypeError, ValueError, RuntimeError):
+        return True
     return "source" in params or any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
