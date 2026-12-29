@@ -1067,9 +1067,9 @@ class TestP121GracefulShutdown(unittest.IsolatedAsyncioTestCase):
                 stop_background_fn=AsyncMock(return_value={"ok": True}),
                 close_db_fn=AsyncMock(return_value=True),
             )
-            # Shrink only Phase 3 cap to 0.25s -> inner_timeout=0.20s (margin=0.05s)
+            # Shrink only Phase 3 cap to 0.60s -> inner_timeout=0.48s (margin=0.12s, safe vs 15.6ms Windows tick)
             p3_orig = phases[3]
-            phases[3] = ShutdownPhase(p3_orig.name, 0.25, p3_orig.handler)
+            phases[3] = ShutdownPhase(p3_orig.name, 0.60, p3_orig.handler)
 
             rep = await coord.execute_shutdown(phases)
             self.assertEqual(rep.phases[3].status, "ok")
@@ -1378,7 +1378,7 @@ sys.exit(rep.exit_code)
         first_entered = asyncio.Event()
         first_release = asyncio.Event()
 
-        async def _first_search(_q):
+        async def _first_search(_q, **_kwargs):
             first_entered.set()
             await first_release.wait()
             return {"id": "new1", "title": "New 1", "artist": "A1", "url": "https://example.invalid/n1"}
@@ -1417,7 +1417,7 @@ sys.exit(rep.exit_code)
         # (c) 1 valid hit followed by permanent RuntimeError (old while loop looped forever here!)
         calls = {"n": 0}
 
-        async def _one_then_error(_q):
+        async def _one_then_error(_q, **_kwargs):
             calls["n"] += 1
             if calls["n"] == 1:
                 return {"id": "ok1", "title": "OK 1", "artist": "A1", "url": "https://example.invalid/ok1"}
@@ -1470,7 +1470,7 @@ sys.exit(rep.exit_code)
             {"id": "rec3", "title": "Rec 3", "artist": "A3", "url": "https://example.invalid/r3"},
         ])
 
-        async def _rec_search(_q):
+        async def _rec_search(_q, **_kwargs):
             return next(seq)
 
         with patch("modules.music_player.get_user_history", new=AsyncMock(return_value=sample_history)), patch(
@@ -1482,6 +1482,229 @@ sys.exit(rep.exit_code)
         self.assertIn("Rec 2", rec_reply)
         self.assertIn("Rec 3", rec_reply)
         self.assertNotIn("Dup", rec_reply)
+
+    async def test_t_p121_35_queued_executor_searches_aborted_before_extract_info(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from modules.music_player import MusicPlayer
+
+        loop = asyncio.get_running_loop()
+        orig_executor = loop._default_executor
+        sample_history = [
+            {"song_id": "h1", "title": "T1", "artist": "A1"},
+            {"song_id": "h2", "title": "T2", "artist": "A2"},
+            {"song_id": "h3", "title": "T3", "artist": "A3"},
+        ]
+
+        # 5/5 for /play and 5/5 for /recommend with a single occupied executor worker
+        for kind in ("play", "recommend"):
+            for i in range(5):
+                pool = ThreadPoolExecutor(max_workers=1)
+                loop.set_default_executor(pool)
+                blocker_started = threading.Event()
+                blocker_release = threading.Event()
+                extract_calls: list[str] = []
+
+                def _blocker():
+                    blocker_started.set()
+                    blocker_release.wait(timeout=3.0)
+
+                class _FakeYDL:
+                    def __init__(self, _opts):
+                        pass
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_a):
+                        return False
+
+                    def extract_info(self, target, download=False):
+                        extract_calls.append(str(target))
+                        return {"entries": [{"id": "yt1", "title": "Song - Artist"}]}
+
+                gid = 92300 + i
+                fake_vc = types.SimpleNamespace(
+                    is_connected=lambda: True,
+                    is_playing=lambda: False,
+                    is_paused=lambda: False,
+                    play=MagicMock(),
+                    stop=MagicMock(),
+                )
+                fake_guild = types.SimpleNamespace(id=gid, get_member=lambda _u: None)
+                mp = MusicPlayer(
+                    types.SimpleNamespace(get_guild=lambda g, _fg=fake_guild: _fg if g == gid else None, guilds=[fake_guild])
+                )
+                mp.voice_clients[gid] = fake_vc
+
+                try:
+                    blocker_fut = loop.run_in_executor(pool, _blocker)
+                    # Do NOT use asyncio.to_thread() here: loop's default executor is this 1-worker pool.
+                    self.assertTrue(blocker_started.wait(timeout=2.0))
+
+                    with patch("utils.youtube_utils.yt_dlp.YoutubeDL", _FakeYDL), patch(
+                        "modules.music_player.get_user_history", new=AsyncMock(return_value=sample_history)
+                    ):
+                        if kind == "play":
+                            op_task = asyncio.create_task(
+                                mp.play_song(f"queued query {i}", 1, guild_id=gid, source="written")
+                            )
+                        else:
+                            op_task = asyncio.create_task(mp.get_recommendations(1, num_recommendations=3))
+
+                        # Yield so search_youtube submits its worker behind _blocker
+                        await asyncio.sleep(0.03)
+                        self.assertEqual(extract_calls, [], msg=f"{kind}[{i}] started before blocker released")
+
+                        # Trigger shutdown BEFORE releasing the sole worker thread
+                        mp.begin_closing()
+                        blocker_release.set()
+                        await asyncio.wait_for(blocker_fut, timeout=2.0)
+                        reply = await asyncio.wait_for(op_task, timeout=2.0)
+
+                    self.assertEqual(
+                        extract_calls,
+                        [],
+                        msg=f"{kind}[{i}] invoked extract_info after begin_closing()",
+                    )
+                    self.assertIn("apagado", reply.lower())
+                finally:
+                    blocker_release.set()
+                    if orig_executor is not None:
+                        loop.set_default_executor(orig_executor)
+                    else:
+                        loop._default_executor = None
+                    pool.shutdown(wait=True)
+
+    async def test_t_p121_36_single_worker_executor_positive_control_active_bot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from modules.music_player import MusicPlayer
+
+        loop = asyncio.get_running_loop()
+        orig_executor = loop._default_executor
+        pool = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(pool)
+        extract_calls: list[str] = []
+
+        class _FakeYDL:
+            def __init__(self, _opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def extract_info(self, target, download=False):
+                extract_calls.append(str(target))
+                idx = len(extract_calls)
+                return {"entries": [{"id": f"active_{idx}", "title": f"Track {idx} - Artist {idx}"}]}
+
+        gid = 92360
+        fake_vc = types.SimpleNamespace(
+            is_connected=lambda: True,
+            is_playing=lambda: False,
+            is_paused=lambda: False,
+            play=MagicMock(),
+            stop=MagicMock(),
+        )
+        fake_guild = types.SimpleNamespace(id=gid, get_member=lambda _u: None)
+        mp = MusicPlayer(types.SimpleNamespace(get_guild=lambda g: fake_guild if g == gid else None, guilds=[fake_guild]))
+        mp.voice_clients[gid] = fake_vc
+        sample_history = [
+            {"song_id": "h1", "title": "T1", "artist": "A1"},
+            {"song_id": "h2", "title": "T2", "artist": "A2"},
+            {"song_id": "h3", "title": "T3", "artist": "A3"},
+        ]
+
+        try:
+            with patch("utils.youtube_utils.yt_dlp.YoutubeDL", _FakeYDL), patch(
+                "modules.music_player.add_song_to_history", new=AsyncMock()
+            ), patch(
+                "modules.music_player.get_user_history", new=AsyncMock(return_value=sample_history)
+            ), patch.object(mp, "_launch_play_next", return_value=None):
+                play_reply = await mp.play_song("active track", 1, guild_id=gid, source="written")
+                rec_reply = await mp.get_recommendations(1, num_recommendations=2)
+
+            self.assertIn("Reproduciendo", play_reply)
+            self.assertIn("Track 2", rec_reply)
+            self.assertGreaterEqual(len(extract_calls), 3)
+        finally:
+            if orig_executor is not None:
+                loop.set_default_executor(orig_executor)
+            else:
+                loop._default_executor = None
+            pool.shutdown(wait=True)
+
+    async def test_t_p121_37_shutdown_during_running_native_extract_info_no_followup(self):
+        from modules.music_player import MusicPlayer
+
+        sample_history = [
+            {"song_id": "h1", "title": "T1", "artist": "A1"},
+            {"song_id": "h2", "title": "T2", "artist": "A2"},
+            {"song_id": "h3", "title": "T3", "artist": "A3"},
+        ]
+
+        for kind in ("play", "recommend"):
+            entered_extract = threading.Event()
+            release_extract = threading.Event()
+            extract_calls: list[str] = []
+
+            class _SlowYDL:
+                def __init__(self, _opts):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def extract_info(self, target, download=False):
+                    extract_calls.append(str(target))
+                    entered_extract.set()
+                    release_extract.wait(timeout=3.0)
+                    # Return empty for play so Spotify fallback would trigger if closing weren't checked
+                    if kind == "play":
+                        return {"entries": []}
+                    return {"entries": [{"id": "n1", "title": "New 1 - A1"}]}
+
+            gid = 92370 if kind == "play" else 92371
+            fake_vc = types.SimpleNamespace(
+                is_connected=lambda: True,
+                is_playing=lambda: False,
+                is_paused=lambda: False,
+                play=MagicMock(),
+                stop=MagicMock(),
+            )
+            fake_guild = types.SimpleNamespace(id=gid, get_member=lambda _u: None)
+            mp = MusicPlayer(types.SimpleNamespace(get_guild=lambda g, _fg=fake_guild: _fg if g == gid else None, guilds=[fake_guild]))
+            mp.voice_clients[gid] = fake_vc
+
+            with patch("utils.youtube_utils.yt_dlp.YoutubeDL", _SlowYDL), patch(
+                "modules.music_player.get_spotify_token"
+            ) as mock_sp_tok, patch(
+                "modules.music_player.search_spotify_track"
+            ) as mock_sp_search, patch(
+                "modules.music_player.get_user_history", new=AsyncMock(return_value=sample_history)
+            ), patch("modules.music_player.add_song_to_history", new=AsyncMock()) as mock_hist:
+                if kind == "play":
+                    op_task = asyncio.create_task(mp.play_song("native running", 1, guild_id=gid, source="written"))
+                else:
+                    op_task = asyncio.create_task(mp.get_recommendations(1, num_recommendations=3))
+
+                self.assertTrue(await asyncio.to_thread(entered_extract.wait, 2.0))
+                mp.begin_closing()
+                release_extract.set()
+                reply = await asyncio.wait_for(op_task, timeout=2.0)
+
+            self.assertEqual(len(extract_calls), 1, msg=f"{kind} issued extra extract_info calls")
+            self.assertIn("apagado", reply.lower())
+            mock_sp_tok.assert_not_called()
+            mock_sp_search.assert_not_called()
+            mock_hist.assert_not_awaited()
+            self.assertEqual(mp.queues.get(gid, []), [])
+            fake_vc.play.assert_not_called()
 
 
 if __name__ == "__main__":
