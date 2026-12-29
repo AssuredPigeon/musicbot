@@ -20,6 +20,7 @@ import logging
 import select
 import socket
 import struct
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -38,8 +39,20 @@ DISCONTINUITY_CONFIRM_PACKETS = 4
 MAX_BARRIER_DRAIN_PACKETS = 4096
 MAX_PENDING_BARRIERS = 256
 MAX_TRACKED_SSRCS = 512
+MAX_TRACKED_USERS = 1024
 DEFAULT_BARRIER_TIMEOUT_S = 1.0
 ORIG_READER_STOP_TIMEOUT_S = 0.5
+
+
+def _callbacks_match(a: Any, b: Any) -> bool:
+    """Compara callbacks y métodos enlazados sin depender de `is` ni `__eq__` arbitrarios (P1.23)."""
+    if a is b:
+        return True
+    a_self = getattr(a, "__self__", None)
+    b_self = getattr(b, "__self__", None)
+    if a_self is not None and b_self is not None:
+        return a_self is b_self and getattr(a, "__func__", None) is getattr(b, "__func__", None)
+    return False
 
 
 def is_ip_discovery_packet(data: bytes) -> bool:
@@ -323,10 +336,12 @@ class BarrierRequest:
             self._notify_resolved_locked()
             return self.state
 
-    def mark_timed_out_and_get_state(self) -> BarrierState:
+    def mark_timed_out_and_get_state(self, *, cancel_committing: bool = False) -> BarrierState:
         with self._state_lock:
             self.timed_out = True
-            if self.state is BarrierState.PENDING:
+            if self.state is BarrierState.PENDING or (
+                cancel_committing and self.state is BarrierState.COMMITTING
+            ):
                 self.state = BarrierState.CANCELLED
                 self.error_type = "timeout"
                 self.resolve_count += 1
@@ -506,10 +521,16 @@ class BarrierSocketReader(vs.SocketReader):
         if not req.done_event.wait(timeout=max(0.0, float(timeout))):
             self._remove_pending(req)
             if on_timeout_compensate is not None:
-                on_timeout_compensate(req)
+                comp_state = on_timeout_compensate(req)
+                if isinstance(comp_state, BarrierState):
+                    return comp_state, req
             else:
-                req.mark_timed_out_and_get_state()
-            return req.get_state(), req
+                st = req.mark_timed_out_and_get_state(cancel_committing=True)
+                if st is BarrierState.COMMITTED:
+                    return BarrierState.CANCELLED, req
+                return st, req
+            st = req.get_state()
+            return (BarrierState.CANCELLED if st in (BarrierState.COMMITTING, BarrierState.COMMITTED) else st), req
 
         return req.get_state(), req
 
@@ -544,12 +565,15 @@ class BarrierSocketReader(vs.SocketReader):
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             self._remove_pending(req)
             if on_timeout_compensate is not None:
-                on_timeout_compensate(req)
+                comp_state = on_timeout_compensate(req)
             else:
-                req.mark_timed_out_and_get_state()
+                comp_state = req.mark_timed_out_and_get_state(cancel_committing=True)
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            return req.get_state(), req
+            if isinstance(comp_state, BarrierState):
+                return comp_state, req
+            st = req.get_state()
+            return (BarrierState.CANCELLED if st in (BarrierState.COMMITTING, BarrierState.COMMITTED) else st), req
 
     def _dispatch_datagram(self, data: bytes) -> None:
         for cb in list(self._callbacks):
@@ -668,6 +692,26 @@ class BarrierSocketReader(vs.SocketReader):
 # ──────────────────────────────────────────────────────────────
 
 
+def _reset_decoder_under_router_lock(
+    router: Any,
+    ssrc: int,
+    expected_user_id: int | None,
+) -> None:
+    """Ejecuta reset e identidad con router._lock ya adquirido."""
+    dropped = getattr(router, "_dropped_ssrcs", None)
+    if dropped is not None and ssrc in dropped:
+        dropped.remove(ssrc)
+    decoders = getattr(router, "decoders", None)
+    decoder = decoders.get(ssrc) if isinstance(decoders, dict) else None
+    if decoder is not None:
+        decoder.reset()
+        set_uid = getattr(decoder, "set_user_id", None)
+        if callable(set_uid):
+            set_uid(expected_user_id)
+        else:
+            decoder._cached_id = expected_user_id
+
+
 def reset_ssrc_decoder_safe(
     router: Any | None,
     ssrc: int,
@@ -681,18 +725,7 @@ def reset_ssrc_decoder_safe(
         return False
     try:
         with lock:
-            dropped = getattr(router, "_dropped_ssrcs", None)
-            if dropped is not None and ssrc in dropped:
-                dropped.remove(ssrc)
-            decoders = getattr(router, "decoders", None)
-            decoder = decoders.get(ssrc) if isinstance(decoders, dict) else None
-            if decoder is not None:
-                decoder.reset()
-                set_uid = getattr(decoder, "set_user_id", None)
-                if callable(set_uid):
-                    set_uid(expected_user_id)
-                else:
-                    decoder._cached_id = expected_user_id
+            _reset_decoder_under_router_lock(router, ssrc, expected_user_id)
     except Exception:
         logger.exception("Error reseteando PacketDecoder para ssrc=%s", ssrc)
         return False
@@ -718,13 +751,17 @@ class ConsentTransportGate:
         router_getter: Callable[[], Any | None] | None = None,
         *,
         max_tracked_ssrcs: int = MAX_TRACKED_SSRCS,
+        max_tracked_users: int = MAX_TRACKED_USERS,
         session_token: int = 0,
     ) -> None:
         self._reader = reader
         self._ssrc_to_id: dict[int, int] = ssrc_to_id if ssrc_to_id is not None else {}
         self._router_getter = router_getter
         self._max_tracked_ssrcs = max(16, int(max_tracked_ssrcs))
-        # Lock hoja: nunca invocar callbacks externos, reset_ssrc_decoder_safe ni stop() bajo este lock.
+        self._max_tracked_users = max(16, int(max_tracked_users))
+        # Orden global acíclico: _reset_lock -> PacketRouter._lock -> _lock -> req._state_lock.
+        self._reset_lock = threading.Lock()
+        # Lock hoja respecto a callbacks externos: nunca invocar downstream_cb ni stop() bajo este lock.
         self._lock = threading.Lock()
 
         self._downstream_cb: Callable[[bytes], None] | None = None
@@ -751,30 +788,44 @@ class ConsentTransportGate:
         self.dropped_unauthorized: int = 0
         self.dropped_policy_counts: dict[str, int] = {}
         self.dropped_post_reset_revalidation: int = 0
+        self.dropped_ssrc_cap_saturated: int = 0
         self.forwarded_packets: int = 0
         self.control_packets: int = 0
         self.fences_submitted: int = 0
         self.reset_attempts: int = 0
         self.reset_completed: int = 0
+        self.reset_skipped_stale: int = 0
         self.evicted_ssrcs: int = 0
+        self.evicted_users: int = 0
         self.ssrc_reassignments: int = 0
 
         self._reader.register(self._on_socket_datagram)
 
+    def bind_ssrc_map(self, ssrc_to_id: dict[int, int]) -> None:
+        """Vincula el diccionario vivo _ssrc_to_id de VoiceRecvClient (P0.17-E)."""
+        with self._lock:
+            self._ssrc_to_id = ssrc_to_id
+
+    def is_user_authorized_on_current_transport(self, user_id: int) -> bool:
+        """Indica si user_id sigue autorizado en el transporte vigente (P1.25)."""
+        with self._lock:
+            return self._capture_active and (user_id in self._allowed_users)
+
     def add_socket_listener(self, cb: Callable[[bytes], None], *, is_control: bool = False) -> None:
         with self._lock:
             if is_control:
-                if cb not in self._control_listeners:
+                if not any(_callbacks_match(existing, cb) for existing in self._control_listeners):
                     self._control_listeners.append(cb)
             else:
                 self._downstream_cb = cb
 
     def remove_socket_listener(self, cb: Callable[[bytes], None]) -> None:
         with self._lock:
-            if self._downstream_cb is cb:
+            if self._downstream_cb is not None and _callbacks_match(self._downstream_cb, cb):
                 self._downstream_cb = None
-            if cb in self._control_listeners:
-                self._control_listeners.remove(cb)
+            self._control_listeners = [
+                existing for existing in self._control_listeners if not _callbacks_match(existing, cb)
+            ]
 
     def begin_session_sync(self, session_token: int) -> None:
         """Inicia una nueva sesión de AudioSink limpiando autorizaciones previas."""
@@ -837,29 +888,83 @@ class ConsentTransportGate:
         self._ssrc_seen_counter += 1
         self._ssrc_last_seen_seq[ssrc] = self._ssrc_seen_counter
 
-    def _enforce_ssrc_cap_locked(self) -> None:
-        if len(self._trackers) <= self._max_tracked_ssrcs:
-            return
-        active_ssrcs = {
+    def _active_ssrcs_locked(self) -> set[int]:
+        return {
             ssrc
             for ssrc, uid in self._ssrc_to_id.items()
             if uid in self._allowed_users
         }
-        overflow = len(self._trackers) - self._max_tracked_ssrcs
-        candidates = sorted(
-            (
+
+    def _evict_ssrc_locked(self, ssrc: int) -> None:
+        self._trackers.pop(ssrc, None)
+        self._ssrc_last_seen_seq.pop(ssrc, None)
+        self._last_mapped_user_by_ssrc.pop(ssrc, None)
+        self._dirty_decoder_ssrcs.pop(ssrc, None)
+        for key in [k for k in self._min_ext_seq_by_user_ssrc.keys() if k[1] == ssrc]:
+            self._min_ext_seq_by_user_ssrc.pop(key, None)
+        self.evicted_ssrcs += 1
+
+    def _can_track_ssrc_locked(self, ssrc: int, user_id: int | None) -> bool:
+        """Garantiza cota efectiva en todos los mapas auxiliares sin expulsar SSRCs autorizados (P1.24)."""
+        all_ssrcs = (
+            set(self._trackers.keys())
+            | set(self._ssrc_last_seen_seq.keys())
+            | set(self._last_mapped_user_by_ssrc.keys())
+            | set(self._dirty_decoder_ssrcs.keys())
+            | {s for (_u, s) in self._min_ext_seq_by_user_ssrc.keys()}
+        )
+        if ssrc in all_ssrcs or len(all_ssrcs) < self._max_tracked_ssrcs:
+            return True
+        if user_id is not None and user_id in self._allowed_users:
+            self._enforce_ssrc_cap_locked(reserve=1)
+            return True
+        self._enforce_ssrc_cap_locked(reserve=1)
+        remaining = (
+            set(self._trackers.keys())
+            | set(self._ssrc_last_seen_seq.keys())
+            | set(self._last_mapped_user_by_ssrc.keys())
+            | set(self._dirty_decoder_ssrcs.keys())
+            | {s for (_u, s) in self._min_ext_seq_by_user_ssrc.keys()}
+        )
+        if len(remaining) < self._max_tracked_ssrcs:
+            return True
+        self.dropped_ssrc_cap_saturated += 1
+        return False
+
+    def _enforce_ssrc_cap_locked(self, *, reserve: int = 0) -> None:
+        all_ssrcs = (
+            set(self._trackers.keys())
+            | set(self._ssrc_last_seen_seq.keys())
+            | set(self._last_mapped_user_by_ssrc.keys())
+            | set(self._dirty_decoder_ssrcs.keys())
+            | {s for (_u, s) in self._min_ext_seq_by_user_ssrc.keys()}
+        )
+        target_cap = max(0, self._max_tracked_ssrcs - max(0, reserve))
+        if len(all_ssrcs) > target_cap:
+            active_ssrcs = self._active_ssrcs_locked()
+            overflow = len(all_ssrcs) - target_cap
+            candidates = sorted(
                 (self._ssrc_last_seen_seq.get(ssrc, 0), ssrc)
-                for ssrc in self._trackers.keys()
+                for ssrc in all_ssrcs
                 if ssrc not in active_ssrcs
             )
-        )
-        for _seen, ssrc in candidates[:overflow]:
-            self._trackers.pop(ssrc, None)
-            self._ssrc_last_seen_seq.pop(ssrc, None)
-            self._last_mapped_user_by_ssrc.pop(ssrc, None)
-            for key in [k for k in self._min_ext_seq_by_user_ssrc.keys() if k[1] == ssrc]:
-                self._min_ext_seq_by_user_ssrc.pop(key, None)
-            self.evicted_ssrcs += 1
+            for _seen, ssrc in candidates[:overflow]:
+                self._evict_ssrc_locked(ssrc)
+
+        # Poda acotada de metadatos de usuarios inactivos.
+        tracked_users = set(self._user_control_gen.keys()) | set(self._user_consent_gen.keys())
+        if len(tracked_users) > self._max_tracked_users:
+            inactive_users = [
+                uid
+                for uid in tracked_users
+                if uid not in self._allowed_users and uid not in self._user_active_auth_req_id
+            ]
+            overflow_u = len(tracked_users) - self._max_tracked_users
+            for uid in inactive_users[:overflow_u]:
+                self._user_control_gen.pop(uid, None)
+                self._user_consent_gen.pop(uid, None)
+                self._user_text_channel.pop(uid, None)
+                self.evicted_users += 1
 
     def _mark_dirty_locked(self, ssrc: int, expected_user_id: int | None) -> int:
         self._dirty_seq += 1
@@ -873,25 +978,50 @@ class ConsentTransportGate:
         expected_user_id: int | None,
         dirty_seq: int,
     ) -> bool:
+        """Serializa resets por SSRC y revalida dirty_seq ANTES de mutar el decoder (P0.17-G)."""
         self.reset_attempts += 1
-        if self._router_getter is None:
-            ok = True
-        else:
-            router = self._router_getter()
-            ok = reset_ssrc_decoder_safe(router, ssrc, expected_user_id)
-        if ok:
-            self.reset_completed += 1
+        with self._reset_lock:
             with self._lock:
                 cur = self._dirty_decoder_ssrcs.get(ssrc)
-                if cur is not None and cur[1] == dirty_seq:
+                if cur is None or cur[1] != dirty_seq:
+                    self.reset_skipped_stale += 1
+                    return cur is None
+                if self._router_getter is None:
                     self._dirty_decoder_ssrcs.pop(ssrc, None)
-        return ok
+                    self.reset_completed += 1
+                    return True
+                router = self._router_getter()
+            if router is None:
+                return False
+            lock = getattr(router, "_lock", None)
+            if lock is None:
+                return False
+            try:
+                with lock:
+                    with self._lock:
+                        cur2 = self._dirty_decoder_ssrcs.get(ssrc)
+                        if cur2 is None or cur2[1] != dirty_seq:
+                            self.reset_skipped_stale += 1
+                            return cur2 is None
+                        target_uid = cur2[0]
+                    _reset_decoder_under_router_lock(router, ssrc, target_uid)
+            except Exception:
+                logger.exception("Error reseteando PacketDecoder para ssrc=%s", ssrc)
+                return False
+            with self._lock:
+                cur3 = self._dirty_decoder_ssrcs.get(ssrc)
+                if cur3 is not None and cur3[1] == dirty_seq:
+                    self._dirty_decoder_ssrcs.pop(ssrc, None)
+            self.reset_completed += 1
+            return True
 
     def notify_ssrc_mapping(self, user_id: int, ssrc: int) -> None:
         """Llamado desde VoiceRecvClient._add_ssrc para mantener mapeo/reset consistentes."""
         dirty_to_flush: tuple[int | None, int] | None = None
         with self._lock:
             self._ssrc_to_id[ssrc] = user_id
+            if not self._can_track_ssrc_locked(ssrc, user_id):
+                return
             last_user = self._last_mapped_user_by_ssrc.get(ssrc)
             if last_user is not None and last_user != user_id:
                 self._last_mapped_user_by_ssrc[ssrc] = user_id
@@ -904,6 +1034,7 @@ class ConsentTransportGate:
             else:
                 self._last_mapped_user_by_ssrc[ssrc] = user_id
             self._touch_ssrc_locked(ssrc)
+            self._enforce_ssrc_cap_locked()
         if dirty_to_flush is not None:
             self._flush_dirty_reset(ssrc, dirty_to_flush[0], dirty_to_flush[1])
 
@@ -981,15 +1112,15 @@ class ConsentTransportGate:
                 raise RuntimeError("injected_apply_failure")
             with self._lock:
                 if req.is_timed_out():
-                    return BarrierState.CANCELLED
+                    return req.finish_from_committing(BarrierState.CANCELLED, error_type="timeout")
                 if (
                     self._transport_id != expected_transport_id
                     or self._session_token != expected_session_token
                     or self._user_control_gen.get(user_id, 0) != expected_control_gen
                 ):
-                    return BarrierState.REVOKED
+                    return req.finish_from_committing(BarrierState.REVOKED, error_type="stale_generation")
 
-                # Validar y comprometer bajo gate._lock de forma indivisible.
+                # Validar, mutar y publicar COMMITTED atómicamente bajo gate._lock (P0.17-F).
                 self._user_control_gen[user_id] = expected_control_gen + 1
                 self._user_active_auth_req_id[user_id] = req.req_id
                 self._capture_active = True
@@ -1014,41 +1145,43 @@ class ConsentTransportGate:
                     dseq = self._mark_dirty_locked(ssrc, user_id)
                     if resets_out is not None:
                         resets_out.append((ssrc, user_id, dseq))
-                return BarrierState.COMMITTED
+                return req.finish_from_committing(BarrierState.COMMITTED)
 
         return _apply
 
-    def _compensate_timeout(self, req: BarrierRequest) -> None:
-        """Compensación fail-closed estrictamente vinculada a (req_id, control_gen, transport_id, session_token)."""
+    def _compensate_timeout(self, req: BarrierRequest) -> BarrierState:
+        """Compensación fail-closed atómica vinculada a (req_id, control_gen, transport_id, session_token) (P0.17-F)."""
         user_id = req.user_id
         pending_resets: list[tuple[int, int | None, int]] = []
+        return_state = BarrierState.CANCELLED
         with self._lock:
-            cur_state = req.mark_timed_out_and_get_state()
-            if user_id is None:
-                return
-            if cur_state is BarrierState.CANCELLED:
-                return
-            if cur_state is BarrierState.COMMITTING:
-                if (
-                    self._transport_id == req.expected_transport_id
-                    and self._session_token == req.expected_session_token
-                    and self._user_control_gen.get(user_id, 0) == req.expected_control_gen
-                ):
-                    # Impide que apply_fn() commitee al adquirir gate._lock.
-                    self._user_control_gen[user_id] = req.expected_control_gen + 1
-                return
-            if cur_state is BarrierState.COMMITTED:
-                # Solo revoca si ESTA solicitud exacta sigue siendo la autorización vigente.
-                if (
-                    self._transport_id == req.expected_transport_id
-                    and self._session_token == req.expected_session_token
-                    and self._user_active_auth_req_id.get(user_id) == req.req_id
-                    and self._user_control_gen.get(user_id, 0) == req.expected_control_gen + 1
-                ):
-                    pending_resets = self._revoke_user_locked(user_id)
+            cur_state = req.mark_timed_out_and_get_state(cancel_committing=True)
+            if cur_state is BarrierState.FAILED:
+                return_state = BarrierState.FAILED
+            elif cur_state is BarrierState.REVOKED:
+                return_state = BarrierState.REVOKED
+            if user_id is not None:
+                if cur_state is BarrierState.CANCELLED:
+                    if (
+                        self._transport_id == req.expected_transport_id
+                        and self._session_token == req.expected_session_token
+                        and self._user_control_gen.get(user_id, 0) == req.expected_control_gen
+                    ):
+                        self._user_control_gen[user_id] = req.expected_control_gen + 1
+                elif cur_state is BarrierState.COMMITTED:
+                    # Solo revoca si ESTA solicitud exacta sigue siendo la autorización vigente.
+                    if (
+                        self._transport_id == req.expected_transport_id
+                        and self._session_token == req.expected_session_token
+                        and self._user_active_auth_req_id.get(user_id) == req.req_id
+                        and self._user_control_gen.get(user_id, 0) == req.expected_control_gen + 1
+                    ):
+                        pending_resets = self._revoke_user_locked(user_id)
+                    return_state = BarrierState.CANCELLED
 
         for ssrc, exp_uid, dseq in pending_resets:
             self._flush_dirty_reset(ssrc, exp_uid, dseq)
+        return return_state
 
     def _flush_resets(self, resets: list[tuple[int, int | None, int]]) -> None:
         for ssrc, exp_uid, dseq in resets:
@@ -1212,6 +1345,9 @@ class ConsentTransportGate:
                 elif ssrc in self._dirty_decoder_ssrcs:
                     dirty_to_flush = self._dirty_decoder_ssrcs[ssrc]
             else:
+                if not self._can_track_ssrc_locked(ssrc, user_id):
+                    self.dropped_unauthorized += 1
+                    return
                 last_user = self._last_mapped_user_by_ssrc.get(ssrc)
                 if last_user is not None and last_user != user_id:
                     self._last_mapped_user_by_ssrc[ssrc] = user_id
@@ -1378,11 +1514,28 @@ class SewyVoiceConnectionState(vs.VoiceConnectionState):
 
 
 def build_sewy_voice_recv_client_cls(base_cls: type[Any]) -> type[Any]:
-    """Envuelve VoiceRecvClient para instalar SewyVoiceConnectionState y sincronizar SSRCs."""
+    """Envuelve VoiceRecvClient preservando hook WebSocket y enlace vivo de _ssrc_to_id (P0.17-E)."""
+    base_mod = sys.modules.get(getattr(base_cls, "__module__", ""))
+    upstream_hook = getattr(base_mod, "hook", None) if base_mod is not None else None
 
     class SewyVoiceRecvClient(base_cls):  # type: ignore[valid-type, misc]
+        def __init__(self, client: Any, channel: Any) -> None:
+            super().__init__(client, channel)
+            conn = getattr(self, "_connection", None)
+            gate = getattr(conn, "_transport_gate", None)
+            ssrc_map = getattr(self, "_ssrc_to_id", None)
+            if gate is not None and isinstance(ssrc_map, dict):
+                gate.bind_ssrc_map(ssrc_map)
+
         def create_connection_state(self) -> vs.VoiceConnectionState:
-            return SewyVoiceConnectionState(self)
+            hook_to_use = upstream_hook
+            if not callable(hook_to_use):
+                base_state = super().create_connection_state()
+                hook_to_use = getattr(base_state, "hook", None)
+                orig_r = getattr(base_state, "_socket_reader", None)
+                if orig_r is not None:
+                    stop_original_socket_reader(orig_r)
+            return SewyVoiceConnectionState(self, hook=hook_to_use)
 
         def _add_ssrc(self, user_id: int, ssrc: int) -> None:
             super()._add_ssrc(user_id, ssrc)
