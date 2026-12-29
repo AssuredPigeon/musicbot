@@ -456,6 +456,11 @@ def _probe_or_stub_deps():
         import aiosqlite  # noqa: F401
         REAL_MODULES.append("aiosqlite")
     except ImportError:
+        if os.environ.get("MUSICBOT_REQUIRE_REAL_TORTOISE") == "1":
+            raise RuntimeError(
+                "MUSICBOT_REQUIRE_REAL_TORTOISE=1 exige aiosqlite real, "
+                "no se permite sustituirlo por un stub."
+            )
         import sqlite3
 
         class _AioCursor:
@@ -559,6 +564,11 @@ def _probe_or_stub_deps():
         import tortoise  # noqa: F401
         REAL_MODULES.append("tortoise")
     except ImportError:
+        if os.environ.get("MUSICBOT_REQUIRE_REAL_TORTOISE") == "1":
+            raise RuntimeError(
+                "MUSICBOT_REQUIRE_REAL_TORTOISE=1 exige tortoise-orm real, "
+                "no se permite sustituirlo por un stub."
+            )
         t_mod = types.ModuleType("tortoise")
         fields_mod = types.ModuleType("tortoise.fields")
         models_mod = types.ModuleType("tortoise.models")

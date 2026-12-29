@@ -28,8 +28,8 @@ noisereduce>=3.0.0              # Reducción de ruido de fondo
 PyNaCl>=1.5.0                   # Requerido por discord.py para voz
 
 # ── Base de datos ─────────────────────────────────────────────
-tortoise-orm>=0.20.0            # ORM async
-aiosqlite>=0.19.0               # Driver SQLite async
+tortoise-orm>=1.0.0,<2.0.0      # ORM async (verificado en 1.2.0 con TortoiseContext explícito)
+aiosqlite>=0.20.0,<1.0.0        # Driver SQLite async (verificado en 0.22.1)
 
 # ── Descarga de audio ────────────────────────────────────────
 yt-dlp>=2024.1.1                # YouTube y otras plataformas
