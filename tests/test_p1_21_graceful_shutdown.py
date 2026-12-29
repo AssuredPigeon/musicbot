@@ -1229,6 +1229,260 @@ sys.exit(rep.exit_code)
             self.assertEqual(rep["fatal_error"], "RuntimeError")
             self.assertNotIn(canary, json.dumps(rep))
 
+    async def test_t_p121_29_play_song_shutdown_during_add_song_to_history(self):
+        from modules.music_player import MusicPlayer
+
+        gid = 92101
+        fake_vc = types.SimpleNamespace(
+            is_connected=lambda: True,
+            is_playing=lambda: False,
+            is_paused=lambda: False,
+            play=MagicMock(),
+            stop=MagicMock(),
+        )
+        fake_guild = types.SimpleNamespace(id=gid, get_member=lambda _u: types.SimpleNamespace(voice=types.SimpleNamespace(channel=types.SimpleNamespace(guild=None))))
+        fake_bot = types.SimpleNamespace(get_guild=lambda g: fake_guild if g == gid else None, guilds=[fake_guild])
+        mp = MusicPlayer(fake_bot)
+        mp.voice_clients[gid] = fake_vc
+
+        hist_entered = asyncio.Event()
+        hist_release = asyncio.Event()
+
+        async def _paused_history(_uid, _sid, _title, _artist):
+            hist_entered.set()
+            await hist_release.wait()
+
+        ydl_calls: list = []
+
+        class _FakeYDL:
+            def __init__(self, _opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def extract_info(self, url, download=False):
+                ydl_calls.append((url, download))
+                return {"url": "http://invalid", "ext": "mp3"}
+
+        search_hit = {"id": "vid_r21", "title": "Track R21", "artist": "Artist", "url": "https://example.invalid/r21"}
+        with patch("modules.music_player.search_youtube", new=AsyncMock(return_value=search_hit)), patch(
+            "modules.music_player.add_song_to_history", side_effect=_paused_history
+        ), patch("modules.music_player.yt_dlp.YoutubeDL", _FakeYDL):
+            play_task = asyncio.create_task(mp.play_song("track r21", 1, guild_id=gid, source="written"))
+            await asyncio.wait_for(hist_entered.wait(), timeout=2.0)
+
+            mp.begin_closing()
+            hist_release.set()
+            reply = await asyncio.wait_for(play_task, timeout=2.0)
+            await asyncio.sleep(0.05)
+
+        self.assertIn("apagado", reply.lower())
+        self.assertNotIn("Reproduciendo", reply)
+        self.assertNotIn("Añadido a la cola", reply)
+        self.assertEqual(mp.queues.get(gid, []), [])
+        self.assertNotIn(gid, mp._play_next_tasks)
+        self.assertEqual(ydl_calls, [])
+        fake_vc.play.assert_not_called()
+
+    async def test_t_p121_30_shutdown_between_launch_play_next_and_execution(self):
+        from modules.music_player import MusicPlayer
+
+        gid = 92102
+        fake_vc = types.SimpleNamespace(
+            is_connected=lambda: True,
+            is_playing=lambda: False,
+            is_paused=lambda: False,
+            play=MagicMock(),
+            stop=MagicMock(),
+        )
+        mp = MusicPlayer(types.SimpleNamespace(get_guild=lambda _g: None, guilds=[]))
+        mp.voice_clients[gid] = fake_vc
+
+        ydl_calls: list = []
+
+        class _FakeYDL:
+            def __init__(self, _opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def extract_info(self, url, download=False):
+                ydl_calls.append((url, download))
+                return {"url": "http://invalid", "ext": "mp3"}
+
+        song = {"id": "s1", "song_id": "s1", "title": "Queued", "artist": "Art", "url": "https://example.invalid/s1"}
+        with patch("modules.music_player.yt_dlp.YoutubeDL", _FakeYDL):
+            started = mp.enqueue_song(gid, song)
+            self.assertTrue(started)
+            task = mp._play_next_tasks[gid]
+            # Trigger closing BEFORE yielding to the event loop
+            mp.begin_closing()
+            await asyncio.wait_for(task, timeout=2.0)
+
+        self.assertEqual(ydl_calls, [])
+        fake_vc.play.assert_not_called()
+        self.assertFalse(mp._transition_active.get(gid, False))
+        # Song was not popped/started
+        self.assertEqual(len(mp.queues.get(gid, [])), 1)
+
+        # enqueue_song() while closing must return False without modifying queues
+        self.assertFalse(mp.enqueue_song(gid, {"song_id": "s2", "title": "Blocked", "artist": "A", "url": "u"}))
+        self.assertEqual(len(mp.queues.get(gid, [])), 1)
+
+    async def test_t_p121_31_recommendations_shutdown_during_get_user_history(self):
+        from modules.music_player import MusicPlayer
+
+        mp = MusicPlayer(types.SimpleNamespace(get_guild=lambda _g: None, guilds=[]))
+        hist_entered = asyncio.Event()
+        hist_release = asyncio.Event()
+        sample_history = [
+            {"song_id": "h1", "title": "T1", "artist": "A1"},
+            {"song_id": "h2", "title": "T2", "artist": "A2"},
+            {"song_id": "h3", "title": "T3", "artist": "A3"},
+        ]
+
+        async def _paused_history(_uid):
+            hist_entered.set()
+            await hist_release.wait()
+            return sample_history
+
+        with patch("modules.music_player.get_user_history", side_effect=_paused_history), patch(
+            "modules.recommendation.search_youtube", new_callable=AsyncMock
+        ) as mock_search:
+            rec_task = asyncio.create_task(mp.get_recommendations(42))
+            await asyncio.wait_for(hist_entered.wait(), timeout=2.0)
+            mp.begin_closing()
+            hist_release.set()
+            reply = await asyncio.wait_for(rec_task, timeout=2.0)
+
+        self.assertIn("apagado", reply.lower())
+        mock_search.assert_not_awaited()
+
+    async def test_t_p121_32_recommendations_shutdown_during_first_search(self):
+        from modules.music_player import MusicPlayer
+
+        mp = MusicPlayer(types.SimpleNamespace(get_guild=lambda _g: None, guilds=[]))
+        sample_history = [
+            {"song_id": "h1", "title": "T1", "artist": "A1"},
+            {"song_id": "h2", "title": "T2", "artist": "A2"},
+            {"song_id": "h3", "title": "T3", "artist": "A3"},
+        ]
+        first_entered = asyncio.Event()
+        first_release = asyncio.Event()
+
+        async def _first_search(_q):
+            first_entered.set()
+            await first_release.wait()
+            return {"id": "new1", "title": "New 1", "artist": "A1", "url": "https://example.invalid/n1"}
+
+        with patch("modules.music_player.get_user_history", new=AsyncMock(return_value=sample_history)), patch(
+            "modules.recommendation.search_youtube", new=AsyncMock(side_effect=_first_search)
+        ) as mock_search:
+            rec_task = asyncio.create_task(mp.get_recommendations(42, num_recommendations=3))
+            await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+            mp.begin_closing()
+            first_release.set()
+            reply = await asyncio.wait_for(rec_task, timeout=2.0)
+
+        self.assertIn("apagado", reply.lower())
+        self.assertEqual(mock_search.await_count, 1)
+
+    async def test_t_p121_33_recommendation_fallback_bounded_none_dups_errors(self):
+        from modules.recommendation import RecommendationSystem
+
+        rec_sys = RecommendationSystem()
+        history = [{"song_id": "h1", "title": "T1", "artist": "A1"}]
+
+        # (a) Permanently returns None
+        with patch("modules.recommendation.search_youtube", new=AsyncMock(return_value=None)) as m_none:
+            res_none = await rec_sys.get_user_recommendations(1, history, num_recommendations=3, max_general_attempts=5)
+        self.assertEqual(res_none, [])
+        self.assertEqual(m_none.await_count, 1 + 5)
+
+        # (b) Permanently returns duplicate / already-listened ID
+        dup_item = {"id": "h1", "title": "Dup", "artist": "A1", "url": "https://example.invalid/dup"}
+        with patch("modules.recommendation.search_youtube", new=AsyncMock(return_value=dup_item)) as m_dup:
+            res_dup = await rec_sys.get_user_recommendations(1, history, num_recommendations=3, max_general_attempts=4)
+        self.assertEqual(res_dup, [])
+        self.assertEqual(m_dup.await_count, 1 + 4)
+
+        # (c) 1 valid hit followed by permanent RuntimeError (old while loop looped forever here!)
+        calls = {"n": 0}
+
+        async def _one_then_error(_q):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"id": "ok1", "title": "OK 1", "artist": "A1", "url": "https://example.invalid/ok1"}
+            raise RuntimeError("transient_provider_error")
+
+        with patch("modules.recommendation.search_youtube", new=AsyncMock(side_effect=_one_then_error)):
+            res_err = await rec_sys.get_user_recommendations(1, history, num_recommendations=3, max_general_attempts=4)
+        self.assertEqual(len(res_err), 1)
+        self.assertEqual(res_err[0]["id"], "ok1")
+        self.assertEqual(calls["n"], 1 + 4)
+
+    async def test_t_p121_34_active_bot_play_and_recommendations_normal_operation(self):
+        from modules.music_player import MusicPlayer
+
+        gid = 92104
+        fake_vc = types.SimpleNamespace(
+            is_connected=lambda: True,
+            is_playing=lambda: False,
+            is_paused=lambda: False,
+            play=MagicMock(),
+            stop=MagicMock(),
+        )
+        fake_guild = types.SimpleNamespace(
+            id=gid,
+            get_member=lambda _u: types.SimpleNamespace(voice=types.SimpleNamespace(channel=types.SimpleNamespace(guild=None))),
+        )
+        fake_bot = types.SimpleNamespace(get_guild=lambda g: fake_guild if g == gid else None, guilds=[fake_guild])
+        mp = MusicPlayer(fake_bot)
+        mp.voice_clients[gid] = fake_vc
+
+        hit = {"id": "norm1", "title": "Normal Song", "artist": "Normal Artist", "url": "https://example.invalid/norm1"}
+        with patch("modules.music_player.search_youtube", new=AsyncMock(return_value=hit)), patch(
+            "modules.music_player.add_song_to_history", new=AsyncMock()
+        ), patch.object(mp, "_launch_play_next", return_value=None) as mock_launch:
+            play_reply = await mp.play_song("normal song", 1, guild_id=gid, source="written")
+        self.assertIn("Reproduciendo", play_reply)
+        self.assertEqual(mock_launch.call_count, 1)
+        self.assertEqual(len(mp.queues[gid]), 1)
+
+        # Normal recommendations return unique non-listened items
+        sample_history = [
+            {"song_id": "h1", "title": "T1", "artist": "A1"},
+            {"song_id": "h2", "title": "T2", "artist": "A2"},
+            {"song_id": "h3", "title": "T3", "artist": "A3"},
+        ]
+        seq = iter([
+            {"id": "rec1", "title": "Rec 1", "artist": "A1", "url": "https://example.invalid/r1"},
+            {"id": "rec1", "title": "Rec 1 Dup", "artist": "A1", "url": "https://example.invalid/r1"},
+            {"id": "rec2", "title": "Rec 2", "artist": "A2", "url": "https://example.invalid/r2"},
+            {"id": "rec3", "title": "Rec 3", "artist": "A3", "url": "https://example.invalid/r3"},
+        ])
+
+        async def _rec_search(_q):
+            return next(seq)
+
+        with patch("modules.music_player.get_user_history", new=AsyncMock(return_value=sample_history)), patch(
+            "modules.recommendation.search_youtube", new=AsyncMock(side_effect=_rec_search)
+        ):
+            rec_reply = await mp.get_recommendations(1, num_recommendations=3)
+
+        self.assertIn("Rec 1", rec_reply)
+        self.assertIn("Rec 2", rec_reply)
+        self.assertIn("Rec 3", rec_reply)
+        self.assertNotIn("Dup", rec_reply)
+
 
 if __name__ == "__main__":
     unittest.main()
