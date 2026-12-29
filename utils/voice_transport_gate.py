@@ -773,6 +773,10 @@ class ConsentTransportGate:
         self._allowed_users: set[int] = set()
         self._user_consent_gen: dict[int, int] = {}
         self._user_control_gen: dict[int, int] = {}
+        self._control_gen_seq: int = 0
+        self._pruned_control_gen_watermark: int = 0
+        self._pending_auth_users: dict[int, int] = {}
+        self._user_active_auth_cgen: dict[int, int] = {}
         self._user_text_channel: dict[int, int] = {}
         self._user_active_auth_req_id: dict[int, int] = {}
         self._min_ext_seq_by_user_ssrc: dict[tuple[int, int], int] = {}
@@ -806,6 +810,25 @@ class ConsentTransportGate:
         with self._lock:
             self._ssrc_to_id = ssrc_to_id
 
+    def get_transport_id(self) -> int:
+        """Devuelve la época de transporte vigente (_transport_id) (P0.17-I)."""
+        with self._lock:
+            return self._transport_id
+
+    def _bump_user_control_gen_locked(self, user_id: int) -> int:
+        """Asigna una generación de control monotónica global (sin ABA tras poda, P0.17-H)."""
+        self._control_gen_seq += 1
+        seq = self._control_gen_seq
+        self._user_control_gen[user_id] = seq
+        return seq
+
+    def _ensure_user_control_gen_locked(self, user_id: int) -> int:
+        """Obtiene o inicializa la generación de control de user_id (> watermark de poda, nunca 0)."""
+        cur = self._user_control_gen.get(user_id)
+        if cur is None:
+            return self._bump_user_control_gen_locked(user_id)
+        return cur
+
     def is_user_authorized_on_current_transport(self, user_id: int) -> bool:
         """Indica si user_id sigue autorizado en el transporte vigente (P1.25)."""
         with self._lock:
@@ -836,8 +859,9 @@ class ConsentTransportGate:
             self._allowed_users.clear()
             self._user_text_channel.clear()
             self._user_active_auth_req_id.clear()
+            self._user_active_auth_cgen.clear()
             for uid in prev_users:
-                self._user_control_gen[uid] = self._user_control_gen.get(uid, 0) + 1
+                self._bump_user_control_gen_locked(uid)
                 self._user_consent_gen[uid] = self._user_consent_gen.get(uid, 0) + 1
         self._reader.fail_all_pending(BarrierState.REVOKED, error_type="session_replaced")
 
@@ -851,8 +875,9 @@ class ConsentTransportGate:
             self._allowed_users.clear()
             self._user_text_channel.clear()
             self._user_active_auth_req_id.clear()
+            self._user_active_auth_cgen.clear()
             for uid in prev_users:
-                self._user_control_gen[uid] = self._user_control_gen.get(uid, 0) + 1
+                self._bump_user_control_gen_locked(uid)
                 self._user_consent_gen[uid] = self._user_consent_gen.get(uid, 0) + 1
                 for ssrc in self._snapshot_user_ssrcs_locked(uid):
                     tracker = self._trackers.get(ssrc)
@@ -870,9 +895,14 @@ class ConsentTransportGate:
             self._transport_id += 1
             new_tid = self._transport_id
             self._capture_active = False
+            prev_users = list(self._allowed_users)
             self._allowed_users.clear()
             self._user_text_channel.clear()
             self._user_active_auth_req_id.clear()
+            self._user_active_auth_cgen.clear()
+            for uid in prev_users:
+                self._bump_user_control_gen_locked(uid)
+                self._user_consent_gen[uid] = self._user_consent_gen.get(uid, 0) + 1
             self._trackers.clear()
             self._ssrc_last_seen_seq.clear()
             self._min_ext_seq_by_user_ssrc.clear()
@@ -888,57 +918,113 @@ class ConsentTransportGate:
         self._ssrc_seen_counter += 1
         self._ssrc_last_seen_seq[ssrc] = self._ssrc_seen_counter
 
-    def _active_ssrcs_locked(self) -> set[int]:
-        return {
-            ssrc
-            for ssrc, uid in self._ssrc_to_id.items()
-            if uid in self._allowed_users
-        }
+    def _all_tracked_ssrcs_locked(self) -> set[int]:
+        return (
+            set(self._trackers.keys())
+            | set(self._ssrc_last_seen_seq.keys())
+            | set(self._last_mapped_user_by_ssrc.keys())
+            | set(self._dirty_decoder_ssrcs.keys())
+            | {s for (_u, s) in self._min_ext_seq_by_user_ssrc.keys()}
+        )
 
-    def _evict_ssrc_locked(self, ssrc: int) -> None:
+    def _active_ssrcs_locked(self) -> set[int]:
+        """Protege a lo sumo el SSRC más reciente por cada usuario autorizado vigente (P1.24)."""
+        latest_by_user: dict[int, tuple[int, int]] = {}
+        for ssrc, uid in self._ssrc_to_id.items():
+            if uid not in self._allowed_users:
+                continue
+            seen_seq = self._ssrc_last_seen_seq.get(ssrc, 0)
+            prev = latest_by_user.get(uid)
+            if prev is None or seen_seq >= prev[0]:
+                latest_by_user[uid] = (seen_seq, ssrc)
+        return {ssrc for (_seq, ssrc) in latest_by_user.values()}
+
+    def _evict_ssrc_locked(self, ssrc: int, *, pop_ssrc_map: bool = False) -> None:
         self._trackers.pop(ssrc, None)
         self._ssrc_last_seen_seq.pop(ssrc, None)
         self._last_mapped_user_by_ssrc.pop(ssrc, None)
         self._dirty_decoder_ssrcs.pop(ssrc, None)
         for key in [k for k in self._min_ext_seq_by_user_ssrc.keys() if k[1] == ssrc]:
             self._min_ext_seq_by_user_ssrc.pop(key, None)
+        if pop_ssrc_map:
+            self._ssrc_to_id.pop(ssrc, None)
         self.evicted_ssrcs += 1
 
+    def _retire_superseded_user_ssrcs_locked(self, user_id: int, current_ssrc: int) -> list[int]:
+        """Retira SSRCs previos obsoletos del mismo usuario para evitar churn sin cota (P1.24)."""
+        stale_ssrcs = [
+            s
+            for s, uid in list(self._ssrc_to_id.items())
+            if uid == user_id and s != current_ssrc
+        ]
+        stale_set = set(stale_ssrcs)
+        for s, uid in list(self._last_mapped_user_by_ssrc.items()):
+            if uid == user_id and s != current_ssrc and s not in stale_set:
+                stale_ssrcs.append(s)
+                stale_set.add(s)
+        for old_ssrc in stale_ssrcs:
+            if self._ssrc_to_id.get(old_ssrc) == user_id:
+                self._ssrc_to_id.pop(old_ssrc, None)
+            self._evict_ssrc_locked(old_ssrc)
+        return stale_ssrcs
+
+    def _flush_superseded_resets(self, stale_ssrcs: list[int]) -> None:
+        if not stale_ssrcs or self._router_getter is None:
+            return
+        with self._reset_lock:
+            router = self._router_getter()
+            if router is None:
+                return
+            lock = getattr(router, "_lock", None)
+            if lock is None:
+                return
+            for old_ssrc in stale_ssrcs:
+                try:
+                    with lock:
+                        _reset_decoder_under_router_lock(router, old_ssrc, None)
+                except Exception:
+                    logger.exception("Error reseteando decoder para ssrc obsoleto=%s", old_ssrc)
+
     def _can_track_ssrc_locked(self, ssrc: int, user_id: int | None) -> bool:
-        """Garantiza cota efectiva en todos los mapas auxiliares sin expulsar SSRCs autorizados (P1.24)."""
-        all_ssrcs = (
-            set(self._trackers.keys())
-            | set(self._ssrc_last_seen_seq.keys())
-            | set(self._last_mapped_user_by_ssrc.keys())
-            | set(self._dirty_decoder_ssrcs.keys())
-            | {s for (_u, s) in self._min_ext_seq_by_user_ssrc.keys()}
-        )
+        """Garantiza cota efectiva estricta <= max_tracked_ssrcs sin expulsar SSRCs autorizados vigentes (P1.24)."""
+        all_ssrcs = self._all_tracked_ssrcs_locked()
         if ssrc in all_ssrcs or len(all_ssrcs) < self._max_tracked_ssrcs:
             return True
-        if user_id is not None and user_id in self._allowed_users:
-            self._enforce_ssrc_cap_locked(reserve=1)
-            return True
         self._enforce_ssrc_cap_locked(reserve=1)
-        remaining = (
-            set(self._trackers.keys())
-            | set(self._ssrc_last_seen_seq.keys())
-            | set(self._last_mapped_user_by_ssrc.keys())
-            | set(self._dirty_decoder_ssrcs.keys())
-            | {s for (_u, s) in self._min_ext_seq_by_user_ssrc.keys()}
-        )
+        remaining = self._all_tracked_ssrcs_locked()
         if len(remaining) < self._max_tracked_ssrcs:
             return True
         self.dropped_ssrc_cap_saturated += 1
         return False
 
-    def _enforce_ssrc_cap_locked(self, *, reserve: int = 0) -> None:
-        all_ssrcs = (
-            set(self._trackers.keys())
-            | set(self._ssrc_last_seen_seq.keys())
-            | set(self._last_mapped_user_by_ssrc.keys())
-            | set(self._dirty_decoder_ssrcs.keys())
-            | {s for (_u, s) in self._min_ext_seq_by_user_ssrc.keys()}
+    def _enforce_user_cap_locked(self, *, exclude_uid: int | None = None) -> None:
+        """Poda acotada de usuarios inactivos preservando usuarios con auth en vuelo y watermark monotónico (P0.17-H)."""
+        tracked_users = set(self._user_control_gen.keys()) | set(self._user_consent_gen.keys())
+        if len(tracked_users) <= self._max_tracked_users:
+            return
+        inactive_users = sorted(
+            (
+                uid
+                for uid in tracked_users
+                if uid not in self._allowed_users
+                and uid not in self._user_active_auth_req_id
+                and uid not in self._pending_auth_users
+                and uid != exclude_uid
+            ),
+            key=lambda uid: self._user_control_gen.get(uid, 0),
         )
+        overflow_u = len(tracked_users) - self._max_tracked_users
+        for uid in inactive_users[:overflow_u]:
+            popped_cgen = self._user_control_gen.pop(uid, 0)
+            if popped_cgen > self._pruned_control_gen_watermark:
+                self._pruned_control_gen_watermark = popped_cgen
+            self._user_consent_gen.pop(uid, None)
+            self._user_text_channel.pop(uid, None)
+            self._user_active_auth_cgen.pop(uid, None)
+            self.evicted_users += 1
+
+    def _enforce_ssrc_cap_locked(self, *, reserve: int = 0) -> None:
+        all_ssrcs = self._all_tracked_ssrcs_locked()
         target_cap = max(0, self._max_tracked_ssrcs - max(0, reserve))
         if len(all_ssrcs) > target_cap:
             active_ssrcs = self._active_ssrcs_locked()
@@ -951,20 +1037,7 @@ class ConsentTransportGate:
             for _seen, ssrc in candidates[:overflow]:
                 self._evict_ssrc_locked(ssrc)
 
-        # Poda acotada de metadatos de usuarios inactivos.
-        tracked_users = set(self._user_control_gen.keys()) | set(self._user_consent_gen.keys())
-        if len(tracked_users) > self._max_tracked_users:
-            inactive_users = [
-                uid
-                for uid in tracked_users
-                if uid not in self._allowed_users and uid not in self._user_active_auth_req_id
-            ]
-            overflow_u = len(tracked_users) - self._max_tracked_users
-            for uid in inactive_users[:overflow_u]:
-                self._user_control_gen.pop(uid, None)
-                self._user_consent_gen.pop(uid, None)
-                self._user_text_channel.pop(uid, None)
-                self.evicted_users += 1
+        self._enforce_user_cap_locked()
 
     def _mark_dirty_locked(self, ssrc: int, expected_user_id: int | None) -> int:
         self._dirty_seq += 1
@@ -1018,10 +1091,14 @@ class ConsentTransportGate:
     def notify_ssrc_mapping(self, user_id: int, ssrc: int) -> None:
         """Llamado desde VoiceRecvClient._add_ssrc para mantener mapeo/reset consistentes."""
         dirty_to_flush: tuple[int | None, int] | None = None
+        stale_ssrcs: list[int] = []
         with self._lock:
-            self._ssrc_to_id[ssrc] = user_id
+            stale_ssrcs = self._retire_superseded_user_ssrcs_locked(user_id, ssrc)
             if not self._can_track_ssrc_locked(ssrc, user_id):
+                if self._ssrc_to_id.get(ssrc) == user_id:
+                    self._ssrc_to_id.pop(ssrc, None)
                 return
+            self._ssrc_to_id[ssrc] = user_id
             last_user = self._last_mapped_user_by_ssrc.get(ssrc)
             if last_user is not None and last_user != user_id:
                 self._last_mapped_user_by_ssrc[ssrc] = user_id
@@ -1035,6 +1112,8 @@ class ConsentTransportGate:
                 self._last_mapped_user_by_ssrc[ssrc] = user_id
             self._touch_ssrc_locked(ssrc)
             self._enforce_ssrc_cap_locked()
+        if stale_ssrcs:
+            self._flush_superseded_resets(stale_ssrcs)
         if dirty_to_flush is not None:
             self._flush_dirty_reset(ssrc, dirty_to_flush[0], dirty_to_flush[1])
 
@@ -1063,28 +1142,30 @@ class ConsentTransportGate:
                 and text_channel_id is not None
                 and prev_ch != text_channel_id
             )
+            cgen = self._ensure_user_control_gen_locked(user_id)
             if not is_new and not dest_changed:
                 return (
                     "noop",
-                    self._user_control_gen.get(user_id, 0),
+                    cgen,
                     self._transport_id,
                     self._session_token,
                 )
             kind = "authorize" if is_new else "change_dest"
             return (
                 kind,
-                self._user_control_gen.get(user_id, 0),
+                cgen,
                 self._transport_id,
                 self._session_token,
             )
 
     def _revoke_user_locked(self, user_id: int) -> list[tuple[int, int | None, int]]:
-        self._user_control_gen[user_id] = self._user_control_gen.get(user_id, 0) + 1
+        self._bump_user_control_gen_locked(user_id)
         self._allowed_users.discard(user_id)
         if not self._allowed_users:
             self._capture_active = False
         self._user_text_channel.pop(user_id, None)
         self._user_active_auth_req_id.pop(user_id, None)
+        self._user_active_auth_cgen.pop(user_id, None)
         self._user_consent_gen[user_id] = self._user_consent_gen.get(user_id, 0) + 1
         pending_resets: list[tuple[int, int | None, int]] = []
         for ssrc in self._snapshot_user_ssrcs_locked(user_id):
@@ -1094,6 +1175,7 @@ class ConsentTransportGate:
             )
             dseq = self._mark_dirty_locked(ssrc, None)
             pending_resets.append((ssrc, None, dseq))
+        self._enforce_user_cap_locked(exclude_uid=user_id)
         return pending_resets
 
     def make_authorize_apply_fn(
@@ -1113,16 +1195,20 @@ class ConsentTransportGate:
             with self._lock:
                 if req.is_timed_out():
                     return req.finish_from_committing(BarrierState.CANCELLED, error_type="timeout")
+                cur_cgen = self._user_control_gen.get(user_id)
                 if (
                     self._transport_id != expected_transport_id
                     or self._session_token != expected_session_token
-                    or self._user_control_gen.get(user_id, 0) != expected_control_gen
+                    or cur_cgen is None
+                    or cur_cgen != expected_control_gen
+                    or expected_control_gen <= 0
                 ):
                     return req.finish_from_committing(BarrierState.REVOKED, error_type="stale_generation")
 
-                # Validar, mutar y publicar COMMITTED atómicamente bajo gate._lock (P0.17-F).
-                self._user_control_gen[user_id] = expected_control_gen + 1
+                # Validar, mutar y publicar COMMITTED atómicamente bajo gate._lock (P0.17-F/H).
+                new_cgen = self._bump_user_control_gen_locked(user_id)
                 self._user_active_auth_req_id[user_id] = req.req_id
+                self._user_active_auth_cgen[user_id] = new_cgen
                 self._capture_active = True
                 self._allowed_users.add(user_id)
                 if text_channel_id is not None:
@@ -1150,7 +1236,7 @@ class ConsentTransportGate:
         return _apply
 
     def _compensate_timeout(self, req: BarrierRequest) -> BarrierState:
-        """Compensación fail-closed atómica vinculada a (req_id, control_gen, transport_id, session_token) (P0.17-F)."""
+        """Compensación fail-closed atómica vinculada a (req_id, control_gen, transport_id, session_token) (P0.17-F/H)."""
         user_id = req.user_id
         pending_resets: list[tuple[int, int | None, int]] = []
         return_state = BarrierState.CANCELLED
@@ -1162,19 +1248,23 @@ class ConsentTransportGate:
                 return_state = BarrierState.REVOKED
             if user_id is not None:
                 if cur_state is BarrierState.CANCELLED:
+                    cur_cgen = self._user_control_gen.get(user_id)
                     if (
                         self._transport_id == req.expected_transport_id
                         and self._session_token == req.expected_session_token
-                        and self._user_control_gen.get(user_id, 0) == req.expected_control_gen
+                        and cur_cgen is not None
+                        and cur_cgen == req.expected_control_gen
                     ):
-                        self._user_control_gen[user_id] = req.expected_control_gen + 1
+                        self._bump_user_control_gen_locked(user_id)
                 elif cur_state is BarrierState.COMMITTED:
                     # Solo revoca si ESTA solicitud exacta sigue siendo la autorización vigente.
+                    active_cgen = self._user_active_auth_cgen.get(user_id)
                     if (
                         self._transport_id == req.expected_transport_id
                         and self._session_token == req.expected_session_token
                         and self._user_active_auth_req_id.get(user_id) == req.req_id
-                        and self._user_control_gen.get(user_id, 0) == req.expected_control_gen + 1
+                        and active_cgen is not None
+                        and self._user_control_gen.get(user_id) == active_cgen
                     ):
                         pending_resets = self._revoke_user_locked(user_id)
                     return_state = BarrierState.CANCELLED
@@ -1187,6 +1277,18 @@ class ConsentTransportGate:
         for ssrc, exp_uid, dseq in resets:
             self._flush_dirty_reset(ssrc, exp_uid, dseq)
 
+    def _enter_pending_auth(self, user_id: int) -> None:
+        with self._lock:
+            self._pending_auth_users[user_id] = self._pending_auth_users.get(user_id, 0) + 1
+
+    def _leave_pending_auth(self, user_id: int) -> None:
+        with self._lock:
+            rem = self._pending_auth_users.get(user_id, 0) - 1
+            if rem <= 0:
+                self._pending_auth_users.pop(user_id, None)
+            else:
+                self._pending_auth_users[user_id] = rem
+
     def authorize_user(
         self,
         user_id: int,
@@ -1195,35 +1297,39 @@ class ConsentTransportGate:
         timeout: float = DEFAULT_BARRIER_TIMEOUT_S,
         inject_exc: bool = False,
     ) -> tuple[BarrierState, int, bool]:
-        kind, exp_cgen, exp_tid, exp_stok = self.prepare_authorize(user_id, text_channel_id)
-        if kind == "noop":
-            with self._lock:
-                return BarrierState.COMMITTED, self._user_consent_gen.get(user_id, 0), False
+        self._enter_pending_auth(user_id)
+        try:
+            kind, exp_cgen, exp_tid, exp_stok = self.prepare_authorize(user_id, text_channel_id)
+            if kind == "noop":
+                with self._lock:
+                    return BarrierState.COMMITTED, self._user_consent_gen.get(user_id, 0), False
 
-        resets_to_run: list[tuple[int, int | None, int]] = []
-        apply_fn = self.make_authorize_apply_fn(
-            user_id,
-            text_channel_id,
-            exp_cgen,
-            exp_tid,
-            exp_stok,
-            resets_out=resets_to_run,
-            inject_exc=inject_exc,
-        )
-        self.fences_submitted += 1
-        state, _req = self._reader.submit_barrier(
-            kind=kind,
-            user_id=user_id,
-            expected_control_gen=exp_cgen,
-            expected_transport_id=exp_tid,
-            expected_session_token=exp_stok,
-            apply_fn=apply_fn,
-            timeout=timeout,
-            on_timeout_compensate=self._compensate_timeout,
-        )
-        self._flush_resets(resets_to_run)
-        with self._lock:
-            return state, self._user_consent_gen.get(user_id, 0), True
+            resets_to_run: list[tuple[int, int | None, int]] = []
+            apply_fn = self.make_authorize_apply_fn(
+                user_id,
+                text_channel_id,
+                exp_cgen,
+                exp_tid,
+                exp_stok,
+                resets_out=resets_to_run,
+                inject_exc=inject_exc,
+            )
+            self.fences_submitted += 1
+            state, _req = self._reader.submit_barrier(
+                kind=kind,
+                user_id=user_id,
+                expected_control_gen=exp_cgen,
+                expected_transport_id=exp_tid,
+                expected_session_token=exp_stok,
+                apply_fn=apply_fn,
+                timeout=timeout,
+                on_timeout_compensate=self._compensate_timeout,
+            )
+            self._flush_resets(resets_to_run)
+            with self._lock:
+                return state, self._user_consent_gen.get(user_id, 0), True
+        finally:
+            self._leave_pending_auth(user_id)
 
     async def authorize_user_async(
         self,
@@ -1233,35 +1339,39 @@ class ConsentTransportGate:
         timeout: float = DEFAULT_BARRIER_TIMEOUT_S,
         inject_exc: bool = False,
     ) -> tuple[BarrierState, int, bool]:
-        kind, exp_cgen, exp_tid, exp_stok = self.prepare_authorize(user_id, text_channel_id)
-        if kind == "noop":
-            with self._lock:
-                return BarrierState.COMMITTED, self._user_consent_gen.get(user_id, 0), False
+        self._enter_pending_auth(user_id)
+        try:
+            kind, exp_cgen, exp_tid, exp_stok = self.prepare_authorize(user_id, text_channel_id)
+            if kind == "noop":
+                with self._lock:
+                    return BarrierState.COMMITTED, self._user_consent_gen.get(user_id, 0), False
 
-        resets_to_run: list[tuple[int, int | None, int]] = []
-        apply_fn = self.make_authorize_apply_fn(
-            user_id,
-            text_channel_id,
-            exp_cgen,
-            exp_tid,
-            exp_stok,
-            resets_out=resets_to_run,
-            inject_exc=inject_exc,
-        )
-        self.fences_submitted += 1
-        state, _req = await self._reader.submit_barrier_async(
-            kind=kind,
-            user_id=user_id,
-            expected_control_gen=exp_cgen,
-            expected_transport_id=exp_tid,
-            expected_session_token=exp_stok,
-            apply_fn=apply_fn,
-            timeout=timeout,
-            on_timeout_compensate=self._compensate_timeout,
-        )
-        self._flush_resets(resets_to_run)
-        with self._lock:
-            return state, self._user_consent_gen.get(user_id, 0), True
+            resets_to_run: list[tuple[int, int | None, int]] = []
+            apply_fn = self.make_authorize_apply_fn(
+                user_id,
+                text_channel_id,
+                exp_cgen,
+                exp_tid,
+                exp_stok,
+                resets_out=resets_to_run,
+                inject_exc=inject_exc,
+            )
+            self.fences_submitted += 1
+            state, _req = await self._reader.submit_barrier_async(
+                kind=kind,
+                user_id=user_id,
+                expected_control_gen=exp_cgen,
+                expected_transport_id=exp_tid,
+                expected_session_token=exp_stok,
+                apply_fn=apply_fn,
+                timeout=timeout,
+                on_timeout_compensate=self._compensate_timeout,
+            )
+            self._flush_resets(resets_to_run)
+            with self._lock:
+                return state, self._user_consent_gen.get(user_id, 0), True
+        finally:
+            self._leave_pending_auth(user_id)
 
     def revoke_user_sync(self, user_id: int) -> tuple[int, int, int]:
         """Revocación síncrona inmediata e independiente de Discord (preserva P0.6)."""
@@ -1538,20 +1648,91 @@ def build_sewy_voice_recv_client_cls(base_cls: type[Any]) -> type[Any]:
             return SewyVoiceConnectionState(self, hook=hook_to_use)
 
         def _add_ssrc(self, user_id: int, ssrc: int) -> None:
-            super()._add_ssrc(user_id, ssrc)
+            ssrc_to_id = getattr(self, "_ssrc_to_id", None)
+            id_to_ssrc = getattr(self, "_id_to_ssrc", None)
+            reader = getattr(self, "_reader", None)
+            has_reader = (
+                reader is not None
+                and reader is not vs.MISSING
+                and bool(reader)
+                and hasattr(reader, "speaking_timer")
+            )
             conn = getattr(self, "_connection", None)
             gate = getattr(conn, "_transport_gate", None)
+
+            # Si el SSRC pertenecía a otro usuario, desligar su _id_to_ssrc obsoleto
+            # para que un CLIENT_DISCONNECT tardío del anterior no afecte al nuevo (P1.26).
+            if isinstance(ssrc_to_id, dict) and isinstance(id_to_ssrc, dict):
+                prev_uid = ssrc_to_id.get(ssrc)
+                if prev_uid is not None and prev_uid != user_id and id_to_ssrc.get(prev_uid) == ssrc:
+                    id_to_ssrc.pop(prev_uid, None)
+
+            # Retirar SSRCs obsoletos previos del mismo usuario (P1.26 / P1.24).
+            stale_ssrcs: list[int] = []
+            if isinstance(id_to_ssrc, dict):
+                old_primary = id_to_ssrc.get(user_id)
+                if old_primary is not None and old_primary != ssrc:
+                    if not isinstance(ssrc_to_id, dict) or ssrc_to_id.get(old_primary, user_id) == user_id:
+                        stale_ssrcs.append(old_primary)
+            if isinstance(ssrc_to_id, dict):
+                for s, uid in list(ssrc_to_id.items()):
+                    if uid == user_id and s != ssrc and s not in stale_ssrcs:
+                        stale_ssrcs.append(s)
+
+            for stale_s in stale_ssrcs:
+                if isinstance(ssrc_to_id, dict) and ssrc_to_id.get(stale_s) == user_id:
+                    ssrc_to_id.pop(stale_s, None)
+                if has_reader:
+                    try:
+                        reader.speaking_timer.drop_ssrc(stale_s)
+                    except Exception:
+                        pass
+                if gate is not None:
+                    gate.notify_ssrc_removed(stale_s)
+
+            super()._add_ssrc(user_id, ssrc)
             if gate is not None:
                 gate.notify_ssrc_mapping(user_id, ssrc)
 
         def _remove_ssrc(self, *, user_id: int) -> None:
-            ssrc = getattr(self, "_id_to_ssrc", {}).get(user_id)
-            super()._remove_ssrc(user_id=user_id)
-            if ssrc is not None:
-                conn = getattr(self, "_connection", None)
-                gate = getattr(conn, "_transport_gate", None)
+            ssrc_to_id = getattr(self, "_ssrc_to_id", None)
+            id_to_ssrc = getattr(self, "_id_to_ssrc", None)
+            reader = getattr(self, "_reader", None)
+            has_reader = (
+                reader is not None
+                and reader is not vs.MISSING
+                and bool(reader)
+                and hasattr(reader, "speaking_timer")
+            )
+            conn = getattr(self, "_connection", None)
+            gate = getattr(conn, "_transport_gate", None)
+
+            removed_ssrcs: list[int] = []
+            primary = id_to_ssrc.get(user_id) if isinstance(id_to_ssrc, dict) else None
+            if primary is not None:
+                if not isinstance(ssrc_to_id, dict) or ssrc_to_id.get(primary, user_id) == user_id:
+                    removed_ssrcs.append(primary)
+            if isinstance(ssrc_to_id, dict):
+                for s, uid in list(ssrc_to_id.items()):
+                    if uid == user_id and s not in removed_ssrcs:
+                        removed_ssrcs.append(s)
+
+            if has_reader and (primary is None or primary in removed_ssrcs):
+                super()._remove_ssrc(user_id=user_id)
+
+            # Limpieza simétrica garantizada sin AudioReader y ante entradas residuales (P1.26).
+            if isinstance(id_to_ssrc, dict):
+                id_to_ssrc.pop(user_id, None)
+            for s in removed_ssrcs:
+                if isinstance(ssrc_to_id, dict) and ssrc_to_id.get(s) == user_id:
+                    ssrc_to_id.pop(s, None)
+                if has_reader and s != primary:
+                    try:
+                        reader.speaking_timer.drop_ssrc(s)
+                    except Exception:
+                        pass
                 if gate is not None:
-                    gate.notify_ssrc_removed(ssrc)
+                    gate.notify_ssrc_removed(s)
 
     SewyVoiceRecvClient.__name__ = "SewyVoiceRecvClient"
     SewyVoiceRecvClient.__qualname__ = "SewyVoiceRecvClient"
