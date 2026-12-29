@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import contextlib
 from dataclasses import dataclass, field
 import errno
 from enum import Enum
@@ -23,7 +24,7 @@ import struct
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import discord.voice_state as vs
 
@@ -435,20 +436,49 @@ class BarrierSocketReader(vs.SocketReader):
             except (BlockingIOError, OSError):
                 break
 
+    def _steal_barriers_locked(
+        self, *, max_reader_gen: int | None = None
+    ) -> list[BarrierRequest]:
+        """Extrae barreras afectadas bajo _barrier_lock (selectivas si max_reader_gen no es None)."""
+        if max_reader_gen is None:
+            pending = list(self._pending_barriers)
+            self._pending_barriers.clear()
+            inflight = list(self._inflight_barriers)
+            return pending + inflight
+        kept: deque[BarrierRequest] = deque()
+        stolen_pending: list[BarrierRequest] = []
+        for req in self._pending_barriers:
+            if req.expected_reader_gen <= max_reader_gen:
+                stolen_pending.append(req)
+            else:
+                kept.append(req)
+        self._pending_barriers = kept
+        stolen_inflight = [
+            req for req in self._inflight_barriers if req.expected_reader_gen <= max_reader_gen
+        ]
+        return stolen_pending + stolen_inflight
+
+    def _resolve_stolen_pending(
+        self,
+        reqs: Sequence[BarrierRequest],
+        reason: BarrierState,
+        error_type: str | None = None,
+    ) -> int:
+        """Resuelve barreras robadas fuera de todos los locks del lector."""
+        count = 0
+        for req in reqs:
+            if req.try_resolve_from_pending(reason, error_type=error_type):
+                count += 1
+        return count
+
     def fail_all_pending(
         self,
         reason: BarrierState = BarrierState.FAILED,
         error_type: str | None = None,
     ) -> int:
         with self._barrier_lock:
-            pending = list(self._pending_barriers)
-            self._pending_barriers.clear()
-            inflight = list(self._inflight_barriers)
-        count = 0
-        for req in pending + inflight:
-            if req.try_resolve_from_pending(reason, error_type=error_type):
-                count += 1
-        return count
+            stolen = self._steal_barriers_locked(max_reader_gen=None)
+        return self._resolve_stolen_pending(stolen, reason, error_type=error_type)
 
     def register(self, callback: Any) -> None:
         wake = False
@@ -465,6 +495,7 @@ class BarrierSocketReader(vs.SocketReader):
 
     def unregister(self, callback: Any) -> None:
         became_idle = False
+        stolen: list[BarrierRequest] = []
         with self._lifecycle_lock:
             try:
                 self._callbacks.remove(callback)
@@ -476,12 +507,15 @@ class BarrierSocketReader(vs.SocketReader):
                 and not self._reader_exited
                 and self._running.is_set()
             ):
+                invalidated_gen = self._reader_gen
                 self._idle_paused = True
                 self._running.clear()
                 self._reader_gen += 1
+                with self._barrier_lock:
+                    stolen = self._steal_barriers_locked(max_reader_gen=invalidated_gen)
                 became_idle = True
         if became_idle:
-            self.fail_all_pending(BarrierState.FAILED, error_type="reader_paused")
+            self._resolve_stolen_pending(stolen, BarrierState.FAILED, error_type="reader_paused")
             self._signal_wakeup()
 
     def resume(self, *, force: bool = False) -> None:
@@ -503,11 +537,17 @@ class BarrierSocketReader(vs.SocketReader):
     def pause(self) -> None:
         with self._lifecycle_lock:
             if not self._stop_requested and not self._reader_exited:
+                invalidated_gen = self._reader_gen
                 self._explicitly_paused = True
                 self._idle_paused = False
                 self._running.clear()
                 self._reader_gen += 1
-        self.fail_all_pending(BarrierState.FAILED, error_type="reader_paused")
+                with self._barrier_lock:
+                    stolen = self._steal_barriers_locked(max_reader_gen=invalidated_gen)
+            else:
+                with self._barrier_lock:
+                    stolen = self._steal_barriers_locked(max_reader_gen=None)
+        self._resolve_stolen_pending(stolen, BarrierState.FAILED, error_type="reader_paused")
         self._signal_wakeup()
 
     def stop(self) -> None:
@@ -521,8 +561,24 @@ class BarrierSocketReader(vs.SocketReader):
                 self._running.clear()
             else:
                 self._running.set()
-        self.fail_all_pending(BarrierState.FAILED, error_type="reader_stopped")
+            with self._barrier_lock:
+                stolen = self._steal_barriers_locked(max_reader_gen=None)
+        self._resolve_stolen_pending(stolen, BarrierState.FAILED, error_type="reader_stopped")
         self._signal_wakeup()
+
+    @contextlib.contextmanager
+    def acquire_for_commit(self, expected_reader_gen: int):
+        """Sección crítica O(1) bajo _lifecycle_lock que unifica validación y mutación en memoria.
+
+        Punto formal irreversible de confirmación frente a pause()/stop()/unregister():
+        nunca ejecutar callbacks, notificaciones (done_event/Future), E/S, join() ni
+        adquirir locks superiores dentro del bloque `with`.
+        """
+        self._lifecycle_lock.acquire()
+        try:
+            yield self._check_barrier_gen_locked(expected_reader_gen)
+        finally:
+            self._lifecycle_lock.release()
 
     def _check_barrier_gen_locked(self, expected_reader_gen: int) -> tuple[bool, str | None]:
         if self._stop_requested or self._reader_exited or self._end.is_set():
@@ -857,7 +913,9 @@ class BarrierSocketReader(vs.SocketReader):
                 self._callbacks.clear()
                 self._wake_closed = True
                 wake_socks = (self._wake_r, self._wake_w)
-            self.fail_all_pending(BarrierState.FAILED, error_type="reader_exited")
+                with self._barrier_lock:
+                    stolen = self._steal_barriers_locked(max_reader_gen=None)
+            self._resolve_stolen_pending(stolen, BarrierState.FAILED, error_type="reader_exited")
             for s in wake_socks:
                 try:
                     s.close()
@@ -1440,40 +1498,50 @@ class ConsentTransportGate:
                 ):
                     return req.finish_from_committing(BarrierState.REVOKED, error_type="stale_generation")
 
-                # Revalidación atómica de generación del lector bajo gate._lock
-                # (orden acíclico: gate._lock -> reader._lifecycle_lock, sin I/O ni callbacks).
-                ok_reader, reader_err = self._reader.is_barrier_generation_valid(
-                    req.expected_reader_gen
-                )
-                if not ok_reader:
-                    return req.finish_from_committing(BarrierState.FAILED, error_type=reader_err)
-
-                # Validar, mutar y publicar COMMITTED atómicamente bajo gate._lock (P0.17-F/H).
-                new_cgen = self._bump_user_control_gen_locked(user_id)
-                self._user_active_auth_req_id[user_id] = req.req_id
-                self._user_active_auth_cgen[user_id] = new_cgen
-                self._capture_active = True
-                self._allowed_users.add(user_id)
-                if text_channel_id is not None:
-                    self._user_text_channel[user_id] = text_channel_id
-                self._user_consent_gen[user_id] = self._user_consent_gen.get(user_id, 0) + 1
-
-                for ssrc in self._snapshot_user_ssrcs_locked(user_id):
-                    last_user = self._last_mapped_user_by_ssrc.get(ssrc)
-                    if last_user is not None and last_user != user_id:
-                        self._last_mapped_user_by_ssrc[ssrc] = user_id
-                        self._trackers.pop(ssrc, None)
-                        self._min_ext_seq_by_user_ssrc.pop((last_user, ssrc), None)
-                        self._min_ext_seq_by_user_ssrc[(user_id, ssrc)] = -1
-                        self.ssrc_reassignments += 1
+                # Sección crítica atómica: validación de generación del lector y mutación O(1)
+                # en memoria excluyen mutuamente pause()/stop()/unregister() (orden acíclico:
+                # gate._lock -> reader._lifecycle_lock). La notificación de barrera (req._state_lock,
+                # done_event/Future) ocurre SIEMPRE tras liberar reader._lifecycle_lock.
+                committed = False
+                reader_err: str | None = None
+                with self._reader.acquire_for_commit(req.expected_reader_gen) as (
+                    ok_reader,
+                    err_reader,
+                ):
+                    if not ok_reader:
+                        reader_err = err_reader
                     else:
-                        tracker = self._trackers.get(ssrc)
-                        self._min_ext_seq_by_user_ssrc[(user_id, ssrc)] = (
-                            tracker.current_ext_seq if tracker is not None else -1
+                        new_cgen = self._bump_user_control_gen_locked(user_id)
+                        self._user_active_auth_req_id[user_id] = req.req_id
+                        self._user_active_auth_cgen[user_id] = new_cgen
+                        self._capture_active = True
+                        self._allowed_users.add(user_id)
+                        if text_channel_id is not None:
+                            self._user_text_channel[user_id] = text_channel_id
+                        self._user_consent_gen[user_id] = (
+                            self._user_consent_gen.get(user_id, 0) + 1
                         )
-                    dseq = self._mark_dirty_locked(ssrc, user_id)
-                    if resets_out is not None:
-                        resets_out.append((ssrc, user_id, dseq))
+
+                        for ssrc in self._snapshot_user_ssrcs_locked(user_id):
+                            last_user = self._last_mapped_user_by_ssrc.get(ssrc)
+                            if last_user is not None and last_user != user_id:
+                                self._last_mapped_user_by_ssrc[ssrc] = user_id
+                                self._trackers.pop(ssrc, None)
+                                self._min_ext_seq_by_user_ssrc.pop((last_user, ssrc), None)
+                                self._min_ext_seq_by_user_ssrc[(user_id, ssrc)] = -1
+                                self.ssrc_reassignments += 1
+                            else:
+                                tracker = self._trackers.get(ssrc)
+                                self._min_ext_seq_by_user_ssrc[(user_id, ssrc)] = (
+                                    tracker.current_ext_seq if tracker is not None else -1
+                                )
+                            dseq = self._mark_dirty_locked(ssrc, user_id)
+                            if resets_out is not None:
+                                resets_out.append((ssrc, user_id, dseq))
+                        committed = True
+
+                if not committed:
+                    return req.finish_from_committing(BarrierState.FAILED, error_type=reader_err)
                 return req.finish_from_committing(BarrierState.COMMITTED)
 
         return _apply
