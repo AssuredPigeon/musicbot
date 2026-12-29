@@ -2866,10 +2866,9 @@ class TestP017TransportIsolation(unittest.TestCase):
             sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
             req_holder = []
             try:
-                orig_enq = reader.enqueue_barrier
-                reader.enqueue_barrier = lambda *a, **kw: (
-                    req_holder.append(r := orig_enq(*a, **kw)) or r
-                )
+                req_holder = []
+                # Capturar `req` en el propio hilo del lector (antes de _apply) para evitar carrera con append() del hilo principal.
+                reader._before_apply_hook = lambda r: req_holder.append(r)
                 orig_bump = gate._bump_user_control_gen_locked
                 expected_gen = reader._reader_gen
                 t_started = threading.Event()
