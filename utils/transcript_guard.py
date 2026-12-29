@@ -21,7 +21,7 @@ import unicodedata
 import zlib
 from dataclasses import dataclass
 from typing import Any, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 # ── Umbrales públicos confirmados (P1.22) ──────────────────────
 
@@ -98,7 +98,7 @@ _CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _URL_DISALLOWED_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f<>\"'`«»{}\\|]")
 _ANY_SCHEME_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://")
 _MALFORMED_SCHEME_RE = re.compile(
-    r"(?:^|[\s<(\[\{\"'\x60«,:;])"
+    r"(?:^|[\s<(\[\{\"'\x60«,:;*_~|])"
     r"(?:"
     r"(?:https?|ftp|ftps|ws|wss|file)\s*:(?:/|\\|[^\s]*\.[a-zA-Z]{2,}|//)"
     r"|(?:javascript|mailto):\S"
@@ -107,28 +107,34 @@ _MALFORMED_SCHEME_RE = re.compile(
     re.IGNORECASE,
 )
 _PROTOCOL_RELATIVE_RE = re.compile(
-    r"(?:^|[\s<(\[\{\"'\x60«])//(?:[^\s/@]+@)?"
+    r"(?:^|[\s<(\[\{\"'\x60«*_~|=&#?])//(?:[^\s/@]+@)?"
     r"(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+|localhost|\[\S+\])"
-    r"(?::\d+)?(?:[/\?#][^\s<>)\]\}\"'\x60»]*)?(?=$|[\s>)\]\}\"'\x60»])"
+    r"(?::\d+)?(?:[/\?#][^\s<>)\]\}\"'\x60»*|]*)?(?=$|[\s>)\]\}\"'\x60»*_~|])"
 )
 _MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*([^)\s]+)\s*\)")
 _BARE_WWW_RE = re.compile(
-    r"(?:^|[\s<(\[\{\"'\x60«])www\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"
-    r"(?::\d+)?(?:/[^\s<>)\]\}\"'\x60»]*)?(?=$|[\s>)\]\}\"'\x60»])",
+    r"(?:^|[\s<(\[\{\"'\x60«*_~|])www\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"
+    r"(?::\d+)?(?:/[^\s<>)\]\}\"'\x60»*|]*)?(?=$|[\s>)\]\}\"'\x60»*_~|])",
     re.IGNORECASE,
 )
 _BARE_PROVIDER_URL_RE = re.compile(
-    r"(?:^|[\s<(\[\{\"'\x60«])"
-    r"(?:(?:www\.|m\.|music\.)?youtube\.com|youtu\.be|open\.spotify\.com|(?:m\.)?soundcloud\.com)/\S+",
+    r"(?:^|[\s<(\[\{\"'\x60«*_~|])"
+    r"(?:(?:www\.|m\.|music\.)?youtube\.com|youtu\.be|open\.spotify\.com|(?:m\.)?soundcloud\.com)"
+    r"/[^\s<>)\]\}\"'\x60»*|]+",
     re.IGNORECASE,
 )
 _BARE_CREDS_URL_RE = re.compile(
-    r"(?:^|[\s<(\[\{\"'\x60«])(?!(?:mailto|javascript|data):)"
-    r"[^\s@/:]+:[^\s@/:]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"
-    r"(?::\d+)?(?:/\S*)?",
+    r"(?:^|[\s<(\[\{\"'\x60«*_~|=&#?/])(?!(?:mailto|javascript|data):)"
+    r"[^\s@/:=;&#?]+:[^\s@/:=;&#?]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"
+    r"(?::\d+)?(?:/[^\s<>)\]\}\"'\x60»*|]*)?",
     re.IGNORECASE,
 )
 _OUTER_WRAPPERS: tuple[tuple[str, str], ...] = (
+    ("||", "||"),
+    ("***", "***"),
+    ("**", "**"),
+    ("__", "__"),
+    ("~~", "~~"),
     ("<", ">"),
     ("(", ")"),
     ("[", "]"),
@@ -136,9 +142,11 @@ _OUTER_WRAPPERS: tuple[tuple[str, str], ...] = (
     ("'", "'"),
     ("`", "`"),
     ("«", "»"),
+    ("*", "*"),
+    ("_", "_"),
 )
 _UNSUPPORTED_INLINE_SCHEME_RE = re.compile(
-    r"(?:^|[\s<(\[\{\"'\x60«,:;])(?:javascript|mailto|data):",
+    r"(?:^|[\s<(\[\{\"'\x60«,:;*_~|])(?:javascript|mailto|data):",
     re.IGNORECASE,
 )
 _CHAR_RUN_RE = re.compile(r"(.)\1{11,}", re.UNICODE)
@@ -276,6 +284,20 @@ def has_char_or_short_loop(text: str) -> bool:
     return bool(_CHAR_RUN_RE.search(text) or _REPEAT_SHORT_SUBSTR_RE.search(text))
 
 
+def _unquote_twice(value: str) -> list[str]:
+    """Devuelve variantes raw, decodificada 1x y decodificada 2x sin duplicados."""
+    out: list[str] = []
+    cur = value
+    for _ in range(3):
+        if cur and cur not in out:
+            out.append(cur)
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return out
+
+
 def validate_music_url(text: str, *, max_len: int = MAX_MUSIC_URL_CHARS) -> tuple[bool, str]:
     """Valida estructuralmente una URL musical usando urlsplit() sin regex permisivas."""
     raw = text.strip()
@@ -313,6 +335,30 @@ def validate_music_url(text: str, *, max_len: int = MAX_MUSIC_URL_CHARS) -> tupl
     path = parts.path or ""
     if not path or path == "/":
         return False, "url_missing_resource"
+
+    # Inspeccionar path, query, valores de query y fragment (incl. percent-encoding 1x/2x)
+    # para impedir URLs anidadas o credenciales incrustadas dentro de una URL musical válida.
+    nested_seeds: list[str] = [path]
+    if parts.query:
+        nested_seeds.append(parts.query)
+        for _k, v in parse_qsl(parts.query, keep_blank_values=True):
+            if v:
+                nested_seeds.append(v)
+    if parts.fragment:
+        nested_seeds.append(parts.fragment)
+
+    nested_candidates: list[str] = []
+    for seed in nested_seeds:
+        for variant in _unquote_twice(seed):
+            if variant not in nested_candidates:
+                nested_candidates.append(variant)
+
+    for seg in nested_candidates:
+        if _candidate_has_credentials(seg):
+            return False, "url_credentials_disallowed"
+    for seg in nested_candidates:
+        if _ANY_SCHEME_URL_RE.search(seg) or _PROTOCOL_RELATIVE_RE.search(seg):
+            return False, "url_embedded_disallowed"
 
     return True, "ok_url"
 
@@ -384,15 +430,30 @@ def _has_unbalanced_trailing_delim(raw: str) -> bool:
 
 
 def _extract_single_wrapped_url(raw: str) -> str | None:
-    md_match = _MARKDOWN_LINK_RE.fullmatch(raw)
-    if md_match is not None:
-        return md_match.group(1).strip()
-    for left, right in _OUTER_WRAPPERS:
-        if len(raw) >= 2 and raw.startswith(left) and raw.endswith(right):
-            inner = raw[len(left) : len(raw) - len(right)].strip()
-            if inner and not _CONTROL_OR_SPACE_RE.search(inner):
-                return inner
-    return None
+    cur = raw.strip()
+    unwrapped = False
+    for _ in range(6):
+        md_match = _MARKDOWN_LINK_RE.fullmatch(cur)
+        if md_match is not None:
+            candidate = md_match.group(1).strip()
+            if not candidate or _CONTROL_OR_SPACE_RE.search(candidate):
+                break
+            cur = candidate
+            unwrapped = True
+            continue
+        matched_wrapper = False
+        for left, right in _OUTER_WRAPPERS:
+            min_len = len(left) + len(right) + 1
+            if len(cur) >= min_len and cur.startswith(left) and cur.endswith(right):
+                inner = cur[len(left) : len(cur) - len(right)].strip()
+                if inner and not _CONTROL_OR_SPACE_RE.search(inner):
+                    cur = inner
+                    unwrapped = True
+                    matched_wrapper = True
+                    break
+        if not matched_wrapper:
+            break
+    return cur if unwrapped else None
 
 
 def _candidate_has_credentials(text: str) -> bool:
