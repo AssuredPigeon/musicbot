@@ -34,6 +34,7 @@ from utils.voice_session_manager import (
     VoiceSessionManager,
     voice_session_manager,
 )
+from utils.voice_transport_gate import BarrierState, DEFAULT_BARRIER_TIMEOUT_S
 
 logger = logging.getLogger("musicbot.translator.manager")
 
@@ -238,7 +239,12 @@ class TranslatorSession:
                     "Sesión de traducción cancelada antes de activarse."
                 )
             if user_id is not None:
-                self.add_user(user_id, text_channel_id=text_channel_id)
+                authorized = await self.add_user_async(user_id, text_channel_id=text_channel_id)
+                if not authorized or not _is_req_valid():
+                    self.remove_user(user_id)
+                    raise SinkAcquisitionCancelledError(
+                        "No se pudo activar la autorización de transporte para traducción."
+                    )
             release_pending_translate_join(join_ticket)
             return
 
@@ -261,7 +267,14 @@ class TranslatorSession:
             # Re-check bajo lock: si otra solicitud concurrente ya activó el sink, reutilizarlo
             if self._can_reuse_active_sink(voice_channel):
                 if user_id is not None:
-                    self.add_user(user_id, text_channel_id=text_channel_id)
+                    authorized = await self.add_user_async(
+                        user_id, text_channel_id=text_channel_id
+                    )
+                    if not authorized or not _is_req_valid():
+                        self.remove_user(user_id)
+                        raise SinkAcquisitionCancelledError(
+                            "No se pudo activar la autorización de transporte para traducción."
+                        )
                 release_pending_translate_join(join_ticket)
                 return
 
@@ -325,7 +338,17 @@ class TranslatorSession:
             self._active_op_id = op_id
             self._listening_active = True
             if user_id is not None:
-                self.add_user(user_id, text_channel_id=text_channel_id)
+                authorized = await self.add_user_async(user_id, text_channel_id=text_channel_id)
+                if not authorized or not _is_req_valid():
+                    self.remove_user(user_id)
+                    if self._session_token == acquired_token:
+                        self._session_token = None
+                        self._listening_active = False
+                        self.sink = None
+                    self._vsm.release_sink(self.guild_id, acquired_token, candidate_vc)
+                    raise SinkAcquisitionCancelledError(
+                        "No se pudo activar la autorización de transporte para traducción."
+                    )
             release_pending_translate_join(join_ticket)
 
             if self._tts_task is None or self._tts_task.done():
@@ -558,6 +581,40 @@ class TranslatorSession:
 
         logger.info(f"[Guild {self.guild_id}] Sesion de traduccion detenida.")
 
+    async def add_user_async(
+        self,
+        user_id: int,
+        *,
+        text_channel_id: int | None = None,
+        timeout: float = DEFAULT_BARRIER_TIMEOUT_S,
+    ) -> bool:
+        """Autoriza o cambia destino de usuario con barrera P0.17 preservando idempotencia P0.13."""
+        is_new_authorization = user_id not in self._active_users
+        cur_gen = self._user_consent_gen.get(user_id, 0)
+        cur_ch = self._user_text_channels.get((user_id, cur_gen))
+        destination_changed = (
+            (not is_new_authorization)
+            and (text_channel_id is not None)
+            and (cur_ch != text_channel_id)
+        )
+        if not is_new_authorization and not destination_changed:
+            return True
+
+        vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
+        if vc is not None:
+            state = await self._vsm.authorize_voice_user(
+                self.guild_id,
+                user_id,
+                text_channel_id=text_channel_id,
+                voice_client=vc,
+                timeout=timeout,
+            )
+            if state is not BarrierState.COMMITTED:
+                return False
+
+        self.add_user(user_id, text_channel_id=text_channel_id)
+        return True
+
     def add_user(self, user_id: int, *, text_channel_id: int | None = None):
         is_new_authorization = user_id not in self._active_users
         cur_gen = self._user_consent_gen.get(user_id, 0)
@@ -593,6 +650,9 @@ class TranslatorSession:
             self.sink.set_active_users(self._active_users)
 
     def remove_user(self, user_id: int):
+        vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
+        if vc is not None:
+            self._vsm.revoke_voice_user_sync(self.guild_id, user_id, voice_client=vc)
         new_gen = self._user_consent_gen.get(user_id, 0) + 1
         if self.sink is not None:
             new_gen = max(new_gen, self.sink.get_user_generation(user_id) + 1)

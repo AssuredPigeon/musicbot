@@ -24,6 +24,13 @@ from utils.dave_guard import (
     install_dave_fail_closed_guard,
     is_dave_ready,
 )
+from utils.voice_transport_gate import (
+    BarrierSocketReader,
+    BarrierState,
+    ConsentTransportGate,
+    DEFAULT_BARRIER_TIMEOUT_S,
+    build_sewy_voice_recv_client_cls,
+)
 
 logger = logging.getLogger("musicbot.voice_session")
 
@@ -101,13 +108,30 @@ def initialize_voice_recv_support(
             None,
         )
 
+    wrapped_vc_cls = vr.VoiceRecvClient
+    try:
+        wrapped_vc_cls = build_sewy_voice_recv_client_cls(vr.VoiceRecvClient)
+    except Exception as exc:
+        logger.warning(
+            "No se pudo envolver VoiceRecvClient con aislamiento de transporte P0.17: %s",
+            type(exc).__name__,
+        )
+        return (
+            False,
+            VoiceReceiveCapability.GUARD_NOT_INSTALLED,
+            f"Error instalando aislamiento de transporte P0.17: {type(exc).__name__}",
+            object,
+            Any,
+            None,
+        )
+
     return (
         True,
         VoiceReceiveCapability.AVAILABLE,
         "compatible",
         vr.AudioSink,
         vr.VoiceData,
-        vr.VoiceRecvClient,
+        wrapped_vc_cls,
     )
 
 
@@ -718,7 +742,89 @@ class VoiceSessionManager:
         return False
 
     @staticmethod
+    def _get_transport_gate(voice_client: Any) -> ConsentTransportGate | None:
+        if voice_client is None:
+            return None
+        conn = getattr(voice_client, "_connection", None)
+        gate = getattr(conn, "_transport_gate", None)
+        if isinstance(gate, ConsentTransportGate):
+            return gate
+        return None
+
+    @classmethod
+    def _ensure_transport_isolation_ready(cls, voice_client: Any) -> ConsentTransportGate | None:
+        """Fail-closed si un VoiceConnectionState real carece de BarrierSocketReader/Gate (T-P017-13)."""
+        if voice_client is None:
+            return None
+        conn = getattr(voice_client, "_connection", None)
+        if conn is None:
+            return None
+        if isinstance(conn, discord.voice_state.VoiceConnectionState):
+            gate = getattr(conn, "_transport_gate", None)
+            reader = getattr(conn, "_socket_reader", None)
+            if not isinstance(gate, ConsentTransportGate) or not isinstance(
+                reader, BarrierSocketReader
+            ):
+                raise VoiceReceiveUnavailableError(
+                    "El transporte de voz no dispone del aislamiento de consentimiento requerido (P0.17); "
+                    "recepción deshabilitada de forma segura."
+                )
+            return gate
+        return cls._get_transport_gate(voice_client)
+
+    async def authorize_voice_user(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        text_channel_id: int | None = None,
+        voice_client: Any = None,
+        timeout: float = DEFAULT_BARRIER_TIMEOUT_S,
+    ) -> BarrierState:
+        vc = voice_client if voice_client is not None else self.voice_clients.get(guild_id)
+        gate = self._ensure_transport_isolation_ready(vc)
+        if gate is None:
+            return BarrierState.COMMITTED
+        state, _gen, _emitted = await gate.authorize_user_async(
+            user_id, text_channel_id=text_channel_id, timeout=timeout
+        )
+        return state
+
+    def revoke_voice_user_sync(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        voice_client: Any = None,
+    ) -> None:
+        vc = voice_client if voice_client is not None else self.voice_clients.get(guild_id)
+        gate = self._get_transport_gate(vc)
+        if gate is not None:
+            gate.revoke_user_sync(user_id)
+
+    async def revoke_voice_user_async(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        voice_client: Any = None,
+        timeout: float = DEFAULT_BARRIER_TIMEOUT_S,
+    ) -> BarrierState:
+        vc = voice_client if voice_client is not None else self.voice_clients.get(guild_id)
+        gate = self._get_transport_gate(vc)
+        if gate is None:
+            return BarrierState.COMMITTED
+        return await gate.revoke_user_async(user_id, timeout=timeout)
+
+    @staticmethod
     def _safe_stop_and_cleanup(voice_client: Any, sink: Any) -> None:
+        gate = VoiceSessionManager._get_transport_gate(voice_client)
+        if gate is not None:
+            try:
+                gate.deactivate_session_sync()
+            except Exception as exc:
+                logger.warning("Error desactivando ConsentTransportGate: %s", exc)
+
         if voice_client is not None:
             try:
                 is_listening = getattr(voice_client, "is_listening", None)
@@ -858,6 +964,9 @@ class VoiceSessionManager:
                     f"[Guild {guild_id}] Sesión DAVE dejó de estar lista antes de instalar AudioSink."
                 )
 
+            # Garantizar aislamiento de transporte P0.17 antes de habilitar escucha
+            gate = self._ensure_transport_isolation_ready(voice_client)
+
             if (
                 guild_id in self._active_tokens
                 or guild_id in self._active_sinks
@@ -874,13 +983,16 @@ class VoiceSessionManager:
                 )
                 self._clear_sink_state_locked(guild_id, voice_client)
 
+            token = self._next_token()
+            if gate is not None:
+                gate.begin_session_sync(token)
             try:
                 voice_client.listen(sink)
             except Exception:
                 self._safe_stop_and_cleanup(voice_client, sink)
                 raise
 
-            token = self._next_token()
+            self._active_tokens[guild_id] = token
             self._active_tokens[guild_id] = token
             self._active_owners[guild_id] = owner_mode
             self._active_sinks[guild_id] = sink

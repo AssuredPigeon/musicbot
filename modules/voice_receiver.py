@@ -47,6 +47,7 @@ from utils.voice_session_manager import (
     VoiceSessionManager,
     voice_session_manager,
 )
+from utils.voice_transport_gate import BarrierState, DEFAULT_BARRIER_TIMEOUT_S
 
 logger = logging.getLogger("musicbot.voice_receiver")
 
@@ -404,8 +405,34 @@ class VoiceReceiver:
         if self.is_ready and self._sink is not None:
             self._sink.authorize_user(user_id)
 
+    async def authorize_user_async(
+        self,
+        user_id: int,
+        *,
+        text_channel_id: int | None = None,
+        timeout: float = DEFAULT_BARRIER_TIMEOUT_S,
+    ) -> bool:
+        guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
+        if guild_id is not None and self.voice_client is not None:
+            state = await self._vsm.authorize_voice_user(
+                guild_id,
+                user_id,
+                text_channel_id=text_channel_id,
+                voice_client=self.voice_client,
+                timeout=timeout,
+            )
+            if state is not BarrierState.COMMITTED:
+                return False
+        self.authorize_user(user_id)
+        return True
+
     def revoke_user(self, user_id: int) -> None:
         self._allowed_users.discard(user_id)
+        guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
+        if guild_id is not None and self.voice_client is not None:
+            self._vsm.revoke_voice_user_sync(
+                guild_id, user_id, voice_client=self.voice_client
+            )
         if self._sink is not None:
             self._sink.revoke_user(user_id)
 
@@ -526,9 +553,9 @@ class VoiceReceiver:
             self._sink.cleanup()
         self._sink = None
 
-    async def start_recording(self, user_id: int):
-        """Autoriza captura PCM para el usuario en el sink activo."""
-        self.authorize_user(user_id)
+    async def start_recording(self, user_id: int) -> bool:
+        """Autoriza captura PCM para el usuario en el sink activo (con barrera P0.17)."""
+        return await self.authorize_user_async(user_id)
 
     async def stop_recording(self, user_id: int):
         """Revoca captura PCM y borra cualquier buffer residual del usuario."""

@@ -1663,13 +1663,26 @@ class MusicPlayer:
                         await receiver.cleanup()
                     return cancelled_msg
 
+                # Autorización con barrera P0.17 antes de confirmar al usuario
+                authorized = await receiver.authorize_user_async(
+                    user_id, text_channel_id=text_channel_id
+                )
+                if not authorized or not self._is_listen_ticket_valid(ticket):
+                    receiver.revoke_user(user_id)
+                    if (
+                        self.voice_receivers.get(guild_id) is receiver
+                        and not any(self.voice_command_mode.get(guild_id, {}).values())
+                    ):
+                        self.voice_receivers.pop(guild_id, None)
+                        await receiver.cleanup()
+                    return cancelled_msg
+
                 self.release_pending_listen_request(ticket)
                 new_gen = self._listen_gen.get(key, 0) + 1
                 self._listen_gen[key] = new_gen
 
                 if text_channel_id is not None:
                     self.set_voice_text_channel(guild_id, text_channel_id)
-                receiver.authorize_user(user_id)
                 self.voice_command_mode.setdefault(guild_id, {})[user_id] = True
 
                 old_task = self._voice_command_tasks.get(key)
