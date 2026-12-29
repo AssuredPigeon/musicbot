@@ -1148,6 +1148,7 @@ class TestP017TransportIsolation(unittest.TestCase):
                 await vcs.soft_disconnect()
                 self.assertNotIn(11, vcs._transport_gate._allowed_users)
                 vcs._create_socket()
+                vcs._disconnected.set()
                 await vcs.disconnect(wait=True)
 
             asyncio.run(_check_async_and_close())

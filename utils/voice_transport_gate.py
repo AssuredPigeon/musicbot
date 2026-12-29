@@ -1363,7 +1363,16 @@ class SewyVoiceConnectionState(vs.VoiceConnectionState):
 
     async def disconnect(self, *, force: bool = True, cleanup: bool = True, wait: bool = False) -> None:
         self._transport_gate.bump_transport_epoch("disconnect")
-        await super().disconnect(force=force, cleanup=cleanup, wait=wait)
+        try:
+            await super().disconnect(force=force, cleanup=cleanup, wait=wait)
+        except asyncio.TimeoutError:
+            # Python 3.10: discord.py 2.7.1 catches builtin TimeoutError instead of asyncio.TimeoutError
+            logger.debug("Timeout esperando confirmación de desconexión de voz (Py3.10 compat).")
+            if cleanup:
+                try:
+                    self.voice_client.cleanup()
+                except Exception:
+                    pass
         if wait and self._socket_reader.is_alive():
             self._socket_reader.join(timeout=ORIG_READER_STOP_TIMEOUT_S)
 
