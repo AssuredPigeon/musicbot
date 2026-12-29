@@ -2107,6 +2107,342 @@ class TestP017TransportIsolation(unittest.TestCase):
         finally:
             _stop_connected_gate(sender2, recv_sock2, reader2)
 
+    # ── T-P017-49..52: P2.13 (reclasificado a P1) ciclo de vida determinista de BarrierSocketReader ──
+    def test_T_P017_49_delayed_run_start_resume_and_sewy_connection_state(self):
+        # 1) BarrierSocketReader + ConsentTransportGate: register() con start_paused=True NO activa _running,
+        #    y start() -> resume() antes de entrar en run() nunca se pierde.
+        sender, recv_sock = make_connected_udp_pair()
+        state = _StubState(recv_sock)
+        entered = threading.Event()
+        release = threading.Event()
+        orig_run = BarrierSocketReader.run
+
+        class _DelayedReader(BarrierSocketReader):
+            def run(self_r):
+                entered.set()
+                release.wait(timeout=2.0)
+                orig_run(self_r)
+
+        reader = _DelayedReader(state, start_paused=True)
+        gate = ConsentTransportGate(reader, ssrc_to_id={100: 11})
+        try:
+            self.assertFalse(reader._running.is_set())
+            self.assertTrue(reader._explicitly_paused)
+            self.assertFalse(reader._idle_paused)
+            gate.begin_session_sync(1)
+            reader.start()
+            self.assertTrue(entered.wait(timeout=1.0))
+            reader.resume()
+            self.assertTrue(reader._running.is_set())
+
+            auth_out: list[tuple[BarrierState, int, bool]] = []
+            enqueued = threading.Event()
+            orig_enq = reader.enqueue_barrier
+
+            def _tracked_enq(*args, **kwargs):
+                req = orig_enq(*args, **kwargs)
+                if req is not None:
+                    enqueued.set()
+                return req
+
+            reader.enqueue_barrier = _tracked_enq
+            t_auth = threading.Thread(target=lambda: auth_out.append(gate.authorize_user(11, 100, timeout=1.5)))
+            t_auth.start()
+            self.assertTrue(enqueued.wait(timeout=1.0))
+            release.set()
+            t_auth.join(timeout=2.0)
+
+            self.assertEqual(len(auth_out), 1)
+            self.assertIs(auth_out[0][0], BarrierState.COMMITTED)
+            self.assertTrue(reader._running.is_set())
+
+            got: list[int] = []
+            got_ev = threading.Event()
+            gate.add_socket_listener(lambda d: (got.append(parse_seq_ssrc(d)[0]), got_ev.set()))
+            sender.send(make_rtp_packet(42, ssrc=100))
+            self.assertTrue(got_ev.wait(timeout=1.5))
+            self.assertEqual(got, [42])
+        finally:
+            release.set()
+            _stop_connected_gate(sender, recv_sock, reader)
+
+        # 2) SewyVoiceConnectionState real con UDP loopback y entrada tardía en run().
+        vcs_entered = threading.Event()
+        vcs_release = threading.Event()
+
+        def _delayed_vcs_run(self_r):
+            vcs_entered.set()
+            vcs_release.wait(timeout=2.0)
+            orig_run(self_r)
+
+        class _FakeVC:
+            def __init__(self):
+                self._ssrc_to_id = {1001: 11}
+                self._reader = vs.MISSING
+                self.channel = None
+
+            def stop(self) -> None:
+                pass
+
+            def cleanup(self) -> None:
+                pass
+
+        peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        peer.bind(("127.0.0.1", 0))
+        with patch.object(BarrierSocketReader, "run", _delayed_vcs_run):
+            vcs = SewyVoiceConnectionState(_FakeVC())
+            try:
+                self.assertTrue(vcs_entered.wait(timeout=1.0))
+                self.assertFalse(vcs._socket_reader._running.is_set())
+                vcs._create_socket()
+                vcs.socket.connect(peer.getsockname())
+                wake_r, wake_w = vcs._socket_reader._wake_r, vcs._socket_reader._wake_w
+                self.assertTrue(vcs._socket_reader._running.is_set())
+                vcs_release.set()
+                st, _g, _e = vcs._transport_gate.authorize_user(11, 100, timeout=1.5)
+                self.assertIs(st, BarrierState.COMMITTED)
+                self.assertTrue(vcs._socket_reader._running.is_set())
+                vcs._disconnected.set()
+                asyncio.run(vcs.disconnect(wait=True))
+                self.assertFalse(vcs._socket_reader.is_alive())
+                self.assertEqual(wake_r.fileno(), -1)
+                self.assertEqual(wake_w.fileno(), -1)
+            finally:
+                vcs_release.set()
+                vcs._socket_reader.stop()
+                vcs._socket_reader.join(timeout=1.0)
+                peer.close()
+
+    def test_T_P017_50_delayed_run_stop_irreversible_and_no_orphan_threads(self):
+        orig_run = BarrierSocketReader.run
+
+        # 1) BarrierSocketReader: _started sigue siendo el threading.Event interno de Thread,
+        #    y start() -> stop() antes de entrar en run() es terminal e irreversible.
+        sender, recv_sock = make_connected_udp_pair()
+        state = _StubState(recv_sock)
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _DelayedReader(BarrierSocketReader):
+            def run(self_r):
+                entered.set()
+                release.wait(timeout=2.0)
+                orig_run(self_r)
+
+        reader = _DelayedReader(state, start_paused=True)
+        gate = ConsentTransportGate(reader, ssrc_to_id={100: 11})
+        self.assertIsInstance(reader._started, threading.Event)
+        wake_r, wake_w = reader._wake_r, reader._wake_w
+        try:
+            gate.begin_session_sync(1)
+            reader.start()
+            self.assertTrue(entered.wait(timeout=1.0))
+            reader.stop()
+            self.assertTrue(reader._end.is_set())
+            # Ninguna llamada posterior debe reactivar el lector ni registrar callbacks.
+            reader.resume()
+            reader.resume(force=True)
+            reader.register(lambda _d: None)
+            self.assertTrue(reader._end.is_set())
+            self.assertIs(gate.authorize_user(11, 100, timeout=0.5)[0], BarrierState.FAILED)
+            release.set()
+            reader.join(timeout=2.0)
+            self.assertFalse(reader.is_alive())
+            self.assertTrue(reader._end.is_set())
+            self.assertFalse(reader._running.is_set())
+            self.assertEqual(reader._callbacks, [])
+            self.assertEqual(wake_r.fileno(), -1)
+            self.assertEqual(wake_w.fileno(), -1)
+            # Llamadas tardías tras salida siguen manteniendo estado terminal limpio.
+            reader.stop()
+            reader.resume(force=True)
+            self.assertFalse(reader._running.is_set())
+            self.assertTrue(reader._end.is_set())
+        finally:
+            release.set()
+            _stop_connected_gate(sender, recv_sock, reader)
+
+        # 2) SewyVoiceConnectionState real: disconnect(wait=True) antes de entrar en run().
+        vcs_entered = threading.Event()
+        vcs_release = threading.Event()
+
+        def _delayed_vcs_run(self_r):
+            vcs_entered.set()
+            vcs_release.wait(timeout=2.0)
+            orig_run(self_r)
+
+        class _FakeVC:
+            def __init__(self):
+                self._ssrc_to_id = {1001: 11}
+                self._reader = vs.MISSING
+                self.channel = None
+
+            def stop(self) -> None:
+                pass
+
+            def cleanup(self) -> None:
+                pass
+
+        with patch.object(BarrierSocketReader, "run", _delayed_vcs_run):
+            vcs = SewyVoiceConnectionState(_FakeVC())
+            wake_r2, wake_w2 = vcs._socket_reader._wake_r, vcs._socket_reader._wake_w
+            stop_seen = threading.Event()
+            orig_stop = vcs._socket_reader.stop
+
+            def _tracked_stop():
+                orig_stop()
+                stop_seen.set()
+
+            vcs._socket_reader.stop = _tracked_stop
+            try:
+                self.assertTrue(vcs_entered.wait(timeout=1.0))
+                vcs._disconnected.set()
+                disc_thread = threading.Thread(target=lambda: asyncio.run(vcs.disconnect(wait=True)))
+                disc_thread.start()
+                self.assertTrue(stop_seen.wait(timeout=1.0))
+                self.assertTrue(vcs._socket_reader._end.is_set())
+                vcs._socket_reader.resume(force=True)
+                vcs_release.set()
+                disc_thread.join(timeout=2.0)
+                self.assertFalse(disc_thread.is_alive())
+                self.assertFalse(vcs._socket_reader.is_alive())
+                self.assertTrue(vcs._socket_reader._end.is_set())
+                self.assertFalse(vcs._socket_reader._running.is_set())
+                self.assertEqual(wake_r2.fileno(), -1)
+                self.assertEqual(wake_w2.fileno(), -1)
+                orig_stop()
+                self.assertFalse(vcs._socket_reader._running.is_set())
+            finally:
+                vcs_release.set()
+                orig_stop()
+                vcs._socket_reader.join(timeout=1.0)
+
+    def test_T_P017_51_pre_run_resume_pause_ordering_and_register_unregister_audit(self):
+        orig_run = BarrierSocketReader.run
+
+        def _make_delayed():
+            sender, recv_sock = make_connected_udp_pair()
+            state = _StubState(recv_sock)
+            entered = threading.Event()
+            release = threading.Event()
+
+            class _DelayedReader(BarrierSocketReader):
+                def run(self_r):
+                    entered.set()
+                    release.wait(timeout=2.0)
+                    orig_run(self_r)
+
+            return sender, recv_sock, state, entered, release, _DelayedReader
+
+        # Caso A: start() -> resume() -> pause() -> run() debe respetar la pausa explícita.
+        sender, recv_sock, state, entered, release, _DelayedReader = _make_delayed()
+        reader = _DelayedReader(state, start_paused=True)
+        gate = ConsentTransportGate(reader, ssrc_to_id={100: 11})
+        try:
+            gate.begin_session_sync(1)
+            reader.start()
+            self.assertTrue(entered.wait(timeout=1.0))
+            reader.resume()
+            reader.pause()
+            release.set()
+            self.assertFalse(reader._running.is_set())
+            self.assertIs(gate.authorize_user(11, 100, timeout=0.5)[0], BarrierState.FAILED)
+            reader.resume()
+            self.assertIs(gate.authorize_user(11, 100, timeout=1.0)[0], BarrierState.COMMITTED)
+        finally:
+            release.set()
+            _stop_connected_gate(sender, recv_sock, reader)
+
+        # Caso B: start() -> pause() -> resume() -> run() debe respetar el resume posterior.
+        sender, recv_sock, state, entered, release, _DelayedReader = _make_delayed()
+        reader = _DelayedReader(state, start_paused=True)
+        gate = ConsentTransportGate(reader, ssrc_to_id={100: 11})
+        try:
+            gate.begin_session_sync(1)
+            reader.start()
+            self.assertTrue(entered.wait(timeout=1.0))
+            reader.pause()
+            reader.resume()
+            release.set()
+            self.assertIs(gate.authorize_user(11, 100, timeout=1.0)[0], BarrierState.COMMITTED)
+        finally:
+            release.set()
+            _stop_connected_gate(sender, recv_sock, reader)
+
+        # Caso C: Auditoría de register() y unregister() sobre _running e _idle_paused.
+        sender, recv_sock = make_connected_udp_pair()
+        state = _StubState(recv_sock)
+        r_idle = BarrierSocketReader(state, start_paused=False)
+        try:
+            cb1 = lambda _d: None
+            cb2 = lambda _d: None
+            # start_paused=False sin callbacks -> idle paused hasta register()
+            self.assertTrue(r_idle._idle_paused)
+            self.assertFalse(r_idle._running.is_set())
+            r_idle.start()
+            r_idle.register(cb1)
+            self.assertFalse(r_idle._idle_paused)
+            self.assertTrue(r_idle._running.is_set())
+            # unregister() del último callback pausa por inactividad y falla barreras pendientes.
+            r_idle.unregister(cb1)
+            self.assertTrue(r_idle._idle_paused)
+            self.assertFalse(r_idle._running.is_set())
+            self.assertIs(r_idle._can_accept_barrier()[1], "reader_paused")
+            # Re-register reactiva desde idle paused.
+            r_idle.register(cb2)
+            self.assertFalse(r_idle._idle_paused)
+            self.assertTrue(r_idle._running.is_set())
+            # Pausa explícita + register() NO reactiva.
+            r_idle.pause()
+            r_idle.register(cb1)
+            self.assertTrue(r_idle._explicitly_paused)
+            self.assertFalse(r_idle._running.is_set())
+            # Parada terminal + register()/unregister() nunca reactiva.
+            r_idle.stop()
+            r_idle.join(timeout=1.5)
+            r_idle.register(cb1)
+            r_idle.unregister(cb2)
+            self.assertFalse(r_idle._running.is_set())
+            self.assertTrue(r_idle._end.is_set())
+            self.assertEqual(r_idle._callbacks, [])
+        finally:
+            _stop_connected_gate(sender, recv_sock, r_idle)
+
+        # Caso D: resume(force=False) sin callbacks deja _idle_paused=True y activa en register().
+        sender, recv_sock = make_connected_udp_pair()
+        state = _StubState(recv_sock)
+        r_force = BarrierSocketReader(state, start_paused=True)
+        try:
+            r_force.start()
+            r_force.resume(force=False)
+            self.assertTrue(r_force._idle_paused)
+            self.assertFalse(r_force._running.is_set())
+            r_force.register(lambda _d: None)
+            self.assertFalse(r_force._idle_paused)
+            self.assertTrue(r_force._running.is_set())
+        finally:
+            _stop_connected_gate(sender, recv_sock, r_force)
+
+    def test_T_P017_52_startup_lifecycle_concurrency_stress_100x(self):
+        import sys
+
+        orig_sw = sys.getswitchinterval()
+        sys.setswitchinterval(0.00005)
+        try:
+            for i in range(100):
+                sender, recv_sock, _st, reader, gate = _start_connected_gate({100: 11})
+                wake_r, wake_w = reader._wake_r, reader._wake_w
+                try:
+                    st, _cg, _em = gate.authorize_user(11, 100, timeout=1.0)
+                    self.assertIs(st, BarrierState.COMMITTED, f"Iteration {i} failed with {st}")
+                finally:
+                    _stop_connected_gate(sender, recv_sock, reader)
+                self.assertFalse(reader.is_alive(), f"Orphan thread on iteration {i}")
+                self.assertEqual(wake_r.fileno(), -1, f"wake_r leak on iteration {i}")
+                self.assertEqual(wake_w.fileno(), -1, f"wake_w leak on iteration {i}")
+        finally:
+            sys.setswitchinterval(orig_sw)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
