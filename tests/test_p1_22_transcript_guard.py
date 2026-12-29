@@ -930,6 +930,235 @@ class TestP122TranscriptGuard(unittest.TestCase):
             d_nfkc.metrics["text_len"], len(unicodedata.normalize("NFKC", nfkc_sample))
         )
 
+    # ── T-P122-24: P1.22-A Discord Markdown wrapped URLs & nested URL/creds ──
+    def test_T_P122_24_discord_markdown_urls_and_nested_creds_unit(self):
+        discord_wrapped_cases = [
+            ("**youtu.be/abc**", "url_scheme_unsupported"),
+            ("||youtu.be/abc||", "url_scheme_unsupported"),
+            ("*youtu.be/abc*", "url_scheme_unsupported"),
+            ("_youtu.be/abc_", "url_scheme_unsupported"),
+            ("__youtu.be/abc__", "url_scheme_unsupported"),
+            ("~~youtu.be/abc~~", "url_scheme_unsupported"),
+            ("***||youtu.be/abc||***", "url_scheme_unsupported"),
+            ("__**||www.youtube.com/watch?v=abc||**__", "url_scheme_unsupported"),
+            ("||//youtu.be/abc||", "url_scheme_unsupported"),
+            ("**https:/example.org/abc**", "url_malformed"),
+            ("||https://youtu.be/abc||", "url_wrapped_disallowed"),
+            ("**https://youtu.be/abc**", "url_wrapped_disallowed"),
+            ("***||<https://youtu.be/abc>||***", "url_wrapped_disallowed"),
+            ("||<https://user:pass_synth@youtu.be/abc>||", "url_credentials_disallowed"),
+            ("~~open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT~~", "url_scheme_unsupported"),
+            ("https://youtu.be/abc?next=https://demo:canary@example.org/abc", "url_credentials_disallowed"),
+            ("https://youtu.be/abc?next=https%3A%2F%2Fdemo%3Acanary%40example.org%2Fabc", "url_credentials_disallowed"),
+            ("https://youtu.be/abc?next=https%253A%252F%252Fdemo%253Acanary%2540example.org%252Fabc", "url_credentials_disallowed"),
+            ("https://youtu.be/abc#https://demo:canary@example.org/abc", "url_credentials_disallowed"),
+            ("https://youtu.be/abc?next=demo:canary@example.org/abc", "url_credentials_disallowed"),
+            ("https://youtu.be/abc?next=//demo:canary@example.org/abc", "url_credentials_disallowed"),
+            ("https://youtu.be/abc?next=https://example.org/other", "url_embedded_disallowed"),
+            ("https://youtu.be/abc?next=//example.org/other", "url_embedded_disallowed"),
+        ]
+        for query, expected_written_reason in discord_wrapped_cases:
+            for src in ("voice", "http"):
+                dec = evaluate_music_query(query, source=src)
+                self.assertFalse(dec.allowed, f"Expected reject ({src}): {query}")
+                self.assertEqual(dec.reason, "url_not_allowed_for_source", query)
+                self.assertTrue(dec.metrics.get("is_url"), query)
+
+            w_dec = evaluate_music_query(query, source="written")
+            self.assertFalse(w_dec.allowed, f"Expected written reject: {query}")
+            self.assertEqual(w_dec.reason, expected_written_reason, query)
+
+        # Legitimate music URLs with normal query parameters MUST still pass in written source.
+        legit_urls = [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234&index=2&t=42s",
+            "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=abc123&utm_source=copy-link",
+            "https://soundcloud.com/artist/track-name?in=artist/sets/album",
+            "https://youtu.be/dQw4w9WgXcQ?feature=youtu.be&t=15",
+        ]
+        for u in legit_urls:
+            self.assertEqual(validate_music_url(u), (True, "ok_url"), u)
+            self.assertTrue(evaluate_music_query(u, source="written").allowed, u)
+            self.assertFalse(evaluate_music_query(u, source="voice").allowed, u)
+            self.assertFalse(evaluate_music_query(u, source="http").allowed, u)
+
+        # Legitimate titles with Discord formatting or punctuation MUST pass (is_url=False).
+        legit_titles = [
+            "**AC/DC - Back in Black**",
+            "||Mr. Brightside||",
+            "__will.i.am__ Scream and Shout",
+            "~~24/7~~ de Celina",
+            "*Re:Zero* opening",
+            "Track 1 // Track 2",
+            "Song [Live] (Remastered)",
+        ]
+        for title in legit_titles:
+            for src in ("voice", "http", "written"):
+                dec = evaluate_music_query(title, source=src)
+                self.assertTrue(dec.allowed, f"False positive ({src}): {title} -> {dec.reason}")
+                self.assertFalse(dec.metrics.get("is_url"), f"Flagged as URL: {title}")
+
+    # ── T-P122-25: P1.22-A E2E spies for Discord Markdown URLs & nested creds ──
+    @unittest.skipUnless(_has_real_flask(), "Real Flask required for E2E Discord Markdown URL test")
+    def test_T_P122_25_discord_markdown_and_nested_creds_e2e_spies(self):
+        from modules import bot_client
+
+        transcription_server.reset_request_ledger()
+        loop = asyncio.new_event_loop()
+        loop_ready = threading.Event()
+
+        def _run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            loop.call_soon(loop_ready.set)
+            loop.run_forever()
+
+        t = threading.Thread(target=_run_loop, daemon=True)
+        t.start()
+        self.assertTrue(loop_ready.wait(timeout=1.0))
+
+        fake_vc_ch = types.SimpleNamespace(id=555, guild=types.SimpleNamespace(id=777))
+        fake_member = types.SimpleNamespace(id=11, voice=types.SimpleNamespace(channel=fake_vc_ch))
+        fake_guild = types.SimpleNamespace(id=777, get_member=lambda uid: fake_member if uid == 11 else None)
+        fake_bot = types.SimpleNamespace(loop=loop, get_guild=lambda gid: fake_guild if gid == 777 else None, guilds=[fake_guild])
+        mp_real = MusicPlayer(fake_bot)
+        mp_real.is_connected = MagicMock(return_value=False)
+        handler_real = VoiceCommandHandler(fake_bot, mp_real)
+
+        orig_bot = transcription_server.bot
+        orig_handler = transcription_server.voice_command_handler
+        transcription_server.bot = fake_bot
+        transcription_server.voice_command_handler = handler_real
+        client = transcription_server.app.test_client()
+
+        canary = "canary_nested_e2e_97"
+        nested_url = f"https://youtu.be/abc?next=https://demo:{canary}@example.org/abc"
+        nested_url_enc = f"https://youtu.be/abc?next=https%3A%2F%2Fdemo%3A{canary}%40example.org%2Fabc"
+        http_blocked_cases = [
+            "Pon **youtu.be/abc**",
+            "Pon ||youtu.be/abc||",
+            "Pon ***||www.youtube.com/watch?v=abc||***",
+            f"Pon {nested_url}",
+        ]
+        try:
+            with (
+                patch.object(transcription_server.config, "TRANSCRIPTION_API_TOKEN", "tok-test"),
+                patch.object(mp_real, "join_voice_channel", new=AsyncMock(return_value=True)) as m_join,
+                patch("modules.music_player.search_youtube", new=AsyncMock(return_value=None)) as m_yt,
+                patch("modules.music_player.get_spotify_token", return_value="sp-tok") as m_sp_tok,
+                patch("modules.music_player.search_spotify_track", return_value=None) as m_sp_track,
+                patch("modules.music_player.add_song_to_history", new=AsyncMock()) as m_hist,
+                patch.object(mp_real, "enqueue_song", return_value=True) as m_enq,
+            ):
+                with self.assertLogs("musicbot.transcription_server", level="WARNING") as http_logs:
+                    for idx, phrase in enumerate(http_blocked_cases):
+                        resp = client.post(
+                            "/transcription",
+                            json={"user_id": 11, "guild_id": 777, "transcription": phrase},
+                            headers={"X-Transcription-Token": "tok-test", "X-Request-ID": f"req-r97-{idx}"},
+                        )
+                        self.assertEqual(resp.status_code, 400, f"Expected 400 for {phrase}")
+                        body = resp.get_json()
+                        self.assertFalse(body["accepted"])
+                        self.assertEqual(body["status"], "rejected_anomalous_query")
+                        self.assertEqual(m_join.await_count, 0, phrase)
+                        self.assertEqual(m_yt.await_count, 0, phrase)
+                        self.assertEqual(m_sp_tok.call_count, 0, phrase)
+                        self.assertEqual(m_sp_track.call_count, 0, phrase)
+                        self.assertEqual(m_hist.await_count, 0, phrase)
+                        self.assertEqual(m_enq.call_count, 0, phrase)
+
+                    # Replay idempotency & payload mismatch on nested credentialed URL
+                    replay = client.post(
+                        "/transcription",
+                        json={"user_id": 11, "guild_id": 777, "transcription": f"Pon {nested_url}"},
+                        headers={"X-Transcription-Token": "tok-test", "X-Request-ID": "req-r97-3"},
+                    )
+                    self.assertEqual(replay.status_code, 400)
+                    self.assertTrue(replay.get_json().get("deduplicated"))
+
+                    mismatch = client.post(
+                        "/transcription",
+                        json={"user_id": 11, "guild_id": 777, "transcription": "pausa"},
+                        headers={"X-Transcription-Token": "tok-test", "X-Request-ID": "req-r97-3"},
+                    )
+                    self.assertEqual(mismatch.status_code, 409)
+                    self.assertEqual(mismatch.get_json()["status"], "payload_mismatch")
+
+                self.assertNotIn(canary, "\n".join(http_logs.output))
+
+                # Written path (!play, /play, and direct MusicPlayer.play_song) with full spies
+                async def _run_written_checks() -> None:
+                    fake_mp = MagicMock()
+                    fake_mp.is_connected = MagicMock(return_value=False)
+                    fake_mp.join_voice_channel = AsyncMock(return_value=True)
+                    fake_mp.play_song = AsyncMock(return_value="played")
+                    written_bad = ("**youtu.be/abc**", "||youtu.be/abc||", nested_url, nested_url_enc)
+                    with self.assertLogs("musicbot.player", level="WARNING") as player_logs:
+                        for bad in written_bad:
+                            ctx = types.SimpleNamespace(author=fake_member, guild=fake_guild, send=AsyncMock())
+                            with patch.object(bot_client, "music_player", fake_mp):
+                                await bot_client.play.callback(ctx, query=bad)
+                            inter = types.SimpleNamespace(
+                                user=fake_member,
+                                guild_id=777,
+                                response=types.SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False),
+                                followup=types.SimpleNamespace(send=AsyncMock()),
+                            )
+                            with patch.object(bot_client, "music_player", fake_mp):
+                                await bot_client.slash_play.callback(inter, query=bad)
+                            res = await mp_real.play_song(bad, 11, guild_id=777, source="written")
+                            self.assertIn("búsqueda", res.lower())
+
+                    self.assertEqual(fake_mp.join_voice_channel.await_count, 0)
+                    self.assertEqual(fake_mp.play_song.await_count, 0)
+                    self.assertEqual(m_join.await_count, 0)
+                    self.assertEqual(m_yt.await_count, 0)
+                    self.assertEqual(m_sp_tok.call_count, 0)
+                    self.assertEqual(m_sp_track.call_count, 0)
+                    self.assertEqual(m_hist.await_count, 0)
+                    self.assertEqual(m_enq.call_count, 0)
+                    self.assertNotIn(canary, "\n".join(player_logs.output))
+
+                    # Positive control: legitimate written YouTube URL with playlist/time params
+                    ok_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234&index=2&t=42s"
+                    inter_ok = types.SimpleNamespace(
+                        user=fake_member,
+                        guild_id=777,
+                        response=types.SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False),
+                        followup=types.SimpleNamespace(send=AsyncMock()),
+                    )
+                    with patch.object(bot_client, "music_player", fake_mp):
+                        await bot_client.slash_play.callback(inter_ok, query=ok_url)
+                    self.assertEqual(fake_mp.join_voice_channel.await_count, 1)
+                    self.assertEqual(fake_mp.play_song.await_count, 1)
+
+                asyncio.run_coroutine_threadsafe(_run_written_checks(), loop).result(timeout=5.0)
+
+                # Positive control via HTTP
+                m_yt.return_value = {
+                    "url": "https://www.youtube.com/watch?v=ok97",
+                    "id": "ok97",
+                    "title": "De Música Ligera",
+                    "artist": "Soda Stereo",
+                }
+                ok_resp = client.post(
+                    "/transcription",
+                    json={"user_id": 11, "guild_id": 777, "transcription": "Pon De Música Ligera"},
+                    headers={"X-Transcription-Token": "tok-test", "X-Request-ID": "req-r97-ok"},
+                )
+                self.assertEqual(ok_resp.status_code, 200)
+                self.assertTrue(ok_resp.get_json()["accepted"])
+                self.assertEqual(ok_resp.get_json()["status"], "executed")
+                self.assertEqual(m_join.await_count, 1)
+                self.assertEqual(m_yt.await_count, 1)
+                self.assertEqual(m_enq.call_count, 1)
+        finally:
+            transcription_server.bot = orig_bot
+            transcription_server.voice_command_handler = orig_handler
+            transcription_server.reset_request_ledger()
+            loop.call_soon_threadsafe(loop.stop)
+            t.join(timeout=1.0)
+            loop.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
