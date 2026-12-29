@@ -1340,6 +1340,14 @@ class MusicPlayer:
             return False
         if not self._vsm.is_voice_user_authorized(guild_id, user_id, voice_client=vc):
             return False
+        cur_ep = self._vsm.get_voice_transport_epoch(guild_id, voice_client=vc)
+        bound_ep = (
+            receiver.get_user_transport_epoch(user_id)
+            if hasattr(receiver, "get_user_transport_epoch")
+            else None
+        )
+        if cur_ep is not None and bound_ep is not None and cur_ep != bound_ep:
+            return False
         return (
             self._vsm.get_active_owner(guild_id) == "voice_commands"
             and self._vsm.get_active_token(guild_id) == receiver._session_token
@@ -1907,7 +1915,11 @@ class MusicPlayer:
             init_vc = self.voice_clients.get(guild_id)
             init_vc_ch = getattr(init_vc, "channel", None) if init_vc is not None else None
             authorized_channel_id = getattr(init_vc_ch, "id", None) if init_vc_ch is not None else None
-            await voice_receiver.start_recording(user_id)
+            started = await voice_receiver.start_recording(user_id)
+            if started is False:
+                if _still_owner():
+                    self.voice_command_mode[guild_id][user_id] = False
+                return
             base_transport_epoch = getattr(voice_receiver, "_user_transport_epochs", {}).get(user_id)
             if base_transport_epoch is None and init_vc is not None:
                 base_transport_epoch = self._vsm.get_voice_transport_epoch(
@@ -1941,6 +1953,10 @@ class MusicPlayer:
                     logger.info(
                         f"Usuario {user_id} cambió de canal de voz en guild {guild_id}. Desactivando modo de voz."
                     )
+                    if _still_owner():
+                        self.voice_command_mode[guild_id][user_id] = False
+                    break
+                if not _still_authorized():
                     if _still_owner():
                         self.voice_command_mode[guild_id][user_id] = False
                     break

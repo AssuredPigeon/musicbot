@@ -384,6 +384,7 @@ class VoiceReceiver:
         self._on_revoked = on_revoked
         self._allowed_users: set[int] = set(allowed_users) if allowed_users is not None else set()
         self._user_transport_epochs: dict[int, int] = {}
+        self._user_text_channels: dict[int, int] = {}
         self._max_buffer_bytes: int = max(4, int(max_buffer_bytes))
         self._vsm: VoiceSessionManager = session_manager or voice_session_manager
         self._endpointing_config: EndpointingConfig = (
@@ -401,6 +402,9 @@ class VoiceReceiver:
 
     # ── Ciclo de vida ──────────────────────────────────────────
 
+    def get_user_transport_epoch(self, user_id: int) -> int | None:
+        return self._user_transport_epochs.get(user_id)
+
     def authorize_user(self, user_id: int) -> None:
         self._allowed_users.add(user_id)
         if self.is_ready and self._sink is not None:
@@ -414,7 +418,46 @@ class VoiceReceiver:
         timeout: float = DEFAULT_BARRIER_TIMEOUT_S,
     ) -> bool:
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
-        if guild_id is not None and self.voice_client is not None:
+        has_vc = guild_id is not None and self.voice_client is not None
+        cur_ep = (
+            self._vsm.get_voice_transport_epoch(guild_id, voice_client=self.voice_client)
+            if has_vc
+            else None
+        )
+        prev_ep = self._user_transport_epochs.get(user_id)
+        gate_auth = (
+            self._vsm.is_voice_user_authorized(guild_id, user_id, voice_client=self.voice_client)
+            if has_vc
+            else True
+        )
+        sink_allowed = (
+            self._sink is not None and user_id in self._sink.get_allowed_users()
+        )
+        is_new = (user_id not in self._allowed_users) or (self.is_ready and not sink_allowed)
+        transport_desynced = has_vc and (
+            (not gate_auth)
+            or (cur_ep is not None and prev_ep is not None and cur_ep != prev_ep)
+            or (cur_ep is not None and prev_ep is None and user_id in self._allowed_users)
+        )
+        dest_changed = (
+            text_channel_id is not None
+            and self._user_text_channels.get(user_id) != text_channel_id
+        )
+
+        # Idempotencia estricta (sin cambio de transporte ni destino): no borra buffers ni emite barreras.
+        if not is_new and not transport_desynced and not dest_changed:
+            return True
+
+        # Invalidar y sobrescribir con 0x00 todo PCM previo/parcial/pre-roll del usuario afectado
+        # ANTES de reabrir autorización en la barrera de transporte (P0.17-I residual).
+        self._allowed_users.discard(user_id)
+        self._user_transport_epochs.pop(user_id, None)
+        sink_before = self._sink
+        token_before = self._session_token
+        if sink_before is not None:
+            sink_before.revoke_user(user_id)
+
+        if has_vc:
             state = await self._vsm.authorize_voice_user(
                 guild_id,
                 user_id,
@@ -424,15 +467,29 @@ class VoiceReceiver:
             )
             if state is not BarrierState.COMMITTED:
                 return False
+            # Revalidación fail-closed entre COMMITTED y actualización lógica.
+            if self._sink is not sink_before or self._session_token != token_before:
+                self._vsm.revoke_voice_user_sync(
+                    guild_id, user_id, voice_client=self.voice_client
+                )
+                return False
+            if not self._vsm.is_voice_user_authorized(
+                guild_id, user_id, voice_client=self.voice_client
+            ):
+                return False
             ep = self._vsm.get_voice_transport_epoch(guild_id, voice_client=self.voice_client)
             if ep is not None:
                 self._user_transport_epochs[user_id] = ep
+
+        if text_channel_id is not None:
+            self._user_text_channels[user_id] = text_channel_id
         self.authorize_user(user_id)
         return True
 
     def revoke_user(self, user_id: int) -> None:
         self._allowed_users.discard(user_id)
         self._user_transport_epochs.pop(user_id, None)
+        self._user_text_channels.pop(user_id, None)
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
         if guild_id is not None and self.voice_client is not None:
             self._vsm.revoke_voice_user_sync(
@@ -538,6 +595,7 @@ class VoiceReceiver:
         self._state = "CANCELLED"
         self._session_token = None
         self._user_transport_epochs.clear()
+        self._user_text_channels.clear()
         if self._sink:
             self._sink.cleanup()
             self._sink = None
@@ -549,6 +607,7 @@ class VoiceReceiver:
         self._state = "CANCELLED"
         self._allowed_users.clear()
         self._user_transport_epochs.clear()
+        self._user_text_channels.clear()
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
         if guild_id is not None and self._session_token is not None:
             token = self._session_token
@@ -610,7 +669,18 @@ class VoiceReceiver:
                     return False
             return True
 
+        def _wipe_stale_sink_if_not_reauthorized() -> None:
+            if self._sink is not sink or guild_id is None or self.voice_client is None:
+                return
+            still_auth = self._vsm.is_voice_user_authorized(
+                guild_id, user_id, voice_client=self.voice_client
+            )
+            cur_bound_ep = self._user_transport_epochs.get(user_id)
+            if (not still_auth) or (cur_bound_ep is None) or (cur_bound_ep == base_transport_epoch):
+                sink.revoke_user(user_id)
+
         if not _transport_still_valid():
+            _wipe_stale_sink_if_not_reauthorized()
             return None
 
         base_gen = sink.get_user_generation(user_id)
@@ -625,14 +695,17 @@ class VoiceReceiver:
 
         audio_16k: np.ndarray | None = None
         try:
+            transport_ok = _transport_still_valid()
             if (
                 (is_cancelled_cb is not None and is_cancelled_cb())
                 or self._sink is not sink
                 or user_id not in self._allowed_users
-                or not _transport_still_valid()
+                or not transport_ok
                 or utt.generation != base_gen
                 or sink.get_user_generation(user_id) != base_gen
             ):
+                if not transport_ok:
+                    _wipe_stale_sink_if_not_reauthorized()
                 return None
 
             # Transferir propiedad exclusiva del bytearray al hilo DSP (P1.18):
@@ -648,13 +721,16 @@ class VoiceReceiver:
                     channels=self.DISCORD_CHANNELS,
                 ),
             )
+            transport_ok = _transport_still_valid()
             if (
                 (is_cancelled_cb is not None and is_cancelled_cb())
                 or self._sink is not sink
                 or user_id not in self._allowed_users
-                or not _transport_still_valid()
+                or not transport_ok
                 or sink.get_user_generation(user_id) != base_gen
             ):
+                if not transport_ok:
+                    _wipe_stale_sink_if_not_reauthorized()
                 zero_numpy_array(audio_16k)
                 return None
             return audio_16k if audio_16k.size > 0 else None
