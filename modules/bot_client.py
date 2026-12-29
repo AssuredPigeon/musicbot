@@ -37,6 +37,52 @@ _startup_initialized: bool = False
 _startup_lock: asyncio.Lock | None = None
 _cookie_monitor: CookieMonitor | None = None
 _auto_messages_loaded: bool = False
+_shutting_down: bool = False
+_shutdown_coordinator = None
+
+
+def register_shutdown_coordinator(coordinator) -> None:
+    """Registra el coordinador global de apagado (inyección desde main.py)."""
+    global _shutdown_coordinator
+    _shutdown_coordinator = coordinator
+
+
+def begin_client_shutdown() -> None:
+    """Bloquea nuevas inicializaciones/reacciones de on_ready y on_message."""
+    global _shutting_down
+    _shutting_down = True
+
+
+def is_client_shutting_down() -> bool:
+    return _shutting_down
+
+
+def reset_client_shutdown_state() -> None:
+    """Restaura banderas de apagado del cliente (útil para aislamiento en tests)."""
+    global _shutting_down, _shutdown_coordinator
+    _shutting_down = False
+    _shutdown_coordinator = None
+    if hasattr(auto_message_system, "reset_shutdown_state"):
+        auto_message_system.reset_shutdown_state()
+
+
+async def stop_background_tasks(timeout: float = 0.75) -> dict:
+    """Cancela y drena de forma acotada CookieMonitor y AutoMessageSystem.timed_tasks."""
+    begin_client_shutdown()
+    per_task_cap = max(0.05, float(timeout) * 0.5)
+    cookie_ok = True
+    if _cookie_monitor is not None:
+        if hasattr(_cookie_monitor, "stop_and_wait"):
+            cookie_ok = await _cookie_monitor.stop_and_wait(timeout=per_task_cap)
+        else:
+            _cookie_monitor.stop()
+    cancelled_auto = 0
+    if hasattr(auto_message_system, "stop_all"):
+        cancelled_auto = await auto_message_system.stop_all(timeout=per_task_cap)
+    return {
+        "cookie_monitor_stopped": bool(cookie_ok),
+        "auto_messages_cancelled": int(cancelled_auto),
+    }
 
 
 REQUIRED_STARTUP_COGS: tuple[str, ...] = (
@@ -90,6 +136,10 @@ async def on_ready():
 
     logger.info(f'Bot conectado como {bot.user}')
 
+    if _shutting_down:
+        logger.info("Bot en proceso de apagado; omitiendo on_ready().")
+        return
+
     # Establecer estado/actividad (seguro repetir en reconexiones)
     await bot.change_presence(activity=discord.Activity(
         type=discord.ActivityType.listening,
@@ -100,6 +150,9 @@ async def on_ready():
         _startup_lock = asyncio.Lock()
 
     async with _startup_lock:
+        if _shutting_down:
+            logger.info("Bot en proceso de apagado; omitiendo inicialización en on_ready().")
+            return
         if _startup_initialized:
             logger.info("Reconexión completada; inicialización única ya ejecutada.")
             return
@@ -144,6 +197,10 @@ async def on_ready():
                 "incompleta de extensiones (code=startup_sync_skipped_incomplete)."
             )
 
+        if _shutting_down:
+            logger.info("Bot en proceso de apagado; abortando arranque de tareas en on_ready().")
+            return
+
         await music_player.start_cleanup_task()
         stt_queue_manager.start(bot.loop)
 
@@ -157,6 +214,10 @@ async def on_ready():
         if cookie_health["status"] in ("expired", "expiring_soon", "missing"):
             logger.warning("Las cookies de YouTube requieren atención. Ejecuta scripts/refresh_cookies.sh")
 
+        if _shutting_down:
+            logger.info("Bot en proceso de apagado; omitiendo CookieMonitor y mensajes automáticos.")
+            return
+
         # Iniciar monitor periódico de cookies una sola vez (revisa cada 24h y avisa al owner por DM)
         if _cookie_monitor is None:
             _cookie_monitor = CookieMonitor(bot, check_interval_hours=24)
@@ -164,7 +225,7 @@ async def on_ready():
         logger.info("CookieMonitor iniciado (verificación cada 24 horas)")
 
         # Cargar los mensajes automáticos cuando el bot esté listo (una sola vez)
-        if not _auto_messages_loaded:
+        if not _auto_messages_loaded and not _shutting_down:
             try:
                 await auto_message_system.load_auto_messages()
                 _auto_messages_loaded = True
@@ -203,6 +264,8 @@ async def on_voice_state_update(member, before, after):
 
 @bot.event
 async def on_message(message):
+    if _shutting_down:
+        return
     # Procesar los comandos primero
     await bot.process_commands(message)
     
@@ -368,14 +431,23 @@ async def recommend(ctx):
 @bot.command(name="apagar")
 async def shutdown(ctx):
     if ctx.author.id in config.OWNER_ID:  # Verificamos si el autor del comando tiene permisos
-        await ctx.send("Apagando el bot...")
+        try:
+            await ctx.send("Apagando el bot...")
+        except Exception:
+            pass
 
-        # Desconectar el bot de Discord
-        await Tortoise.close_connections()
-        await bot.close()
-
-        # Detener el proceso del bot en PM2
-        subprocess.run(["pm2", "stop", "discord-musicbot"])
+        # Delegar en el coordinador global para apagar ordenadamente sin cerrar ORM antes
+        # ni bloquear el event loop con subprocess.run(["pm2", ...]) (P1.21 / D3).
+        # Nota operativa: bajo PM2 se requiere stop_exit_codes: [0] para evitar reinicio automático.
+        if _shutdown_coordinator is not None:
+            _shutdown_coordinator.request_shutdown(
+                "discord_command",
+                reason="owner_apagar",
+                exit_code=0,
+            )
+        else:
+            begin_client_shutdown()
+            await bot.close()
     else:
         await ctx.send("No tienes permiso para apagar el bot.")
 
