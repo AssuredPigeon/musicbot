@@ -597,10 +597,13 @@ class TranslatorSession:
             and (text_channel_id is not None)
             and (cur_ch != text_channel_id)
         )
-        if not is_new_authorization and not destination_changed:
+        vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
+        transport_desynced = (vc is not None) and (
+            not self._vsm.is_voice_user_authorized(self.guild_id, user_id, voice_client=vc)
+        )
+        if not is_new_authorization and not destination_changed and not transport_desynced:
             return True
 
-        vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
         if vc is not None:
             state = await self._vsm.authorize_voice_user(
                 self.guild_id,

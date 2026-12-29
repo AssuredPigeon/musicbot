@@ -790,6 +790,20 @@ class VoiceSessionManager:
         )
         return state
 
+    def is_voice_user_authorized(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        voice_client: Any = None,
+    ) -> bool:
+        """Verifica si user_id sigue autorizado en el ConsentTransportGate vigente (P1.25)."""
+        vc = voice_client if voice_client is not None else self.voice_clients.get(guild_id)
+        gate = self._get_transport_gate(vc)
+        if gate is None:
+            return True
+        return gate.is_user_authorized_on_current_transport(user_id)
+
     def revoke_voice_user_sync(
         self,
         guild_id: int,

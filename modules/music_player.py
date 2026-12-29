@@ -1338,6 +1338,8 @@ class MusicPlayer:
         task = self._voice_command_tasks.get((guild_id, user_id))
         if task is None or task.done():
             return False
+        if not self._vsm.is_voice_user_authorized(guild_id, user_id, voice_client=vc):
+            return False
         return (
             self._vsm.get_active_owner(guild_id) == "voice_commands"
             and self._vsm.get_active_token(guild_id) == receiver._session_token
