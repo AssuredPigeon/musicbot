@@ -10,7 +10,7 @@ Public milestone tracking for **Sewy**. Items marked *pending* are not yet compl
 - **Block C — STT backends & safety:** Discord-agnostic `utils/stt_backends.py`, optional `faster-whisper` (`requirements-faster-whisper.txt`), post-`load()` revocation barrier, native-lifetime & generation-scoped shutdown (`P2.1` included), sanitized STT exceptions/logs, `STT_LOCAL_FILES_ONLY` fail-closed in both backends, and zero automatic local → external API fallback.
 - **Block D — Spanish commands & docs:** Unicode normalization preserving `ñ`, Spanish numbers (`0`–`100`), strengthened negation guards, title/artist preservation, removal of permissive keyword fallback, `test_block_d_intent_spanish.py`, and updated public documentation for the `0.2.0-beta.2` candidate.
 - **Cross-block stabilization:** Per-`(user_id, consent_gen)` translator text isolation, active TTS clip revocation scoped by playback token, end-to-end exception sanitization across translation/TTS/delivery/voice/HTTP, music search/provider/playback/callback errors, and `yt-dlp` stdout/stderr output (`P0.16`), physical voice-channel revalidation & `on_voice_state_update` revocation, and exclusive DSP buffer ownership on cancellation.
-- **CI:** 6 GitHub Actions jobs across Python `3.10` and `3.11` (`268` base, `275` real `voice_recv` PR #65, `271` real `faster-whisper` API offline).
+- **CI:** 6 GitHub Actions jobs across Python `3.10` and `3.11` (`270` base, `277` real `voice_recv` PR #65, `273` real `faster-whisper` API offline).
 
 ## Completed Earlier in Gate 0A (`0.2.0-beta.1`)
 - Centralized `VoiceSessionManager` & `STTQueueManager`, opt-in atomic SQLite history (`PRAGMA user_version = 1`, Policy B), hardened loopback `/transcription` endpoint, and initial `61`-test regression suite.
