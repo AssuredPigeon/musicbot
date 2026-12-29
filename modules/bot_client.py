@@ -283,17 +283,32 @@ async def on_ready():
         _cookie_monitor.start()
         logger.info("CookieMonitor iniciado (verificación cada 24 horas)")
 
-        # Cargar los mensajes automáticos cuando el bot esté listo (una sola vez)
+        # Cargar los mensajes automáticos cuando el bot esté listo (recuperable si falla)
+        auto_messages_ok = _auto_messages_loaded
         if not _auto_messages_loaded and not _shutting_down:
             try:
-                await auto_message_system.load_auto_messages()
-                _auto_messages_loaded = True
-                logger.info("Sistema de mensajes automáticos cargado")
+                loaded = await auto_message_system.load_auto_messages()
+                if loaded is not False and not _shutting_down:
+                    _auto_messages_loaded = True
+                    auto_messages_ok = True
+                    logger.info("Sistema de mensajes automáticos cargado")
+                elif not _shutting_down:
+                    auto_messages_ok = False
             except Exception as e:
-                log_exception("Error al cargar mensajes automáticos", e)
+                auto_messages_ok = False
+                logger.error(
+                    "Error al cargar mensajes automáticos en arranque "
+                    "(code=startup_auto_messages_error, exc=%s).",
+                    type(e).__name__,
+                )
 
-        if extensions_ok:
+        if extensions_ok and auto_messages_ok:
             _startup_initialized = True
+        elif extensions_ok and not auto_messages_ok and not _shutting_down:
+            logger.warning(
+                "Inicialización de arranque incompleta: mensajes automáticos pendientes "
+                "de reintento en reconexión (code=startup_incomplete_auto_messages)."
+            )
 
 # 4. Comando de prueba adicional para verificar que los slash commands funcionan
 @bot.tree.command(name="ping", description="Comprueba si el bot está respondiendo")

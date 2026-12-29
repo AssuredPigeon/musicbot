@@ -1,11 +1,13 @@
 # Gestión de base de datos
 import sqlite3
 import asyncio
+import contextlib
 import logging
 import os
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 import config
 from utils.error_handler import log_exception
 from tortoise import Tortoise
@@ -21,6 +23,75 @@ class ORMState:
 
 
 _orm_state = ORMState()
+_active_orm_context: Any = None
+
+
+def _get_tortoise_context_api() -> tuple[Any, Any]:
+    """Devuelve ``(TortoiseContext, get_current_context)`` si Tortoise >= 1.0 está disponible."""
+    try:
+        from tortoise.context import TortoiseContext, get_current_context  # type: ignore
+
+        return TortoiseContext, get_current_context
+    except (ImportError, AttributeError):
+        return None, None
+
+
+def get_current_orm_context() -> Any:
+    """Devuelve el ``TortoiseContext`` activo en el contexto actual o el retenido."""
+    _ctx_cls, get_current_context = _get_tortoise_context_api()
+    if callable(get_current_context):
+        try:
+            cur = get_current_context()
+            if cur is not None:
+                return cur
+        except Exception:
+            pass
+    return _active_orm_context
+
+
+def _context_has_open_connections(ctx: Any) -> bool:
+    if ctx is None:
+        return False
+    conns = getattr(ctx, "_connections", None)
+    if conns is None:
+        return False
+    if getattr(conns, "_db_config", None) is not None:
+        return True
+    storage = getattr(conns, "_storage", None)
+    return bool(storage)
+
+
+def _is_real_tortoise_close_fn(fn: Any) -> bool:
+    mod = getattr(fn, "__module__", "") or getattr(getattr(fn, "__func__", None), "__module__", "")
+    return isinstance(mod, str) and mod.startswith("tortoise")
+
+
+@contextlib.contextmanager
+def orm_lifecycle_context():
+    """
+    Crea y activa un ``TortoiseContext`` explícito y síncrono en la tarea propietaria
+    del ciclo de vida antes de crear tareas hijas (``init_orm``, ``bot.start``).
+
+    A diferencia de ``async with TortoiseContext()``, ``__exit__`` solo restaura el
+    ``ContextVar`` de forma síncrona (sin esperas asíncronas fuera de las 6 fases);
+    el cierre efectivo de conexiones ocurre únicamente en Fase 5 (``close_orm_if_needed()``).
+    """
+    global _active_orm_context
+    ctx_cls, _get_cur = _get_tortoise_context_api()
+    if ctx_cls is None:
+        yield None
+        return
+
+    ctx = ctx_cls()
+    prev_active = _active_orm_context
+    ctx.__enter__()
+    _active_orm_context = ctx
+    try:
+        yield ctx
+    finally:
+        if _active_orm_context is ctx:
+            _active_orm_context = prev_active
+        ctx.__exit__(None, None, None)
 
 
 def get_orm_state() -> ORMState:
@@ -32,39 +103,125 @@ def get_orm_state() -> ORMState:
 
 
 def reset_orm_state() -> None:
+    global _active_orm_context
     _orm_state.init_started = False
     _orm_state.connections_acquired = False
     _orm_state.schemas_ready = False
+    _active_orm_context = None
 
 
 async def close_orm_if_needed() -> bool:
-    """Cierra conexiones ORM si Tortoise adquirió recursos (incl. fallo parcial)."""
-    should_close = _orm_state.connections_acquired or bool(getattr(Tortoise, "_inited", False))
+    """
+    Cierra conexiones ORM si Tortoise adquirió recursos (incl. fallo parcial).
+
+    Evita falsos positivos en Tortoise >= 1.0: nunca reporta ``True`` si no existe
+    un contexto activo/retenido cuando se invoca la implementación real de Tortoise,
+    ni si las conexiones del contexto continúan abiertas tras el intento de cierre.
+    """
+    global _active_orm_context
+    ctx_cls, get_current_context = _get_tortoise_context_api()
+    current_ctx = None
+    if callable(get_current_context):
+        try:
+            current_ctx = get_current_context()
+        except Exception:
+            current_ctx = None
+    ctx = current_ctx if current_ctx is not None else _active_orm_context
+    ctx_open = _context_has_open_connections(ctx)
+    ctx_inited = bool(getattr(ctx, "_inited", False)) if ctx is not None else False
+
+    should_close = (
+        _orm_state.connections_acquired
+        or bool(getattr(Tortoise, "_inited", False))
+        or ctx_inited
+        or ctx_open
+    )
     if not should_close:
         return False
+
     try:
-        await Tortoise.close_connections()
-        logger.info("Conexión a la base de datos cerrada correctamente.")
-        return True
-    finally:
-        _orm_state.connections_acquired = False
-        _orm_state.schemas_ready = False
+        if ctx_cls is not None and ctx is not None:
+            if current_ctx is ctx:
+                await Tortoise.close_connections()
+            else:
+                await ctx.close_connections()
+            if _context_has_open_connections(ctx):
+                logger.warning(
+                    "Las conexiones ORM permanecen abiertas tras close_connections "
+                    "(code=orm_close_connections_still_open)."
+                )
+                return False
+            # TortoiseContext.close_connections() en 1.2.0 no limpia _inited/_apps.
+            try:
+                ctx._inited = False
+                ctx._apps = None
+            except Exception:
+                pass
+        elif ctx_cls is not None and ctx is None and _is_real_tortoise_close_fn(Tortoise.close_connections):
+            logger.warning(
+                "No hay TortoiseContext activo ni retenido para cerrar conexiones ORM "
+                "(code=orm_close_no_active_context)."
+            )
+            return False
+        else:
+            await Tortoise.close_connections()
+    except BaseException:
+        if ctx is not None and _context_has_open_connections(ctx):
+            raise
+        if ctx is None and _orm_state.connections_acquired:
+            raise
+        raise
+
+    _orm_state.connections_acquired = False
+    _orm_state.schemas_ready = False
+    if ctx is not None and _active_orm_context is ctx:
+        _active_orm_context = None
+    logger.info("Conexión a la base de datos cerrada correctamente.")
+    return True
 
 
-async def init_orm():
+async def init_orm(db_url: str | None = None, modules: dict | None = None):
+    global _active_orm_context
     _orm_state.init_started = True
     _orm_state.connections_acquired = False
     _orm_state.schemas_ready = False
+    effective_db_url = db_url if db_url is not None else "sqlite://db.sqlite3"  # o usa config.DATABASE_URL en tarea independiente
+    effective_modules = modules if modules is not None else {
+        "models": [
+            "data.models",
+            "modules.welcome_system",
+            "modules.auto_messages",
+            "modules.ticket_models",
+            "modules.ticket_settings",
+        ]
+    }
+    _ctx_cls, get_current_context = _get_tortoise_context_api()
+    if callable(get_current_context):
+        try:
+            existing_ctx = get_current_context()
+            if existing_ctx is not None:
+                _active_orm_context = existing_ctx
+        except Exception:
+            pass
     try:
-        await Tortoise.init(
-            db_url="sqlite://db.sqlite3",  # o usa config.DATABASE_URL si defines ahí la ruta
-            modules={"models": ["data.models", "modules.welcome_system", "modules.auto_messages", "modules.ticket_models", "modules.ticket_settings"]}
+        ret_ctx = await Tortoise.init(
+            db_url=effective_db_url,
+            modules=effective_modules,
         )
+        if ret_ctx is not None:
+            _active_orm_context = ret_ctx
         _orm_state.connections_acquired = True
         await Tortoise.generate_schemas()
         _orm_state.schemas_ready = True
+        return ret_ctx
     except BaseException:
-        if _orm_state.connections_acquired or bool(getattr(Tortoise, "_inited", False)):
+        cur_ctx = get_current_orm_context()
+        if (
+            _orm_state.connections_acquired
+            or bool(getattr(Tortoise, "_inited", False))
+            or _context_has_open_connections(cur_ctx)
+            or bool(getattr(cur_ctx, "_inited", False))
+        ):
             try:
                 await close_orm_if_needed()
             except Exception as cleanup_exc:

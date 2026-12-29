@@ -8,7 +8,7 @@ import time
 from typing import Any, Awaitable, Callable, Optional
 
 import config
-from data.database import close_orm_if_needed, init_orm
+from data.database import close_orm_if_needed, init_orm, orm_lifecycle_context
 from modules.bot_client import (
     auto_message_system,
     begin_client_shutdown,
@@ -406,87 +406,88 @@ async def run_bot_lifecycle(
         get_bot_task=lambda: bot_task,
     )
 
-    try:
-        logger.info("Iniciando MusicBot...")
+    with orm_lifecycle_context():
+        try:
+            logger.info("Iniciando MusicBot...")
 
-        # Fase de arranque: supervisar init_orm() frente a señales tempranas (T-P121-20)
-        if not coord.shutdown_requested:
-            init_task = asyncio.create_task(_init_orm(), name="startup:init_orm")
-            shutdown_wait_task = asyncio.create_task(
-                coord.wait_for_shutdown(), name="lifecycle:shutdown_wait"
-            )
-            done, _pending = await asyncio.wait(
-                {init_task, shutdown_wait_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if init_task not in done:
-                init_task.cancel()
-                done_init, pending_init = await asyncio.wait({init_task}, timeout=0.5)
-                if init_task in done_init:
-                    _consume_task_exception(init_task)
-                elif init_task in pending_init:
-                    init_task.add_done_callback(_consume_task_exception)
-                logger.info("Señal de apagado recibida durante inicialización de ORM.")
-            else:
-                exc = init_task.exception() if not init_task.cancelled() else None
-                if exc is not None:
-                    logger.error(
-                        "Error crítico inicializando ORM (code=startup_init_orm_error, exc=%s).",
-                        type(exc).__name__,
-                    )
-                    coord.mark_fatal_error(type(exc).__name__, source="startup_init_orm")
-
-        # Arrancar servidor HTTP interno solo tras init_orm y si no se pidió apagado (D2)
-        if not coord.shutdown_requested:
-            try:
-                _start_http()
-            except Exception as exc:
-                logger.error(
-                    "Error iniciando servidor HTTP interno (code=startup_http_error, exc=%s).",
-                    type(exc).__name__,
-                )
-                coord.mark_fatal_error(type(exc).__name__, source="startup_http_server")
-
-        # Supervisar bot.start() frente a solicitud de apagado
-        if not coord.shutdown_requested:
-            bot_task = asyncio.create_task(_start_bot(), name="lifecycle:bot_start")
-            if shutdown_wait_task is None or shutdown_wait_task.done():
+            # Fase de arranque: supervisar init_orm() frente a señales tempranas (T-P121-20)
+            if not coord.shutdown_requested:
+                init_task = asyncio.create_task(_init_orm(), name="startup:init_orm")
                 shutdown_wait_task = asyncio.create_task(
                     coord.wait_for_shutdown(), name="lifecycle:shutdown_wait"
                 )
-            done, _pending = await asyncio.wait(
-                {bot_task, shutdown_wait_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if bot_task in done:
-                if bot_task.cancelled():
-                    coord.request_shutdown("bot_cancelled", reason="bot_start_cancelled", exit_code=0)
+                done, _pending = await asyncio.wait(
+                    {init_task, shutdown_wait_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if init_task not in done:
+                    init_task.cancel()
+                    done_init, pending_init = await asyncio.wait({init_task}, timeout=0.5)
+                    if init_task in done_init:
+                        _consume_task_exception(init_task)
+                    elif init_task in pending_init:
+                        init_task.add_done_callback(_consume_task_exception)
+                    logger.info("Señal de apagado recibida durante inicialización de ORM.")
                 else:
-                    exc = bot_task.exception()
+                    exc = init_task.exception() if not init_task.cancelled() else None
                     if exc is not None:
                         logger.error(
-                            "Error crítico en el bot (code=bot_runtime_error, exc=%s).",
+                            "Error crítico inicializando ORM (code=startup_init_orm_error, exc=%s).",
                             type(exc).__name__,
                         )
-                        coord.mark_fatal_error(type(exc).__name__, source="bot_runtime_error")
+                        coord.mark_fatal_error(type(exc).__name__, source="startup_init_orm")
+
+            # Arrancar servidor HTTP interno solo tras init_orm y si no se pidió apagado (D2)
+            if not coord.shutdown_requested:
+                try:
+                    _start_http()
+                except Exception as exc:
+                    logger.error(
+                        "Error iniciando servidor HTTP interno (code=startup_http_error, exc=%s).",
+                        type(exc).__name__,
+                    )
+                    coord.mark_fatal_error(type(exc).__name__, source="startup_http_server")
+
+            # Supervisar bot.start() frente a solicitud de apagado
+            if not coord.shutdown_requested:
+                bot_task = asyncio.create_task(_start_bot(), name="lifecycle:bot_start")
+                if shutdown_wait_task is None or shutdown_wait_task.done():
+                    shutdown_wait_task = asyncio.create_task(
+                        coord.wait_for_shutdown(), name="lifecycle:shutdown_wait"
+                    )
+                done, _pending = await asyncio.wait(
+                    {bot_task, shutdown_wait_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if bot_task in done:
+                    if bot_task.cancelled():
+                        coord.request_shutdown("bot_cancelled", reason="bot_start_cancelled", exit_code=0)
                     else:
-                        coord.request_shutdown("bot_returned", reason="bot_start_returned", exit_code=0)
-    except Exception as exc:
-        logger.error(
-            "Error crítico en ciclo de vida del bot (code=lifecycle_error, exc=%s).",
-            type(exc).__name__,
-        )
-        coord.mark_fatal_error(type(exc).__name__, source="lifecycle_error")
-    finally:
-        if shutdown_wait_task is not None and not shutdown_wait_task.done():
-            shutdown_wait_task.cancel()
-            try:
-                await asyncio.wait({shutdown_wait_task}, timeout=0.05)
-            except Exception:
-                pass
-        report = await coord.execute_shutdown(shutdown_phases)
-        coord.restore_signal_handlers()
-        register_shutdown_coordinator(None)
+                        exc = bot_task.exception()
+                        if exc is not None:
+                            logger.error(
+                                "Error crítico en el bot (code=bot_runtime_error, exc=%s).",
+                                type(exc).__name__,
+                            )
+                            coord.mark_fatal_error(type(exc).__name__, source="bot_runtime_error")
+                        else:
+                            coord.request_shutdown("bot_returned", reason="bot_start_returned", exit_code=0)
+        except Exception as exc:
+            logger.error(
+                "Error crítico en ciclo de vida del bot (code=lifecycle_error, exc=%s).",
+                type(exc).__name__,
+            )
+            coord.mark_fatal_error(type(exc).__name__, source="lifecycle_error")
+        finally:
+            if shutdown_wait_task is not None and not shutdown_wait_task.done():
+                shutdown_wait_task.cancel()
+                try:
+                    await asyncio.wait({shutdown_wait_task}, timeout=0.05)
+                except Exception:
+                    pass
+            report = await coord.execute_shutdown(shutdown_phases)
+            coord.restore_signal_handlers()
+            register_shutdown_coordinator(None)
 
     return report
 

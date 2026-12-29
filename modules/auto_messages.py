@@ -45,31 +45,61 @@ class AutoMessageSystem:
                     pass
         return len(to_cancel)
     
-    async def load_auto_messages(self):
-        """Carga todos los mensajes automáticos desde la base de datos"""
+    async def load_auto_messages(self) -> bool:
+        """Carga mensajes automáticos y triggers desde BD de forma atómica e idempotente."""
         if self._shutting_down:
-            return
+            return False
         try:
-            # Este método se llamará al iniciar el bot
-            # Carga los mensajes automáticos programados
-            auto_messages = await AutoMessage.get_all_active()
-            
-            for msg in auto_messages:
-                self._schedule_auto_message(msg)
-                
-            # Carga los triggers de palabras clave
-            triggers = await KeywordTrigger.get_all_active()
-            
-            for trigger in triggers:
-                if trigger.guild_id not in self.keyword_triggers:
-                    self.keyword_triggers[trigger.guild_id] = []
-                    
-                self.keyword_triggers[trigger.guild_id].append(trigger)
-                
-            logger.info(f"Sistema de mensajes automáticos cargado: {len(auto_messages)} mensajes temporales, {len(triggers)} triggers de palabras")
-            
+            # Fetch completo antes de mutar el estado en memoria (cero cargas parciales).
+            auto_messages = list(await AutoMessage.get_all_active())
+            triggers = list(await KeywordTrigger.get_all_active())
         except Exception as e:
-            logger.error(f"Error al cargar mensajes automáticos: {str(e)}")
+            logger.error(
+                "Error al cargar mensajes automáticos (code=auto_messages_load_error, exc=%s).",
+                type(e).__name__,
+            )
+            raise
+
+        if self._shutting_down:
+            return False
+
+        # Reconstruir caché de triggers sin duplicados por (guild_id, id).
+        new_triggers: dict = {}
+        seen_trigger_ids: dict = {}
+        for trigger in triggers:
+            guild_id = trigger.guild_id
+            bucket = new_triggers.setdefault(guild_id, [])
+            seen = seen_trigger_ids.setdefault(guild_id, set())
+            trig_id = getattr(trigger, "id", None)
+            if trig_id is not None:
+                if trig_id in seen:
+                    continue
+                seen.add(trig_id)
+            bucket.append(trigger)
+        self.keyword_triggers = new_triggers
+
+        # Deduplicar mensajes programados por canal (conservando la última entrada).
+        dedup_messages: dict = {}
+        for msg in auto_messages:
+            dedup_messages[msg.channel_id] = msg
+
+        # Cancelar tareas previas antes de reprogramar para evitar duplicados/huérfanas.
+        old_tasks = list(self.timed_tasks.values())
+        self.timed_tasks.clear()
+        for old_task in old_tasks:
+            if old_task is not None and not old_task.done():
+                old_task.cancel()
+
+        for msg in dedup_messages.values():
+            self._schedule_auto_message(msg)
+
+        loaded_triggers_count = sum(len(v) for v in new_triggers.values())
+        logger.info(
+            "Sistema de mensajes automáticos cargado: %d mensajes temporales, %d triggers de palabras",
+            len(dedup_messages),
+            loaded_triggers_count,
+        )
+        return True
     
     def _schedule_auto_message(self, auto_message):
         """
