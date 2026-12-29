@@ -184,6 +184,26 @@ class CookieMonitor:
         if self._task:
             self._task.cancel()
 
+    async def stop_and_wait(self, timeout: float = 0.5) -> bool:
+        """Cancela y espera de forma acotada a que finalice la tarea de monitoreo."""
+        task = self._task
+        if task is None:
+            return True
+        if not task.done():
+            task.cancel()
+            done, _pending = await asyncio.wait({task}, timeout=max(0.01, float(timeout)))
+            if task in done:
+                try:
+                    if not task.cancelled():
+                        _ = task.exception()
+                except (asyncio.CancelledError, Exception):
+                    pass
+                self._task = None
+                return True
+            return False
+        self._task = None
+        return True
+
     async def _monitor_loop(self):
         # Verificar inmediatamente al arrancar
         await self._check_and_notify()

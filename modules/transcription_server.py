@@ -21,7 +21,8 @@ import logging
 import os
 import threading
 import time
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
+from werkzeug.serving import make_server
 
 import config
 from modules.intent_processor import IntentProcessor
@@ -56,6 +57,90 @@ LEDGER_MAX_ENTRIES = 500
 
 _ledger_lock = threading.Lock()
 _request_ledger: dict[str, dict] = {}
+
+_REAL_THREAD_TYPE = threading.Thread
+
+_server_lock = threading.Lock()
+_server = None
+_server_thread: threading.Thread | None = None
+_server_port: int | None = None
+_shutting_down: bool = False
+_inflight_count: int = 0
+_inflight_zero = threading.Event()
+_inflight_zero.set()
+_active_dispatches: dict[concurrent.futures.Future, tuple[threading.Event, threading.Lock]] = {}
+
+
+def is_shutting_down() -> bool:
+    with _server_lock:
+        return _shutting_down
+
+
+def get_inflight_count() -> int:
+    with _server_lock:
+        return _inflight_count
+
+
+def get_server_port() -> int | None:
+    with _server_lock:
+        return _server_port
+
+
+def begin_transcription_shutdown() -> None:
+    """Cierra la compuerta de admisión HTTP (las nuevas peticiones reciben 503)."""
+    global _shutting_down
+    with _server_lock:
+        _shutting_down = True
+
+
+def cancel_inflight_dispatches() -> int:
+    """Señaliza cancelación en los despachos HTTP en vuelo hacia bot.loop."""
+    with _server_lock:
+        items = list(_active_dispatches.items())
+    cancelled = 0
+    for fut, (cancel_ev, gate_lk) in items:
+        with gate_lk:
+            cancel_ev.set()
+        if not fut.done():
+            fut.cancel()
+            cancelled += 1
+    return cancelled
+
+
+def reset_shutdown_state() -> None:
+    """Restaura el estado de apagado HTTP (útil para aislamiento en tests)."""
+    global _server, _server_thread, _server_port, _shutting_down, _inflight_count
+    with _server_lock:
+        _server = None
+        _server_thread = None
+        _server_port = None
+        _shutting_down = False
+        _inflight_count = 0
+        _active_dispatches.clear()
+        _inflight_zero.set()
+
+
+@app.before_request
+def _shutdown_gate_and_track():
+    global _inflight_count
+    with _server_lock:
+        if _shutting_down:
+            return jsonify({"error": "Servidor en proceso de apagado.", "status": "shutting_down"}), 503
+        _inflight_count += 1
+        _inflight_zero.clear()
+    g._p121_tracked = True
+    return None
+
+
+@app.teardown_request
+def _release_inflight_tracking(_exc):
+    global _inflight_count
+    if getattr(g, "_p121_tracked", False):
+        g._p121_tracked = False
+        with _server_lock:
+            _inflight_count = max(0, _inflight_count - 1)
+            if _inflight_count == 0:
+                _inflight_zero.set()
 
 
 def _get_configured_token() -> str:
@@ -312,6 +397,7 @@ def handle_transcription():
     gate_lock = threading.Lock()
     exec_state = {"started_execution": False, "aborted_before_execution": False}
 
+    future = None
     try:
         future = asyncio.run_coroutine_threadsafe(
             _process_and_handle(
@@ -319,12 +405,39 @@ def handle_transcription():
             ),
             bot.loop,
         )
+        with _server_lock:
+            _active_dispatches[future] = (cancel_event, gate_lock)
         outcome = future.result(timeout=REQUEST_TIMEOUT_S)
+    except concurrent.futures.CancelledError:
+        with gate_lock:
+            cancel_event.set()
+            started = exec_state["started_execution"]
+        with _ledger_lock:
+            if started:
+                _request_ledger[req_id] = {
+                    "state": "TIMED_OUT_UNCERTAIN",
+                    "updated_at": time.monotonic(),
+                    "payload": {
+                        "error": "Servidor en proceso de apagado durante la ejecución.",
+                        "status": "timeout_uncertain",
+                        "request_id": req_id,
+                    },
+                    "http_code": 503,
+                    "payload_hash": payload_hash,
+                }
+            else:
+                _request_ledger.pop(req_id, None)
+        return jsonify({
+            "error": "Servidor en proceso de apagado.",
+            "status": "shutting_down",
+            "request_id": req_id,
+        }), 503
     except concurrent.futures.TimeoutError:
         with gate_lock:
             cancel_event.set()
             started = exec_state["started_execution"]
-        future.cancel()
+        if future is not None:
+            future.cancel()
 
         ledger_state = "TIMED_OUT_UNCERTAIN" if started else "ABORTED"
         status_label = "timeout_uncertain" if started else "timeout_aborted"
@@ -354,6 +467,10 @@ def handle_transcription():
         with _ledger_lock:
             _request_ledger.pop(req_id, None)
         return jsonify({"error": "Error interno procesando transcripción."}), 500
+    finally:
+        if future is not None:
+            with _server_lock:
+                _active_dispatches.pop(future, None)
 
     http_code = 200 if outcome.get("accepted") else 400
     payload = dict(outcome)
@@ -369,12 +486,58 @@ def handle_transcription():
     return jsonify(payload), http_code
 
 
-def run_server():
-    app.run(host="127.0.0.1", port=5050, use_reloader=False)
+def _run_werkzeug_server(
+    host: str,
+    port: int,
+    poll_interval: float,
+    ready_event: threading.Event,
+    startup_error: list[str | None],
+) -> None:
+    global _server, _server_port
+    srv = None
+    try:
+        srv = make_server(host, port, app, threaded=True)
+        with _server_lock:
+            _server = srv
+            _server_port = srv.server_port
+        ready_event.set()
+        srv.serve_forever(poll_interval=poll_interval)
+    except Exception as exc:
+        startup_error[0] = type(exc).__name__
+        logger.error(
+            "Error iniciando servidor HTTP interno (code=transcription_server_start_error, exc=%s).",
+            type(exc).__name__,
+        )
+        ready_event.set()
+    finally:
+        if srv is not None:
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        with _server_lock:
+            if _server is srv:
+                _server = None
+                _server_port = None
 
 
-def start_transcription_server(bot_ref, music_player_ref, voice_command_handler_ref=None):
-    global bot, music_player, voice_command_handler
+def run_server(host: str = "127.0.0.1", port: int = 5050, poll_interval: float = 0.1) -> None:
+    ready_event = threading.Event()
+    startup_error: list[str | None] = [None]
+    _run_werkzeug_server(host, port, poll_interval, ready_event, startup_error)
+
+
+def start_transcription_server(
+    bot_ref,
+    music_player_ref,
+    voice_command_handler_ref=None,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 5050,
+    poll_interval: float = 0.1,
+    wait_ready_timeout: float = 2.0,
+):
+    global bot, music_player, voice_command_handler, _server_thread, _shutting_down
     bot = bot_ref
     music_player = music_player_ref
     handler = (
@@ -391,5 +554,106 @@ def start_transcription_server(bot_ref, music_player_ref, voice_command_handler_
         music_player_ref.register_voice_command_handler(handler)
     voice_command_handler = handler
 
-    thread = threading.Thread(target=run_server, name="transcription-http", daemon=True)
+    with _server_lock:
+        _shutting_down = False
+
+    ready_event = threading.Event()
+    startup_error: list[str | None] = [None]
+    thread = threading.Thread(
+        target=_run_werkzeug_server,
+        args=(host, port, poll_interval, ready_event, startup_error),
+        name="transcription-http",
+        daemon=True,
+    )
+    with _server_lock:
+        _server_thread = thread
     thread.start()
+    if isinstance(thread, _REAL_THREAD_TYPE):
+        ready_event.wait(timeout=max(0.1, float(wait_ready_timeout)))
+        if startup_error[0] is not None:
+            raise RuntimeError(f"transcription_server_start_error:{startup_error[0]}")
+    return thread
+
+
+def stop_transcription_server(*, drain_timeout: float = 0.5, stop_timeout: float = 0.5) -> dict:
+    """
+    Apagado ordenado e idempotente del servidor HTTP interno (Werkzeug).
+    No debe ejecutarse directamente en el hilo del event loop si se requiere
+    evitar bloquearlo; usar ``stop_transcription_server_async()`` desde asyncio.
+    """
+    global _server, _server_thread, _server_port
+    t0 = time.monotonic()
+    begin_transcription_shutdown()
+
+    if drain_timeout > 0:
+        _inflight_zero.wait(timeout=float(drain_timeout))
+    if get_inflight_count() > 0:
+        cancel_inflight_dispatches()
+        _inflight_zero.wait(timeout=min(0.2, max(0.05, float(stop_timeout) * 0.4)))
+
+    with _server_lock:
+        srv = _server
+        thread = _server_thread
+        _server = None
+        _server_thread = None
+        _server_port = None
+
+    if srv is not None:
+        try:
+            srv.shutdown()
+        except Exception as exc:
+            logger.warning(
+                "Error deteniendo servidor Werkzeug (code=transcription_server_stop_error, exc=%s).",
+                type(exc).__name__,
+            )
+        try:
+            srv.server_close()
+        except Exception:
+            pass
+
+    if thread is not None and isinstance(thread, _REAL_THREAD_TYPE) and thread.is_alive():
+        thread.join(timeout=max(0.05, float(stop_timeout)))
+
+    thread_alive = bool(
+        thread is not None and isinstance(thread, _REAL_THREAD_TYPE) and thread.is_alive()
+    )
+    return {
+        "stopped": not thread_alive,
+        "inflight_remaining": get_inflight_count(),
+        "thread_alive": thread_alive,
+        "shutdown_ms": round((time.monotonic() - t0) * 1000.0, 2),
+    }
+
+
+async def stop_transcription_server_async(
+    *,
+    drain_timeout: float = 0.5,
+    stop_timeout: float = 0.5,
+) -> dict:
+    """
+    Ejecuta ``stop_transcription_server()`` en un hilo auxiliar dedicado (sin depender
+    del default executor y sin bloquear el event loop).
+    """
+    loop = asyncio.get_running_loop()
+    done_ev = asyncio.Event()
+    holder: dict[str, dict] = {}
+
+    def _worker() -> None:
+        try:
+            holder["result"] = stop_transcription_server(
+                drain_timeout=drain_timeout,
+                stop_timeout=stop_timeout,
+            )
+        finally:
+            try:
+                loop.call_soon_threadsafe(done_ev.set)
+            except RuntimeError:
+                pass
+
+    stopper = threading.Thread(target=_worker, name="transcription-http-stopper", daemon=True)
+    stopper.start()
+    await done_ev.wait()
+    return holder.get(
+        "result",
+        {"stopped": False, "inflight_remaining": get_inflight_count(), "thread_alive": True, "shutdown_ms": 0.0},
+    )

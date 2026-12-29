@@ -4,20 +4,76 @@ import asyncio
 import logging
 import os
 import json
+from dataclasses import dataclass
 from datetime import datetime
 import config
 from utils.error_handler import log_exception
 from tortoise import Tortoise
 
-async def init_orm():
-    await Tortoise.init(
-        db_url="sqlite://db.sqlite3",  # o usa config.DATABASE_URL si defines ahí la ruta
-        modules={"models": ["data.models", "modules.welcome_system", "modules.auto_messages", "modules.ticket_models", "modules.ticket_settings"]}
-
-    )
-    await Tortoise.generate_schemas()
-
 logger = logging.getLogger('musicbot.database')
+
+
+@dataclass
+class ORMState:
+    init_started: bool = False
+    connections_acquired: bool = False
+    schemas_ready: bool = False
+
+
+_orm_state = ORMState()
+
+
+def get_orm_state() -> ORMState:
+    return ORMState(
+        init_started=_orm_state.init_started,
+        connections_acquired=_orm_state.connections_acquired,
+        schemas_ready=_orm_state.schemas_ready,
+    )
+
+
+def reset_orm_state() -> None:
+    _orm_state.init_started = False
+    _orm_state.connections_acquired = False
+    _orm_state.schemas_ready = False
+
+
+async def close_orm_if_needed() -> bool:
+    """Cierra conexiones ORM si Tortoise adquirió recursos (incl. fallo parcial)."""
+    should_close = _orm_state.connections_acquired or bool(getattr(Tortoise, "_inited", False))
+    if not should_close:
+        return False
+    try:
+        await Tortoise.close_connections()
+        logger.info("Conexión a la base de datos cerrada correctamente.")
+        return True
+    finally:
+        _orm_state.connections_acquired = False
+        _orm_state.schemas_ready = False
+
+
+async def init_orm():
+    _orm_state.init_started = True
+    _orm_state.connections_acquired = False
+    _orm_state.schemas_ready = False
+    try:
+        await Tortoise.init(
+            db_url="sqlite://db.sqlite3",  # o usa config.DATABASE_URL si defines ahí la ruta
+            modules={"models": ["data.models", "modules.welcome_system", "modules.auto_messages", "modules.ticket_models", "modules.ticket_settings"]}
+        )
+        _orm_state.connections_acquired = True
+        await Tortoise.generate_schemas()
+        _orm_state.schemas_ready = True
+    except BaseException:
+        if _orm_state.connections_acquired or bool(getattr(Tortoise, "_inited", False)):
+            try:
+                await close_orm_if_needed()
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "Error cerrando ORM tras fallo parcial de inicialización "
+                    "(code=orm_partial_init_cleanup_error, exc=%s).",
+                    type(cleanup_exc).__name__,
+                )
+        raise
 
 # Inicializar base de datos
 def _init_db():

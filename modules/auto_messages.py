@@ -22,9 +22,33 @@ class AutoMessageSystem:
         self.keyword_triggers = {}  # Para almacenar triggers por servidor {guild_id: [triggers]}
         self.last_triggered = {}  # Para controlar cooldowns {guild_id+keyword: datetime}
         self.cooldown = 60  # Cooldown en segundos para evitar spam de palabras clave
+        self._shutting_down = False
+
+    def reset_shutdown_state(self):
+        self._shutting_down = False
+
+    async def stop_all(self, timeout: float = 0.5) -> int:
+        """Bloquea nuevas cargas/programaciones, cancela tareas periódicas y espera acotadamente."""
+        self._shutting_down = True
+        tasks = list(self.timed_tasks.values())
+        self.timed_tasks.clear()
+        to_cancel = [t for t in tasks if t is not None and not t.done()]
+        for task in to_cancel:
+            task.cancel()
+        if to_cancel:
+            done, _pending = await asyncio.wait(to_cancel, timeout=max(0.01, float(timeout)))
+            for task in done:
+                try:
+                    if not task.cancelled():
+                        _ = task.exception()
+                except (asyncio.CancelledError, Exception):
+                    pass
+        return len(to_cancel)
     
     async def load_auto_messages(self):
         """Carga todos los mensajes automáticos desde la base de datos"""
+        if self._shutting_down:
+            return
         try:
             # Este método se llamará al iniciar el bot
             # Carga los mensajes automáticos programados
@@ -54,6 +78,8 @@ class AutoMessageSystem:
         Args:
             auto_message: Objeto AutoMessage con la configuración
         """
+        if self._shutting_down:
+            return
         # Cancelar tarea existente si hay una para este canal
         if auto_message.channel_id in self.timed_tasks:
             self.timed_tasks[auto_message.channel_id].cancel()
