@@ -383,6 +383,7 @@ class VoiceReceiver:
         self._state: Literal["IDLE", "INITIALIZING", "ACTIVE", "CANCELLED", "FAILED"] = "IDLE"
         self._on_revoked = on_revoked
         self._allowed_users: set[int] = set(allowed_users) if allowed_users is not None else set()
+        self._user_transport_epochs: dict[int, int] = {}
         self._max_buffer_bytes: int = max(4, int(max_buffer_bytes))
         self._vsm: VoiceSessionManager = session_manager or voice_session_manager
         self._endpointing_config: EndpointingConfig = (
@@ -423,11 +424,15 @@ class VoiceReceiver:
             )
             if state is not BarrierState.COMMITTED:
                 return False
+            ep = self._vsm.get_voice_transport_epoch(guild_id, voice_client=self.voice_client)
+            if ep is not None:
+                self._user_transport_epochs[user_id] = ep
         self.authorize_user(user_id)
         return True
 
     def revoke_user(self, user_id: int) -> None:
         self._allowed_users.discard(user_id)
+        self._user_transport_epochs.pop(user_id, None)
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
         if guild_id is not None and self.voice_client is not None:
             self._vsm.revoke_voice_user_sync(
@@ -532,6 +537,7 @@ class VoiceReceiver:
         """Llamado por VoiceSessionManager si otra sesión (ej. /translate) toma el sink."""
         self._state = "CANCELLED"
         self._session_token = None
+        self._user_transport_epochs.clear()
         if self._sink:
             self._sink.cleanup()
             self._sink = None
@@ -542,6 +548,7 @@ class VoiceReceiver:
         """Detiene la captura y libera recursos de forma aislada e idempotente."""
         self._state = "CANCELLED"
         self._allowed_users.clear()
+        self._user_transport_epochs.clear()
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
         if guild_id is not None and self._session_token is not None:
             token = self._session_token
@@ -581,6 +588,31 @@ class VoiceReceiver:
         if user_id not in self._allowed_users:
             return None
 
+        guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
+        base_transport_epoch = self._user_transport_epochs.get(user_id)
+        if base_transport_epoch is None and guild_id is not None and self.voice_client is not None:
+            base_transport_epoch = self._vsm.get_voice_transport_epoch(
+                guild_id, voice_client=self.voice_client
+            )
+
+        def _transport_still_valid() -> bool:
+            if guild_id is None or self.voice_client is None:
+                return True
+            if not self._vsm.is_voice_user_authorized(
+                guild_id, user_id, voice_client=self.voice_client
+            ):
+                return False
+            if base_transport_epoch is not None:
+                cur_ep = self._vsm.get_voice_transport_epoch(
+                    guild_id, voice_client=self.voice_client
+                )
+                if cur_ep is not None and cur_ep != base_transport_epoch:
+                    return False
+            return True
+
+        if not _transport_still_valid():
+            return None
+
         base_gen = sink.get_user_generation(user_id)
         utt = await sink.wait_utterance(
             user_id,
@@ -597,6 +629,7 @@ class VoiceReceiver:
                 (is_cancelled_cb is not None and is_cancelled_cb())
                 or self._sink is not sink
                 or user_id not in self._allowed_users
+                or not _transport_still_valid()
                 or utt.generation != base_gen
                 or sink.get_user_generation(user_id) != base_gen
             ):
@@ -619,6 +652,7 @@ class VoiceReceiver:
                 (is_cancelled_cb is not None and is_cancelled_cb())
                 or self._sink is not sink
                 or user_id not in self._allowed_users
+                or not _transport_still_valid()
                 or sink.get_user_generation(user_id) != base_gen
             ):
                 zero_numpy_array(audio_16k)

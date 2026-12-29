@@ -1849,6 +1849,7 @@ class MusicPlayer:
         logger.info(f"Iniciando loop de captura de voz para usuario {user_id} en guild {guild_id}")
         voice_receiver: VoiceReceiver | None = None
         authorized_channel_id: int | None = None
+        base_transport_epoch: int | None = None
 
         def _still_owner() -> bool:
             if listen_gen is not None and self._listen_gen.get(key) != listen_gen:
@@ -1856,11 +1857,21 @@ class MusicPlayer:
             return bool(self.voice_command_mode.get(guild_id, {}).get(user_id, False))
 
         def _still_authorized() -> bool:
-            return _still_owner() and self._is_user_in_authorized_voice_channel(
+            if not _still_owner() or not self._is_user_in_authorized_voice_channel(
                 guild_id,
                 user_id,
                 expected_channel_id=authorized_channel_id,
-            )
+            ):
+                return False
+            vc_cur = self.voice_clients.get(guild_id)
+            if vc_cur is not None:
+                if not self._vsm.is_voice_user_authorized(guild_id, user_id, voice_client=vc_cur):
+                    return False
+                if base_transport_epoch is not None:
+                    cur_ep = self._vsm.get_voice_transport_epoch(guild_id, voice_client=vc_cur)
+                    if cur_ep is not None and cur_ep != base_transport_epoch:
+                        return False
+            return True
 
         try:
             if not _still_owner():
@@ -1897,6 +1908,11 @@ class MusicPlayer:
             init_vc_ch = getattr(init_vc, "channel", None) if init_vc is not None else None
             authorized_channel_id = getattr(init_vc_ch, "id", None) if init_vc_ch is not None else None
             await voice_receiver.start_recording(user_id)
+            base_transport_epoch = getattr(voice_receiver, "_user_transport_epochs", {}).get(user_id)
+            if base_transport_epoch is None and init_vc is not None:
+                base_transport_epoch = self._vsm.get_voice_transport_epoch(
+                    guild_id, voice_client=init_vc
+                )
 
             while _still_owner():
                 guild = self.bot.get_guild(guild_id)

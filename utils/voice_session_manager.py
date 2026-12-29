@@ -790,6 +790,19 @@ class VoiceSessionManager:
         )
         return state
 
+    def get_voice_transport_epoch(
+        self,
+        guild_id: int,
+        *,
+        voice_client: Any = None,
+    ) -> int | None:
+        """Devuelve la época de transporte (_transport_id) vigente del ConsentTransportGate, o None si no hay gate."""
+        vc = voice_client if voice_client is not None else self.voice_clients.get(guild_id)
+        gate = self._get_transport_gate(vc)
+        if gate is None:
+            return None
+        return gate.get_transport_id()
+
     def is_voice_user_authorized(
         self,
         guild_id: int,

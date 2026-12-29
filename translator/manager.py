@@ -97,7 +97,7 @@ class TranslatorSession:
         self.dropped_pending_utterances: int = 0
         self.dropped_pending_bytes: int = 0
         self._speech_tasks: set[asyncio.Task[Any]] = set()
-        self._tts_queue: asyncio.Queue[tuple[str, int, float, int, int | None]] = asyncio.Queue(
+        self._tts_queue: asyncio.Queue[tuple[Any, ...]] = asyncio.Queue(
             maxsize=MAX_DEFERRED_TTS
         )
         self._tts_task: asyncio.Task[Any] | None = None
@@ -105,6 +105,7 @@ class TranslatorSession:
         self._text_channel_id: int | None = None
         self._authorized_voice_channel_id: int | None = None
         self._user_text_channels: dict[tuple[int, int], int] = {}
+        self._user_transport_epochs: dict[tuple[int, int], int] = {}
         self._active_tts: _ActiveTTSPlayback | None = None
 
         # Métricas fail-closed thread-safe en cierre de loop
@@ -159,8 +160,9 @@ class TranslatorSession:
         user_id: int,
         job_token: int,
         consent_gen: int | None = None,
+        transport_epoch: int | None = None,
     ) -> None:
-        item = (audio_path, user_id, time.monotonic(), job_token, consent_gen)
+        item = (audio_path, user_id, time.monotonic(), job_token, consent_gen, transport_epoch)
         if self._tts_queue.full():
             try:
                 old_item = self._tts_queue.get_nowait()
@@ -478,6 +480,7 @@ class TranslatorSession:
         self._session_token = None
         self._bump_all_consent_generations()
         self._user_text_channels.clear()
+        self._user_transport_epochs.clear()
         self._text_channel_id = None
         self._authorized_voice_channel_id = None
         self._stop_active_tts_if_matches()
@@ -509,6 +512,7 @@ class TranslatorSession:
         self._bump_all_consent_generations()
         self._active_users.clear()
         self._user_text_channels.clear()
+        self._user_transport_epochs.clear()
         self._text_channel_id = None
         self._authorized_voice_channel_id = None
         self._stop_active_tts_if_matches()
@@ -598,12 +602,20 @@ class TranslatorSession:
             and (cur_ch != text_channel_id)
         )
         vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
+        cur_epoch = (
+            self._vsm.get_voice_transport_epoch(self.guild_id, voice_client=vc)
+            if vc is not None
+            else None
+        )
+        bound_epoch = self._user_transport_epochs.get((user_id, cur_gen))
         transport_desynced = (vc is not None) and (
-            not self._vsm.is_voice_user_authorized(self.guild_id, user_id, voice_client=vc)
+            (not self._vsm.is_voice_user_authorized(self.guild_id, user_id, voice_client=vc))
+            or (cur_epoch is not None and bound_epoch is not None and cur_epoch != bound_epoch)
         )
         if not is_new_authorization and not destination_changed and not transport_desynced:
             return True
 
+        committed_epoch = cur_epoch
         if vc is not None:
             state = await self._vsm.authorize_voice_user(
                 self.guild_id,
@@ -614,11 +626,24 @@ class TranslatorSession:
             )
             if state is not BarrierState.COMMITTED:
                 return False
+            committed_epoch = self._vsm.get_voice_transport_epoch(self.guild_id, voice_client=vc)
 
-        self.add_user(user_id, text_channel_id=text_channel_id)
+        self.add_user(
+            user_id,
+            text_channel_id=text_channel_id,
+            force_gen_bump=transport_desynced,
+            transport_epoch=committed_epoch,
+        )
         return True
 
-    def add_user(self, user_id: int, *, text_channel_id: int | None = None):
+    def add_user(
+        self,
+        user_id: int,
+        *,
+        text_channel_id: int | None = None,
+        force_gen_bump: bool = False,
+        transport_epoch: int | None = None,
+    ):
         is_new_authorization = user_id not in self._active_users
         cur_gen = self._user_consent_gen.get(user_id, 0)
         cur_ch = self._user_text_channels.get((user_id, cur_gen))
@@ -627,26 +652,44 @@ class TranslatorSession:
             and (text_channel_id is not None)
             and (cur_ch != text_channel_id)
         )
-        if is_new_authorization or destination_changed:
+        if is_new_authorization or destination_changed or force_gen_bump:
             new_gen = cur_gen + 1
             if self.sink is not None:
                 new_gen = max(new_gen, self.sink.get_user_generation(user_id) + 1)
             self._user_consent_gen[user_id] = new_gen
-            if destination_changed:
+            if destination_changed or force_gen_bump:
                 for k in [
                     k for k in self._user_text_channels.keys() if k[0] == user_id and k[1] < new_gen
                 ]:
                     self._user_text_channels.pop(k, None)
+                for k in [
+                    k for k in self._user_transport_epochs.keys() if k[0] == user_id and k[1] < new_gen
+                ]:
+                    self._user_transport_epochs.pop(k, None)
                 self._stop_active_tts_if_matches(user_id=user_id, max_gen_exclusive=new_gen)
                 self._wipe_pending_speech(user_id, max_gen_exclusive=new_gen)
                 self._cancel_user_workers(user_id, max_gen_exclusive=new_gen)
-            bound_ch = text_channel_id if text_channel_id is not None else (
-                self._text_channel_id if is_new_authorization else None
-            )
+            if text_channel_id is not None:
+                bound_ch = text_channel_id
+            elif force_gen_bump and not is_new_authorization:
+                bound_ch = cur_ch
+            elif is_new_authorization:
+                bound_ch = self._text_channel_id
+            else:
+                bound_ch = None
             if bound_ch is not None:
                 self._user_text_channels[(user_id, new_gen)] = bound_ch
+            eff_epoch = transport_epoch
+            if eff_epoch is None:
+                vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
+                if vc is not None:
+                    eff_epoch = self._vsm.get_voice_transport_epoch(self.guild_id, voice_client=vc)
+            if eff_epoch is not None:
+                self._user_transport_epochs[(user_id, new_gen)] = eff_epoch
         else:
             new_gen = cur_gen
+            if transport_epoch is not None and (user_id, new_gen) not in self._user_transport_epochs:
+                self._user_transport_epochs[(user_id, new_gen)] = transport_epoch
         self._active_users.add(user_id)
         if self.sink:
             self.sink.sync_user_generation(user_id, new_gen)
@@ -663,6 +706,8 @@ class TranslatorSession:
         self._active_users.discard(user_id)
         for k in [k for k in self._user_text_channels.keys() if k[0] == user_id]:
             self._user_text_channels.pop(k, None)
+        for k in [k for k in self._user_transport_epochs.keys() if k[0] == user_id]:
+            self._user_transport_epochs.pop(k, None)
         self._stop_active_tts_if_matches(user_id=user_id, max_gen_exclusive=new_gen)
         self._wipe_pending_speech(user_id, max_gen_exclusive=new_gen)
         self._cancel_user_workers(user_id, max_gen_exclusive=new_gen)
@@ -774,6 +819,7 @@ class TranslatorSession:
         user_id: int,
         job_token: int | None,
         consent_gen: int | None = None,
+        transport_epoch: int | None = None,
     ) -> bool:
         if (
             self._revoked
@@ -787,6 +833,24 @@ class TranslatorSession:
             return False
         if not self._is_user_in_authorized_voice_channel(user_id):
             return False
+        vc = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
+        if vc is not None:
+            if not self._vsm.is_voice_user_authorized(self.guild_id, user_id, voice_client=vc):
+                return False
+            cur_epoch = self._vsm.get_voice_transport_epoch(self.guild_id, voice_client=vc)
+            if cur_epoch is not None:
+                eff_gen = (
+                    consent_gen
+                    if consent_gen is not None
+                    else self._user_consent_gen.get(user_id, 0)
+                )
+                expected_epoch = (
+                    transport_epoch
+                    if transport_epoch is not None
+                    else self._user_transport_epochs.get((user_id, eff_gen))
+                )
+                if expected_epoch is not None and cur_epoch != expected_epoch:
+                    return False
         return True
 
     def _is_job_cancelled(
@@ -794,9 +858,10 @@ class TranslatorSession:
         user_id: int,
         session_token: int | None = None,
         consent_gen: int | None = None,
+        transport_epoch: int | None = None,
     ) -> bool:
         token_to_check = session_token if session_token is not None else self._session_token
-        return not self._is_current(user_id, token_to_check, consent_gen)
+        return not self._is_current(user_id, token_to_check, consent_gen, transport_epoch)
 
     def _is_user_cancelled(self, user_id: int) -> bool:
         return self._is_job_cancelled(user_id, self._session_token)
@@ -842,7 +907,16 @@ class TranslatorSession:
         effective_gen = (
             self._user_consent_gen.get(user_id, 0) if consent_gen is None else int(consent_gen)
         )
-        if job_token is None or not self._is_current(user_id, job_token, effective_gen):
+        job_transport_epoch = self._user_transport_epochs.get((user_id, effective_gen))
+        if job_transport_epoch is None:
+            vc_cur = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
+            if vc_cur is not None:
+                job_transport_epoch = self._vsm.get_voice_transport_epoch(
+                    self.guild_id, voice_client=vc_cur
+                )
+        if job_token is None or not self._is_current(
+            user_id, job_token, effective_gen, job_transport_epoch
+        ):
             zero_bytearray(pcm_ba)
             return
 
@@ -863,7 +937,7 @@ class TranslatorSession:
             while True:
                 if current_pcm is None:
                     q = self._pending_speech.get(wkey)
-                    if q and self._is_current(user_id, job_token, effective_gen):
+                    if q and self._is_current(user_id, job_token, effective_gen, job_transport_epoch):
                         current_pcm = q.popleft()
                         rem = max(0, self._pending_speech_bytes.get(wkey, 0) - len(current_pcm))
                         if rem > 0 and q:
@@ -876,7 +950,7 @@ class TranslatorSession:
                         self._wipe_pending_speech(exact_key=wkey)
                         break
 
-                if not self._is_current(user_id, job_token, effective_gen):
+                if not self._is_current(user_id, job_token, effective_gen, job_transport_epoch):
                     zero_bytearray(current_pcm)
                     current_pcm = None
                     self._wipe_pending_speech(exact_key=wkey)
@@ -886,7 +960,7 @@ class TranslatorSession:
                 audio_array = None
                 try:
                     settings = await get_user_settings(user_id)
-                    if not self._is_current(user_id, job_token, effective_gen):
+                    if not self._is_current(user_id, job_token, effective_gen, job_transport_epoch):
                         self._wipe_pending_speech(exact_key=wkey)
                         return
                     target_lang = settings.get("target_lang", "es")
@@ -918,19 +992,21 @@ class TranslatorSession:
                         self._inflight_speech_bytes.pop(wkey, None)
                     _release_dsp_op()
                     whisper_prompt = await build_whisper_prompt(user_id) if save_history_enabled else ""
-                    if not self._is_current(user_id, job_token, effective_gen):
+                    if not self._is_current(user_id, job_token, effective_gen, job_transport_epoch):
                         self._wipe_pending_speech(exact_key=wkey)
                         return
 
                     stt_result = await stt.transcribe(
                         audio_array,
                         initial_prompt=whisper_prompt,
-                        is_cancelled_cb=lambda: not self._is_current(user_id, job_token, effective_gen),
+                        is_cancelled_cb=lambda: not self._is_current(
+                            user_id, job_token, effective_gen, job_transport_epoch
+                        ),
                     )
                     zero_numpy_array(audio_array)
                     audio_array = None
                     self._inflight_speech_bytes.pop(wkey, None)
-                    if not self._is_current(user_id, job_token, effective_gen):
+                    if not self._is_current(user_id, job_token, effective_gen, job_transport_epoch):
                         self._wipe_pending_speech(exact_key=wkey)
                         return
 
@@ -959,7 +1035,7 @@ class TranslatorSession:
                         source_lang=detected_lang,
                         user_id=user_id,
                     )
-                    if not self._is_current(user_id, job_token, effective_gen):
+                    if not self._is_current(user_id, job_token, effective_gen, job_transport_epoch):
                         self._wipe_pending_speech(exact_key=wkey)
                         return
 
@@ -986,8 +1062,9 @@ class TranslatorSession:
                         deferred_tts=deferred,
                         job_token=job_token,
                         consent_gen=effective_gen,
+                        transport_epoch=job_transport_epoch,
                     )
-                    if not self._is_current(user_id, job_token, effective_gen):
+                    if not self._is_current(user_id, job_token, effective_gen, job_transport_epoch):
                         self._wipe_pending_speech(exact_key=wkey)
                         return
 
@@ -995,21 +1072,25 @@ class TranslatorSession:
                     voice_name = settings.get("voice_name") or get_voice_for_lang(target_lang)
                     audio_path = await tts.synthesize(translated, voice=voice_name)
 
-                    if not self._is_current(user_id, job_token, effective_gen):
+                    if not self._is_current(user_id, job_token, effective_gen, job_transport_epoch):
                         self._unlink_silent(audio_path)
                         self._wipe_pending_speech(exact_key=wkey)
                         return
 
                     if audio_path:
-                        self._enqueue_tts(audio_path, user_id, job_token, effective_gen)
+                        self._enqueue_tts(
+                            audio_path, user_id, job_token, effective_gen, job_transport_epoch
+                        )
 
                     # 5. Revalidar vigencia de sesión, generación Y consentimiento antes de persistir
-                    if not save_history_enabled or not self._is_current(user_id, job_token, effective_gen):
+                    if not save_history_enabled or not self._is_current(
+                        user_id, job_token, effective_gen, job_transport_epoch
+                    ):
                         continue
 
                     latest_settings = await get_user_settings(user_id)
                     if not bool(latest_settings.get("save_history", 0)) or not self._is_current(
-                        user_id, job_token, effective_gen
+                        user_id, job_token, effective_gen, job_transport_epoch
                     ):
                         continue
 
@@ -1130,7 +1211,12 @@ class TranslatorSession:
         """
         while True:
             try:
-                audio_path, user_id, enqueued_at, job_token, consent_gen = await self._tts_queue.get()
+                item = await self._tts_queue.get()
+                if len(item) == 6:
+                    audio_path, user_id, enqueued_at, job_token, consent_gen, transport_epoch = item
+                else:
+                    audio_path, user_id, enqueued_at, job_token, consent_gen = item
+                    transport_epoch = None
                 pb_token: int | None = None
                 vc_selected: Any = None
                 try:
@@ -1138,7 +1224,7 @@ class TranslatorSession:
                     while True:
                         vc_selected = self._vsm.voice_clients.get(self.guild_id) or self.voice_client
                         if (
-                            not self._is_current(user_id, job_token, consent_gen)
+                            not self._is_current(user_id, job_token, consent_gen, transport_epoch)
                             or vc_selected is None
                             or not vc_selected.is_connected()
                             or (time.monotonic() - enqueued_at) > TTS_MAX_HOLD_S
@@ -1158,7 +1244,7 @@ class TranslatorSession:
                     if (
                         expired
                         or pb_token is None
-                        or not self._is_current(user_id, job_token, consent_gen)
+                        or not self._is_current(user_id, job_token, consent_gen, transport_epoch)
                         or (time.monotonic() - enqueued_at) > TTS_MAX_HOLD_S
                     ):
                         logger.debug(f"[{user_id}] Clip TTS descartado o expirado esperando turno.")
@@ -1167,7 +1253,7 @@ class TranslatorSession:
                     source = None
                     active_tts: _ActiveTTSPlayback | None = None
                     try:
-                        if not self._is_current(user_id, job_token, consent_gen):
+                        if not self._is_current(user_id, job_token, consent_gen, transport_epoch):
                             logger.debug("[%s] Clip TTS revocado justo antes de play().", user_id)
                             continue
                         source = discord.FFmpegPCMAudio(audio_path)
@@ -1237,12 +1323,15 @@ class TranslatorSession:
         *,
         job_token: int | None = None,
         consent_gen: int | None = None,
+        transport_epoch: int | None = None,
     ):
         """Muestra la traduccion exclusivamente en el canal de texto vinculado a (user_id, consent_gen) (P0.13)."""
         effective_gen = (
             self._user_consent_gen.get(user_id, 0) if consent_gen is None else int(consent_gen)
         )
-        if job_token is not None and not self._is_current(user_id, job_token, effective_gen):
+        if job_token is not None and not self._is_current(
+            user_id, job_token, effective_gen, transport_epoch
+        ):
             return
         target_channel_id = self._user_text_channels.get((user_id, effective_gen))
         if not target_channel_id:
@@ -1268,7 +1357,9 @@ class TranslatorSession:
                 ):
                     return
 
-        if job_token is not None and not self._is_current(user_id, job_token, effective_gen):
+        if job_token is not None and not self._is_current(
+            user_id, job_token, effective_gen, transport_epoch
+        ):
             return
 
         try:
