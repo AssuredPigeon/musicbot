@@ -95,6 +95,52 @@ _ENYE_PLACEHOLDER = "\ue000"
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _URL_PREFIX_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_URL_DISALLOWED_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f<>\"'`«»{}\\|]")
+_ANY_SCHEME_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://")
+_MALFORMED_SCHEME_RE = re.compile(
+    r"(?:^|[\s<(\[\{\"'\x60«,:;])"
+    r"(?:"
+    r"(?:https?|ftp|ftps|ws|wss|file)\s*:(?:/|\\|[^\s]*\.[a-zA-Z]{2,}|//)"
+    r"|(?:javascript|mailto):\S"
+    r"|data:[\w/+.-]+[,;]"
+    r")",
+    re.IGNORECASE,
+)
+_PROTOCOL_RELATIVE_RE = re.compile(
+    r"(?:^|[\s<(\[\{\"'\x60«])//(?:[^\s/@]+@)?"
+    r"(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+|localhost|\[\S+\])"
+    r"(?::\d+)?(?:[/\?#][^\s<>)\]\}\"'\x60»]*)?(?=$|[\s>)\]\}\"'\x60»])"
+)
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*([^)\s]+)\s*\)")
+_BARE_WWW_RE = re.compile(
+    r"(?:^|[\s<(\[\{\"'\x60«])www\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"
+    r"(?::\d+)?(?:/[^\s<>)\]\}\"'\x60»]*)?(?=$|[\s>)\]\}\"'\x60»])",
+    re.IGNORECASE,
+)
+_BARE_PROVIDER_URL_RE = re.compile(
+    r"(?:^|[\s<(\[\{\"'\x60«])"
+    r"(?:(?:www\.|m\.|music\.)?youtube\.com|youtu\.be|open\.spotify\.com|(?:m\.)?soundcloud\.com)/\S+",
+    re.IGNORECASE,
+)
+_BARE_CREDS_URL_RE = re.compile(
+    r"(?:^|[\s<(\[\{\"'\x60«])(?!(?:mailto|javascript|data):)"
+    r"[^\s@/:]+:[^\s@/:]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"
+    r"(?::\d+)?(?:/\S*)?",
+    re.IGNORECASE,
+)
+_OUTER_WRAPPERS: tuple[tuple[str, str], ...] = (
+    ("<", ">"),
+    ("(", ")"),
+    ("[", "]"),
+    ('"', '"'),
+    ("'", "'"),
+    ("`", "`"),
+    ("«", "»"),
+)
+_UNSUPPORTED_INLINE_SCHEME_RE = re.compile(
+    r"(?:^|[\s<(\[\{\"'\x60«,:;])(?:javascript|mailto|data):",
+    re.IGNORECASE,
+)
 _CHAR_RUN_RE = re.compile(r"(.)\1{11,}", re.UNICODE)
 _REPEAT_SHORT_SUBSTR_RE = re.compile(r"(.{2,6})\1{5,}", re.UNICODE)
 
@@ -237,7 +283,7 @@ def validate_music_url(text: str, *, max_len: int = MAX_MUSIC_URL_CHARS) -> tupl
         return False, "empty_query"
     if len(raw) > max_len:
         return False, "url_too_long"
-    if _CONTROL_OR_SPACE_RE.search(raw):
+    if _URL_DISALLOWED_CHARS_RE.search(raw):
         return False, "url_malformed"
     try:
         parts = urlsplit(raw)
@@ -329,6 +375,184 @@ def _evaluate_segment_metadata(
     return None, metrics
 
 
+def _has_unbalanced_trailing_delim(raw: str) -> bool:
+    if raw.endswith(")") and raw.count(")") > raw.count("("):
+        return True
+    if raw.endswith("]") and raw.count("]") > raw.count("["):
+        return True
+    return False
+
+
+def _extract_single_wrapped_url(raw: str) -> str | None:
+    md_match = _MARKDOWN_LINK_RE.fullmatch(raw)
+    if md_match is not None:
+        return md_match.group(1).strip()
+    for left, right in _OUTER_WRAPPERS:
+        if len(raw) >= 2 and raw.startswith(left) and raw.endswith(right):
+            inner = raw[len(left) : len(raw) - len(right)].strip()
+            if inner and not _CONTROL_OR_SPACE_RE.search(inner):
+                return inner
+    return None
+
+
+def _candidate_has_credentials(text: str) -> bool:
+    if _BARE_CREDS_URL_RE.search(text):
+        return True
+    for m in _ANY_SCHEME_URL_RE.finditer(text):
+        end = m.start()
+        while end < len(text) and not _URL_DISALLOWED_CHARS_RE.match(text[end]):
+            end += 1
+        candidate = text[m.start() : end]
+        # Recortar delimitadores de cierre que queden pegados (ej. Markdown `)` o `]`).
+        while candidate and (
+            (candidate.endswith(")") and candidate.count(")") > candidate.count("("))
+            or (candidate.endswith("]") and candidate.count("]") > candidate.count("["))
+        ):
+            candidate = candidate[:-1]
+        try:
+            parts = urlsplit(candidate)
+        except ValueError:
+            continue
+        if parts.username is not None or parts.password is not None:
+            return True
+    return False
+
+
+def _inspect_url_query(
+    raw: str, *, eff_source: str, base_metrics: dict[str, int | float | bool | None]
+) -> GuardDecision | None:
+    """Detecta URLs completas, envueltas, incrustadas o malformadas (P1.22-A)."""
+    # Caso 1: URL completa independiente sin delimitadores externos ni espacios/control.
+    if (
+        _URL_PREFIX_RE.match(raw)
+        and not _URL_DISALLOWED_CHARS_RE.search(raw)
+        and not _has_unbalanced_trailing_delim(raw)
+    ):
+        metrics = dict(base_metrics)
+        metrics["is_url"] = True
+        if eff_source != "written":
+            return GuardDecision(
+                allowed=False,
+                reason="url_not_allowed_for_source",
+                profile=eff_source,
+                metrics=metrics,
+            )
+        url_ok, url_reason = validate_music_url(raw, max_len=MAX_MUSIC_URL_CHARS)
+        return GuardDecision(
+            allowed=url_ok, reason=url_reason, profile=eff_source, metrics=metrics
+        )
+
+    # Detección de formas envueltas, incrustadas, relativas de protocolo, Markdown, www/proveedor o malformadas.
+    md_match = _MARKDOWN_LINK_RE.search(raw)
+    has_any_scheme = _ANY_SCHEME_URL_RE.search(raw) is not None
+    has_malformed_scheme = _MALFORMED_SCHEME_RE.search(raw) is not None
+    has_proto_rel = _PROTOCOL_RELATIVE_RE.search(raw) is not None
+    has_bare_www = _BARE_WWW_RE.search(raw) is not None
+    has_bare_provider = _BARE_PROVIDER_URL_RE.search(raw) is not None
+    has_bare_creds = _BARE_CREDS_URL_RE.search(raw) is not None
+
+    if not (
+        has_any_scheme
+        or has_malformed_scheme
+        or has_proto_rel
+        or has_bare_www
+        or has_bare_provider
+        or has_bare_creds
+        or md_match is not None
+    ):
+        return None
+
+    metrics = dict(base_metrics)
+    metrics["is_url"] = True
+    if eff_source != "written":
+        return GuardDecision(
+            allowed=False,
+            reason="url_not_allowed_for_source",
+            profile=eff_source,
+            metrics=metrics,
+        )
+
+    # Política explícita para `written`: solo URLs independientes sin delimitadores exteriores.
+    if _candidate_has_credentials(raw):
+        return GuardDecision(
+            allowed=False,
+            reason="url_credentials_disallowed",
+            profile=eff_source,
+            metrics=metrics,
+        )
+
+    wrapped_inner = _extract_single_wrapped_url(raw)
+    if wrapped_inner is not None:
+        if _URL_PREFIX_RE.match(wrapped_inner):
+            inner_ok, inner_reason = validate_music_url(wrapped_inner, max_len=MAX_MUSIC_URL_CHARS)
+            if not inner_ok:
+                return GuardDecision(
+                    allowed=False, reason=inner_reason, profile=eff_source, metrics=metrics
+                )
+            return GuardDecision(
+                allowed=False,
+                reason="url_wrapped_disallowed",
+                profile=eff_source,
+                metrics=metrics,
+            )
+        if _UNSUPPORTED_INLINE_SCHEME_RE.match(wrapped_inner):
+            return GuardDecision(
+                allowed=False,
+                reason="url_scheme_unsupported",
+                profile=eff_source,
+                metrics=metrics,
+            )
+        if _MALFORMED_SCHEME_RE.match(wrapped_inner):
+            return GuardDecision(
+                allowed=False,
+                reason="url_malformed",
+                profile=eff_source,
+                metrics=metrics,
+            )
+        return GuardDecision(
+            allowed=False,
+            reason="url_scheme_unsupported",
+            profile=eff_source,
+            metrics=metrics,
+        )
+
+    if _URL_PREFIX_RE.match(raw) and _has_unbalanced_trailing_delim(raw):
+        return GuardDecision(
+            allowed=False, reason="url_malformed", profile=eff_source, metrics=metrics
+        )
+
+    if has_malformed_scheme and not has_any_scheme:
+        if _UNSUPPORTED_INLINE_SCHEME_RE.search(raw):
+            return GuardDecision(
+                allowed=False,
+                reason="url_scheme_unsupported",
+                profile=eff_source,
+                metrics=metrics,
+            )
+        return GuardDecision(
+            allowed=False, reason="url_malformed", profile=eff_source, metrics=metrics
+        )
+
+    if (
+        (has_proto_rel and _PROTOCOL_RELATIVE_RE.fullmatch(raw) is not None)
+        or (has_bare_www and _BARE_WWW_RE.fullmatch(raw) is not None)
+        or (has_bare_provider and _BARE_PROVIDER_URL_RE.fullmatch(raw) is not None)
+    ):
+        return GuardDecision(
+            allowed=False,
+            reason="url_scheme_unsupported",
+            profile=eff_source,
+            metrics=metrics,
+        )
+
+    return GuardDecision(
+        allowed=False,
+        reason="url_embedded_disallowed",
+        profile=eff_source,
+        metrics=metrics,
+    )
+
+
 # ── API pública ────────────────────────────────────────────────
 
 def evaluate_transcript(
@@ -338,10 +562,11 @@ def evaluate_transcript(
     duration_s: float | None = None,
     metadata: Sequence[SegmentMetadata] | None = None,
 ) -> GuardDecision:
-    """Evalúa una transcripción según perfil (`voice` | `translate` | `http`)."""
+    """Evalúa una transcripción según perfil (`voice` | `translate` | `http`) en forma NFC."""
     eff_profile = profile if profile in VALID_TRANSCRIPT_PROFILES else "voice"
-    cleaned = text.strip() if isinstance(text, str) else ""
-    text_len = len(cleaned)
+    raw = text.strip() if isinstance(text, str) else ""
+    normalized = unicodedata.normalize("NFC", raw) if raw else ""
+    text_len = len(normalized)
     dur_val = safe_finite_float(duration_s)
     if dur_val is not None and dur_val <= 0.0:
         dur_val = None
@@ -358,10 +583,10 @@ def evaluate_transcript(
         "zlib_ratio": None,
     }
 
-    if not cleaned:
+    if not normalized:
         return GuardDecision(allowed=False, reason="empty_transcript", profile=eff_profile, metrics=metrics)
 
-    # R1: Límite absoluto de longitud.
+    # R1: Límite absoluto de longitud (sobre NFC).
     max_chars = (
         MAX_TRANSCRIPT_CHARS_TRANSLATE if eff_profile == "translate" else MAX_TRANSCRIPT_CHARS_VOICE
     )
@@ -379,7 +604,7 @@ def evaluate_transcript(
             return GuardDecision(allowed=False, reason="density", profile=eff_profile, metrics=metrics)
 
     # R3: Repeticiones consecutivas (1-grama corto, ciclos cortos 2–3 palabras y n-gramas 1..4).
-    tokens = tokenize_unicode_nfc(cleaned)
+    tokens = tokenize_unicode_nfc(normalized)
     tok_count = len(tokens)
     metrics["token_count"] = tok_count
     rep = compute_repetition_stats(tokens, max_n=4)
@@ -434,11 +659,11 @@ def evaluate_transcript(
         if ttr < MIN_TTR_TRANSCRIPT:
             return GuardDecision(allowed=False, reason="low_ttr", profile=eff_profile, metrics=metrics)
 
-    # R5: Bucles de caracteres/subcadenas cortas y ratio de compresión zlib.
-    if has_char_or_short_loop(cleaned):
+    # R5: Bucles de caracteres/subcadenas cortas y ratio de compresión zlib (sobre NFC).
+    if has_char_or_short_loop(normalized):
         return GuardDecision(allowed=False, reason="char_loop", profile=eff_profile, metrics=metrics)
 
-    byte_len, zlib_ratio = compute_zlib_ratio(cleaned)
+    byte_len, zlib_ratio = compute_zlib_ratio(normalized)
     if byte_len >= MIN_BYTES_ZLIB:
         metrics["zlib_ratio"] = round(zlib_ratio, 3)
         max_zlib = MAX_ZLIB_RATIO_TRANSLATE if eff_profile == "translate" else MAX_ZLIB_RATIO_VOICE
@@ -457,10 +682,9 @@ def evaluate_transcript(
 def evaluate_music_query(query: str, *, source: str = "voice") -> GuardDecision:
     """Evalúa una consulta musical (R7) antes de join_voice_channel() o llamadas externas."""
     eff_source = source if source in VALID_MUSIC_SOURCES else "voice"
-    cleaned = query.strip() if isinstance(query, str) else ""
-    text_len = len(cleaned)
+    raw = query.strip() if isinstance(query, str) else ""
     metrics: dict[str, int | float | bool | None] = {
-        "text_len": text_len,
+        "text_len": len(raw),
         "token_count": 0,
         "ttr": None,
         "max_single_rep": 0,
@@ -470,25 +694,24 @@ def evaluate_music_query(query: str, *, source: str = "voice") -> GuardDecision:
         "is_url": False,
     }
 
-    if not cleaned:
+    if not raw:
         return GuardDecision(allowed=False, reason="empty_query", profile=eff_source, metrics=metrics)
 
-    # Validación estructurada de URLs (solo permitidas en comandos escritos).
-    if _URL_PREFIX_RE.match(cleaned):
-        metrics["is_url"] = True
-        if eff_source != "written":
-            return GuardDecision(
-                allowed=False, reason="url_not_allowed_for_source", profile=eff_source, metrics=metrics
-            )
-        url_ok, url_reason = validate_music_url(cleaned, max_len=MAX_MUSIC_URL_CHARS)
-        return GuardDecision(allowed=url_ok, reason=url_reason, profile=eff_source, metrics=metrics)
+    # Validación estructurada de URLs sobre la cadena cruda (antes de NFC).
+    url_decision = _inspect_url_query(raw, eff_source=eff_source, base_metrics=metrics)
+    if url_decision is not None:
+        return url_decision
 
-    # Consultas textuales no-URL.
+    # Consultas textuales no-URL: única representación NFC para todas las métricas y límites.
+    normalized = unicodedata.normalize("NFC", raw)
+    text_len = len(normalized)
+    metrics["text_len"] = text_len
+
     max_chars = MAX_MUSIC_QUERY_CHARS_WRITTEN if eff_source == "written" else MAX_MUSIC_QUERY_CHARS_VOICE
     if text_len > max_chars:
         return GuardDecision(allowed=False, reason="query_max_chars", profile=eff_source, metrics=metrics)
 
-    tokens = tokenize_unicode_nfc(cleaned)
+    tokens = tokenize_unicode_nfc(normalized)
     tok_count = len(tokens)
     metrics["token_count"] = tok_count
     if tok_count > MAX_MUSIC_QUERY_WORDS:
@@ -521,10 +744,10 @@ def evaluate_music_query(query: str, *, source: str = "voice") -> GuardDecision:
         if ttr < MIN_TTR_MUSIC:
             return GuardDecision(allowed=False, reason="query_low_ttr", profile=eff_source, metrics=metrics)
 
-    if has_char_or_short_loop(cleaned):
+    if has_char_or_short_loop(normalized):
         return GuardDecision(allowed=False, reason="query_char_loop", profile=eff_source, metrics=metrics)
 
-    byte_len, zlib_ratio = compute_zlib_ratio(cleaned)
+    byte_len, zlib_ratio = compute_zlib_ratio(normalized)
     if byte_len >= MIN_BYTES_ZLIB:
         metrics["zlib_ratio"] = round(zlib_ratio, 3)
         if zlib_ratio > MAX_ZLIB_RATIO_MUSIC:
