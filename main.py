@@ -24,7 +24,7 @@ from modules.transcription_server import (
     stop_transcription_server_async,
 )
 from translator.manager import close_all_sessions as close_all_translator_sessions
-from utils.error_handler import log_exception, setup_logging
+from utils.error_handler import setup_logging
 from utils.shutdown_coordinator import (
     ShutdownBudget,
     ShutdownCoordinator,
@@ -212,6 +212,45 @@ async def _close_discord_client_bounded(
     return result
 
 
+def _snapshot_stt_state(stt_ref: Any, shutdown_res: Any = None) -> dict[str, Any]:
+    """Lee de forma segura y de solo lectura el estado real de STTQueueManager (R4)."""
+    snap: dict[str, Any] = {
+        "state": "unknown",
+        "pending_inference": False,
+        "native_active": False,
+        "model_loaded": False,
+    }
+    lock = getattr(stt_ref, "_lifecycle_lock", None)
+    try:
+        if lock is not None:
+            with lock:
+                snap["state"] = str(getattr(stt_ref, "_state", "unknown"))
+                snap["native_active"] = bool(getattr(stt_ref, "_native_active", False))
+        else:
+            if hasattr(stt_ref, "_state"):
+                snap["state"] = str(getattr(stt_ref, "_state", "unknown"))
+            if hasattr(stt_ref, "_native_active"):
+                snap["native_active"] = bool(getattr(stt_ref, "_native_active", False))
+    except Exception:
+        pass
+    backend = getattr(stt_ref, "_backend", None)
+    if backend is not None:
+        try:
+            snap["model_loaded"] = bool(getattr(backend, "is_loaded", False))
+        except Exception:
+            pass
+    if shutdown_res is not None:
+        res_state = getattr(shutdown_res, "state", None)
+        if res_state is not None:
+            snap["state"] = str(res_state)
+        snap["pending_inference"] = bool(getattr(shutdown_res, "pending_inference", False))
+    else:
+        snap["pending_inference"] = bool(
+            snap["native_active"] or snap["state"] == "SHUTDOWN_PENDING"
+        )
+    return snap
+
+
 def build_shutdown_phases(
     *,
     coordinator: ShutdownCoordinator,
@@ -277,20 +316,28 @@ def build_shutdown_phases(
         coordinator.record_detail("http_server", http_res)
 
     async def _phase3(cap: float) -> None:
-        shutdown_res = await _stt.shutdown(timeout=cap)
-        state_val = getattr(shutdown_res, "state", "unknown")
-        pending_inf = bool(getattr(shutdown_res, "pending_inference", False))
-        coordinator.record_detail(
-            "stt_shutdown",
-            {"state": state_val, "pending_inference": pending_inf},
-        )
-        logger.info("Resultado de cierre STTQueueManager: %s", shutdown_res)
-        if pending_inf:
-            logger.warning(
-                "STTQueueManager permanece en %s: el buffer activo y la descarga del modelo "
-                "se liberarán de forma diferida al terminar el hilo nativo.",
-                state_val,
+        margin = min(0.35, max(0.05, float(cap) * 0.2))
+        inner_timeout = max(0.02, float(cap) - margin)
+        shutdown_res = None
+        try:
+            shutdown_res = await _stt.shutdown(timeout=inner_timeout)
+        finally:
+            snap = _snapshot_stt_state(_stt, shutdown_res)
+            coordinator.record_detail("stt_shutdown", snap)
+            logger.info(
+                "Resultado de cierre STTQueueManager "
+                "(code=stt_shutdown_result, state=%s, pending_inference=%s, model_loaded=%s, inner_timeout_s=%.2f).",
+                snap["state"],
+                snap["pending_inference"],
+                snap["model_loaded"],
+                inner_timeout,
             )
+            if snap["pending_inference"]:
+                logger.warning(
+                    "STTQueueManager permanece en %s: el buffer activo y la descarga del modelo "
+                    "se liberarán de forma diferida al terminar el hilo nativo.",
+                    snap["state"],
+                )
 
     async def _phase4(cap: float) -> None:
         t4 = time.monotonic()
@@ -383,7 +430,10 @@ async def run_bot_lifecycle(
             else:
                 exc = init_task.exception() if not init_task.cancelled() else None
                 if exc is not None:
-                    log_exception("Error crítico inicializando ORM", exc)
+                    logger.error(
+                        "Error crítico inicializando ORM (code=startup_init_orm_error, exc=%s).",
+                        type(exc).__name__,
+                    )
                     coord.mark_fatal_error(type(exc).__name__, source="startup_init_orm")
 
         # Arrancar servidor HTTP interno solo tras init_orm y si no se pidió apagado (D2)
@@ -391,7 +441,10 @@ async def run_bot_lifecycle(
             try:
                 _start_http()
             except Exception as exc:
-                log_exception("Error iniciando servidor HTTP interno", exc)
+                logger.error(
+                    "Error iniciando servidor HTTP interno (code=startup_http_error, exc=%s).",
+                    type(exc).__name__,
+                )
                 coord.mark_fatal_error(type(exc).__name__, source="startup_http_server")
 
         # Supervisar bot.start() frente a solicitud de apagado
@@ -411,12 +464,18 @@ async def run_bot_lifecycle(
                 else:
                     exc = bot_task.exception()
                     if exc is not None:
-                        log_exception("Error crítico en el bot", exc)
+                        logger.error(
+                            "Error crítico en el bot (code=bot_runtime_error, exc=%s).",
+                            type(exc).__name__,
+                        )
                         coord.mark_fatal_error(type(exc).__name__, source="bot_runtime_error")
                     else:
                         coord.request_shutdown("bot_returned", reason="bot_start_returned", exit_code=0)
     except Exception as exc:
-        log_exception("Error crítico en ciclo de vida del bot", exc)
+        logger.error(
+            "Error crítico en ciclo de vida del bot (code=lifecycle_error, exc=%s).",
+            type(exc).__name__,
+        )
         coord.mark_fatal_error(type(exc).__name__, source="lifecycle_error")
     finally:
         if shutdown_wait_task is not None and not shutdown_wait_task.done():
@@ -462,7 +521,7 @@ def run_main(*, budget: Optional[ShutdownBudget] = None) -> int:
         logger.info("Bot detenido manualmente")
         return 0
     except Exception as e:
-        log_exception("Error fatal", e)
+        logger.error("Error fatal en main (code=main_fatal_error, exc=%s).", type(e).__name__)
         return 1
 
 
