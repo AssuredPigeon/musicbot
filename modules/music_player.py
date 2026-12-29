@@ -503,6 +503,8 @@ class MusicPlayer:
         - Si ya existe ocupación lógica/física o transición activa: solo encola y retorna False.
         - Si está inactivo y sin transición activa: inicia _play_next(guild_id) y retorna True.
         """
+        if getattr(self, "_closing", False) is True:
+            return False
         guild_id = self._require_guild_id(guild_id)
         self.queues.setdefault(guild_id, []).append(song)
         if (
@@ -515,6 +517,8 @@ class MusicPlayer:
         return True
 
     def _launch_play_next(self, guild_id: int) -> asyncio.Task[Any] | None:
+        if getattr(self, "_closing", False) is True:
+            return None
         if self._transition_active.get(guild_id, False):
             return None
         self._transition_active[guild_id] = True
@@ -635,8 +639,12 @@ class MusicPlayer:
             await add_song_to_history(
                 user_id, song["song_id"], song["title"], song["artist"]
             )
+            if getattr(self, "_closing", False) is True:
+                return "⚠️ El bot está en proceso de apagado."
 
             started = self.enqueue_song(guild_id, song)
+            if getattr(self, "_closing", False) is True:
+                return "⚠️ El bot está en proceso de apagado."
             if started:
                 return f"▶️ Reproduciendo: **{song['title']}** - {song['artist']}"
             return f"🎵 Añadido a la cola: **{song['title']}** - {song['artist']}"
@@ -698,6 +706,8 @@ class MusicPlayer:
         """Extrae y reproduce la siguiente canción con token de vigencia y guarda única."""
         self._transition_active[guild_id] = True
         try:
+            if getattr(self, "_closing", False) is True:
+                return
             q = self.queues.get(guild_id)
             if not q:
                 self._active_op_tokens[guild_id] = None
@@ -719,8 +729,13 @@ class MusicPlayer:
             retry_count = 0
 
             while retry_count <= max_retries:
-                if not self._is_current(guild_id, op_token):
+                if getattr(self, "_closing", False) is True or not self._is_current(guild_id, op_token):
                     self._in_use_cache_files.pop(cache_key, None)
+                    if self._active_op_tokens.get(guild_id) == op_token:
+                        self._active_op_tokens[guild_id] = None
+                        self.is_playing[guild_id] = False
+                        self.is_paused[guild_id] = False
+                        self.current_songs[guild_id] = None
                     return
 
                 source_target: str | None = None
@@ -783,8 +798,13 @@ class MusicPlayer:
 
                             self._in_use_cache_files[cache_key] = Path(download_path).resolve()
                             await self._add_to_cache(song_id, download_path)
-                            if not self._is_current(guild_id, op_token):
+                            if getattr(self, "_closing", False) is True or not self._is_current(guild_id, op_token):
                                 self._in_use_cache_files.pop(cache_key, None)
+                                if self._active_op_tokens.get(guild_id) == op_token:
+                                    self._active_op_tokens[guild_id] = None
+                                    self.is_playing[guild_id] = False
+                                    self.is_paused[guild_id] = False
+                                    self.current_songs[guild_id] = None
                                 return
                             source_target = download_path
                         else:
@@ -800,8 +820,13 @@ class MusicPlayer:
                                 "options": '-vn -af "volume=0.5"',
                             }
 
-                    if not self._is_current(guild_id, op_token):
+                    if getattr(self, "_closing", False) is True or not self._is_current(guild_id, op_token):
                         self._in_use_cache_files.pop(cache_key, None)
+                        if self._active_op_tokens.get(guild_id) == op_token:
+                            self._active_op_tokens[guild_id] = None
+                            self.is_playing[guild_id] = False
+                            self.is_paused[guild_id] = False
+                            self.current_songs[guild_id] = None
                         return
 
                     expected_vc = self.voice_clients.get(guild_id)
@@ -814,9 +839,14 @@ class MusicPlayer:
                     pb_token = await self._vsm.acquire_music_playback(
                         guild_id, expected_vc=expected_vc
                     )
-                    if not self._is_current(guild_id, op_token):
+                    if getattr(self, "_closing", False) is True or not self._is_current(guild_id, op_token):
                         self._vsm.release_playback(guild_id, playback_token=pb_token)
                         self._in_use_cache_files.pop(cache_key, None)
+                        if self._active_op_tokens.get(guild_id) == op_token:
+                            self._active_op_tokens[guild_id] = None
+                            self.is_playing[guild_id] = False
+                            self.is_paused[guild_id] = False
+                            self.current_songs[guild_id] = None
                         return
 
                     vc = self.voice_clients.get(guild_id)
@@ -966,6 +996,7 @@ class MusicPlayer:
                 and not self._vsm.has_unreconciled_voice_client(guild_id)
                 and not self._vsm.is_voice_transitioning(guild_id)
                 and not self._transition_active.get(guild_id, False)
+                and not (getattr(self, "_closing", False) is True)
             ):
                 self._launch_play_next(guild_id)
             elif not self.is_music_active(guild_id):
@@ -1022,6 +1053,7 @@ class MusicPlayer:
             and _probe_vc_connected(vc) is True
             and not self._vsm.has_unreconciled_voice_client(guild_id)
             and not self._vsm.is_voice_transitioning(guild_id)
+            and not (getattr(self, "_closing", False) is True)
         ):
             self._launch_play_next(guild_id)
         elif not self.is_music_active(guild_id):
@@ -1321,12 +1353,34 @@ class MusicPlayer:
 
     async def get_recommendations(self, user_id: int, num_recommendations: int = 3) -> str:
         try:
+            if getattr(self, "_closing", False) is True:
+                return "⚠️ El bot está en proceso de apagado."
             history = await get_user_history(user_id)
+            if getattr(self, "_closing", False) is True:
+                return "⚠️ El bot está en proceso de apagado."
             if not history or len(history) < 3:
                 return "Necesito más canciones en tu historial para generar recomendaciones personalizadas."
-            recommendations = await self.recommendation_system.get_user_recommendations(
-                user_id, history, num_recommendations
-            )
+
+            rec_fn = self.recommendation_system.get_user_recommendations
+            should_cancel_cb = lambda: getattr(self, "_closing", False) is True
+            import inspect
+            try:
+                sig = inspect.signature(rec_fn)
+                accepts_cancel = "should_cancel" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_cancel = False
+
+            if accepts_cancel:
+                recommendations = await rec_fn(
+                    user_id, history, num_recommendations, should_cancel=should_cancel_cb
+                )
+            else:
+                recommendations = await rec_fn(user_id, history, num_recommendations)
+
+            if getattr(self, "_closing", False) is True:
+                return "⚠️ El bot está en proceso de apagado."
             if not recommendations:
                 return "No pude generar recomendaciones en este momento. Inténtalo más tarde."
             result = "🎵 **Recomendaciones basadas en tu historial:**\n"

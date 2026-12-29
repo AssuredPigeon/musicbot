@@ -500,6 +500,9 @@ async def recommend(ctx):
             await ctx.send("⚠️ El bot está en proceso de apagado.")
             return
         recommendations = await music_player.get_recommendations(ctx.author.id)
+        if _is_shutting_down():
+            await ctx.send("⚠️ El bot está en proceso de apagado.")
+            return
         if recommendations:
             await ctx.send(recommendations)
         else:
@@ -762,6 +765,9 @@ async def slash_recommend(interaction: discord.Interaction):
             await interaction.followup.send("⚠️ El bot está en proceso de apagado.", ephemeral=True)
             return
         recommendations = await music_player.get_recommendations(interaction.user.id)
+        if _is_shutting_down():
+            await interaction.followup.send("⚠️ El bot está en proceso de apagado.", ephemeral=True)
+            return
         if recommendations:
             await interaction.followup.send(recommendations)
         else:
