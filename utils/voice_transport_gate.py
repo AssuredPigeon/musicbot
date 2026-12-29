@@ -750,12 +750,14 @@ class ConsentTransportGate:
         ssrc_to_id: dict[int, int] | None = None,
         router_getter: Callable[[], Any | None] | None = None,
         *,
+        id_to_ssrc: dict[int, int] | None = None,
         max_tracked_ssrcs: int = MAX_TRACKED_SSRCS,
         max_tracked_users: int = MAX_TRACKED_USERS,
         session_token: int = 0,
     ) -> None:
         self._reader = reader
         self._ssrc_to_id: dict[int, int] = ssrc_to_id if ssrc_to_id is not None else {}
+        self._id_to_ssrc: dict[int, int] | None = id_to_ssrc
         self._router_getter = router_getter
         self._max_tracked_ssrcs = max(16, int(max_tracked_ssrcs))
         self._max_tracked_users = max(16, int(max_tracked_users))
@@ -809,6 +811,28 @@ class ConsentTransportGate:
         """Vincula el diccionario vivo _ssrc_to_id de VoiceRecvClient (P0.17-E)."""
         with self._lock:
             self._ssrc_to_id = ssrc_to_id
+
+    def bind_ssrc_maps(
+        self,
+        ssrc_to_id: dict[int, int],
+        id_to_ssrc: dict[int, int] | None = None,
+    ) -> None:
+        """Vincula ambos diccionarios vivos (_ssrc_to_id y _id_to_ssrc) de VoiceRecvClient (P1.24)."""
+        with self._lock:
+            self._ssrc_to_id = ssrc_to_id
+            if id_to_ssrc is not None:
+                self._id_to_ssrc = id_to_ssrc
+
+    def _pop_ssrc_bidir_locked(self, ssrc: int, *, expected_uid: int | None = None) -> None:
+        """Elimina simétricamente un SSRC de _ssrc_to_id y _id_to_ssrc sin afectar reasignaciones."""
+        if expected_uid is not None:
+            if self._ssrc_to_id.get(ssrc) != expected_uid:
+                return
+            uid = self._ssrc_to_id.pop(ssrc, None)
+        else:
+            uid = self._ssrc_to_id.pop(ssrc, None)
+        if uid is not None and self._id_to_ssrc is not None and self._id_to_ssrc.get(uid) == ssrc:
+            self._id_to_ssrc.pop(uid, None)
 
     def get_transport_id(self) -> int:
         """Devuelve la época de transporte vigente (_transport_id) (P0.17-I)."""
@@ -918,7 +942,8 @@ class ConsentTransportGate:
         self._ssrc_seen_counter += 1
         self._ssrc_last_seen_seq[ssrc] = self._ssrc_seen_counter
 
-    def _all_tracked_ssrcs_locked(self) -> set[int]:
+    def _aux_tracked_ssrcs_locked(self) -> set[int]:
+        """Unión exclusiva de mapas auxiliares administrados por Sewy (sin estado upstream)."""
         return (
             set(self._trackers.keys())
             | set(self._ssrc_last_seen_seq.keys())
@@ -926,6 +951,10 @@ class ConsentTransportGate:
             | set(self._dirty_decoder_ssrcs.keys())
             | {s for (_u, s) in self._min_ext_seq_by_user_ssrc.keys()}
         )
+
+    def _all_tracked_ssrcs_locked(self) -> set[int]:
+        """Unión de mapas auxiliares de Sewy y directorio upstream _ssrc_to_id."""
+        return self._aux_tracked_ssrcs_locked() | set(self._ssrc_to_id.keys())
 
     def _active_ssrcs_locked(self) -> set[int]:
         """Protege a lo sumo el SSRC más reciente por cada usuario autorizado vigente (P1.24)."""
@@ -939,7 +968,7 @@ class ConsentTransportGate:
                 latest_by_user[uid] = (seen_seq, ssrc)
         return {ssrc for (_seq, ssrc) in latest_by_user.values()}
 
-    def _evict_ssrc_locked(self, ssrc: int, *, pop_ssrc_map: bool = False) -> None:
+    def _evict_ssrc_locked(self, ssrc: int, *, pop_ssrc_map: bool = True) -> None:
         self._trackers.pop(ssrc, None)
         self._ssrc_last_seen_seq.pop(ssrc, None)
         self._last_mapped_user_by_ssrc.pop(ssrc, None)
@@ -947,7 +976,7 @@ class ConsentTransportGate:
         for key in [k for k in self._min_ext_seq_by_user_ssrc.keys() if k[1] == ssrc]:
             self._min_ext_seq_by_user_ssrc.pop(key, None)
         if pop_ssrc_map:
-            self._ssrc_to_id.pop(ssrc, None)
+            self._pop_ssrc_bidir_locked(ssrc)
         self.evicted_ssrcs += 1
 
     def _retire_superseded_user_ssrcs_locked(self, user_id: int, current_ssrc: int) -> list[int]:
@@ -963,9 +992,8 @@ class ConsentTransportGate:
                 stale_ssrcs.append(s)
                 stale_set.add(s)
         for old_ssrc in stale_ssrcs:
-            if self._ssrc_to_id.get(old_ssrc) == user_id:
-                self._ssrc_to_id.pop(old_ssrc, None)
-            self._evict_ssrc_locked(old_ssrc)
+            self._pop_ssrc_bidir_locked(old_ssrc, expected_uid=user_id)
+            self._evict_ssrc_locked(old_ssrc, pop_ssrc_map=False)
         return stale_ssrcs
 
     def _flush_superseded_resets(self, stale_ssrcs: list[int]) -> None:
@@ -986,12 +1014,12 @@ class ConsentTransportGate:
                     logger.exception("Error reseteando decoder para ssrc obsoleto=%s", old_ssrc)
 
     def _can_track_ssrc_locked(self, ssrc: int, user_id: int | None) -> bool:
-        """Garantiza cota efectiva estricta <= max_tracked_ssrcs sin expulsar SSRCs autorizados vigentes (P1.24)."""
-        all_ssrcs = self._all_tracked_ssrcs_locked()
-        if ssrc in all_ssrcs or len(all_ssrcs) < self._max_tracked_ssrcs:
+        """Garantiza cota efectiva estricta <= max_tracked_ssrcs en mapas auxiliares y upstream (P1.24)."""
+        aux_ssrcs = self._aux_tracked_ssrcs_locked()
+        if ssrc in aux_ssrcs or len(aux_ssrcs) < self._max_tracked_ssrcs:
             return True
-        self._enforce_ssrc_cap_locked(reserve=1)
-        remaining = self._all_tracked_ssrcs_locked()
+        self._enforce_ssrc_cap_locked(reserve=1, exclude_ssrc=ssrc)
+        remaining = self._aux_tracked_ssrcs_locked()
         if len(remaining) < self._max_tracked_ssrcs:
             return True
         self.dropped_ssrc_cap_saturated += 1
@@ -1023,20 +1051,37 @@ class ConsentTransportGate:
             self._user_active_auth_cgen.pop(uid, None)
             self.evicted_users += 1
 
-    def _enforce_ssrc_cap_locked(self, *, reserve: int = 0) -> None:
-        all_ssrcs = self._all_tracked_ssrcs_locked()
+    def _enforce_ssrc_cap_locked(
+        self, *, reserve: int = 0, exclude_ssrc: int | None = None
+    ) -> None:
+        """Acota mapas auxiliares de Sewy y directorio upstream sin expulsar usuarios autorizados (P1.24)."""
         target_cap = max(0, self._max_tracked_ssrcs - max(0, reserve))
-        if len(all_ssrcs) > target_cap:
-            active_ssrcs = self._active_ssrcs_locked()
-            overflow = len(all_ssrcs) - target_cap
+        active_ssrcs = self._active_ssrcs_locked()
+
+        # Fase 1: acotar mapas auxiliares de Sewy (incl. limpieza bidireccional de entradas inactivas).
+        aux_ssrcs = self._aux_tracked_ssrcs_locked()
+        if len(aux_ssrcs) > target_cap:
+            overflow = len(aux_ssrcs) - target_cap
             candidates = sorted(
                 (self._ssrc_last_seen_seq.get(ssrc, 0), ssrc)
-                for ssrc in all_ssrcs
-                if ssrc not in active_ssrcs
+                for ssrc in aux_ssrcs
+                if ssrc not in active_ssrcs and ssrc != exclude_ssrc
             )
             for _seen, ssrc in candidates[:overflow]:
-                self._evict_ssrc_locked(ssrc)
+                self._evict_ssrc_locked(ssrc, pop_ssrc_map=True)
 
+        # Fase 2: acotar directorio bidireccional upstream (_ssrc_to_id / _id_to_ssrc) solo para NO autorizados.
+        if len(self._ssrc_to_id) > target_cap:
+            overflow_map = len(self._ssrc_to_id) - target_cap
+            map_candidates = sorted(
+                (self._ssrc_last_seen_seq.get(ssrc, 0), ssrc)
+                for ssrc in list(self._ssrc_to_id.keys())
+                if ssrc not in active_ssrcs and ssrc != exclude_ssrc
+            )
+            for _seen, ssrc in map_candidates[:overflow_map]:
+                self._evict_ssrc_locked(ssrc, pop_ssrc_map=True)
+
+        # Fase 3: poda acotada de metadatos de usuarios inactivos.
         self._enforce_user_cap_locked()
 
     def _mark_dirty_locked(self, ssrc: int, expected_user_id: int | None) -> int:
@@ -1095,10 +1140,11 @@ class ConsentTransportGate:
         with self._lock:
             stale_ssrcs = self._retire_superseded_user_ssrcs_locked(user_id, ssrc)
             if not self._can_track_ssrc_locked(ssrc, user_id):
-                if self._ssrc_to_id.get(ssrc) == user_id:
-                    self._ssrc_to_id.pop(ssrc, None)
+                self._pop_ssrc_bidir_locked(ssrc, expected_uid=user_id)
                 return
             self._ssrc_to_id[ssrc] = user_id
+            if self._id_to_ssrc is not None:
+                self._id_to_ssrc[user_id] = ssrc
             last_user = self._last_mapped_user_by_ssrc.get(ssrc)
             if last_user is not None and last_user != user_id:
                 self._last_mapped_user_by_ssrc[ssrc] = user_id
@@ -1111,23 +1157,34 @@ class ConsentTransportGate:
             else:
                 self._last_mapped_user_by_ssrc[ssrc] = user_id
             self._touch_ssrc_locked(ssrc)
-            self._enforce_ssrc_cap_locked()
+            self._enforce_ssrc_cap_locked(exclude_ssrc=ssrc)
         if stale_ssrcs:
             self._flush_superseded_resets(stale_ssrcs)
         if dirty_to_flush is not None:
             self._flush_dirty_reset(ssrc, dirty_to_flush[0], dirty_to_flush[1])
 
     def notify_ssrc_removed(self, ssrc: int) -> None:
+        """Retira un SSRC de forma simétrica y omite resets pendientes si no hay PacketRouter vivo (P1.24)."""
+        has_live_router = False
+        if self._router_getter is not None:
+            try:
+                has_live_router = self._router_getter() is not None
+            except Exception:
+                has_live_router = False
         dirty_to_flush: tuple[int | None, int] | None = None
         with self._lock:
-            self._ssrc_to_id.pop(ssrc, None)
+            self._pop_ssrc_bidir_locked(ssrc)
             self._last_mapped_user_by_ssrc.pop(ssrc, None)
             self._trackers.pop(ssrc, None)
             self._ssrc_last_seen_seq.pop(ssrc, None)
             for key in [k for k in self._min_ext_seq_by_user_ssrc.keys() if k[1] == ssrc]:
                 self._min_ext_seq_by_user_ssrc.pop(key, None)
-            dseq = self._mark_dirty_locked(ssrc, None)
-            dirty_to_flush = (None, dseq)
+            if has_live_router:
+                dseq = self._mark_dirty_locked(ssrc, None)
+                dirty_to_flush = (None, dseq)
+                self._enforce_ssrc_cap_locked()
+            else:
+                self._dirty_decoder_ssrcs.pop(ssrc, None)
         if dirty_to_flush is not None:
             self._flush_dirty_reset(ssrc, dirty_to_flush[0], dirty_to_flush[1])
 
@@ -1634,8 +1691,9 @@ def build_sewy_voice_recv_client_cls(base_cls: type[Any]) -> type[Any]:
             conn = getattr(self, "_connection", None)
             gate = getattr(conn, "_transport_gate", None)
             ssrc_map = getattr(self, "_ssrc_to_id", None)
+            id_map = getattr(self, "_id_to_ssrc", None)
             if gate is not None and isinstance(ssrc_map, dict):
-                gate.bind_ssrc_map(ssrc_map)
+                gate.bind_ssrc_maps(ssrc_map, id_map if isinstance(id_map, dict) else None)
 
         def create_connection_state(self) -> vs.VoiceConnectionState:
             hook_to_use = upstream_hook
