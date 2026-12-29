@@ -16,6 +16,7 @@ import asyncio
 import concurrent.futures
 import hashlib
 import hmac
+import inspect
 import logging
 import os
 import threading
@@ -79,6 +80,17 @@ def reset_request_ledger() -> None:
         _request_ledger.clear()
 
 
+def _handler_accepts_source(handler_fn) -> bool:
+    """Comprueba si el handler acepta el argumento keyword `source` (compatibilidad con stubs legados)."""
+    try:
+        params = inspect.signature(handler_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "source" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 async def _process_and_handle(
     user_id: int,
     guild_id: int,
@@ -139,9 +151,15 @@ async def _process_and_handle(
             }
         exec_state["started_execution"] = True
 
-    reply = await voice_command_handler.handle_voice_command(
-        user_id, guild_id, intent, entities, transcription, source="http"
-    )
+    handler_fn = voice_command_handler.handle_voice_command
+    if _handler_accepts_source(handler_fn):
+        reply = await handler_fn(
+            user_id, guild_id, intent, entities, transcription, source="http"
+        )
+    else:
+        reply = await handler_fn(
+            user_id, guild_id, intent, entities, transcription
+        )
     return {
         "accepted": True,
         "status": "executed",
