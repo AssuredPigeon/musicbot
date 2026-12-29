@@ -123,13 +123,14 @@ _BARE_PROVIDER_URL_RE = re.compile(
     r"/[^\s<>)\]\}\"'\x60»*|]+",
     re.IGNORECASE,
 )
-_BARE_CREDS_URL_RE = re.compile(
-    r"(?:^|[\s<(\[\{\"'\x60«*_~|=&#?/])(?!(?:mailto|javascript|data):)"
-    r"[^\s@/:<>()\[\]{}\"\'\x60«»|?#]+:[^\s@/:<>()\[\]{}\"\'\x60«»|?#]+@"
-    r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"
-    r"(?::\d+)?(?:/[^\s<>)\]\}\"'\x60»*|]*)?",
-    re.IGNORECASE,
+_HOST_AT_START_RE = re.compile(
+    r"^(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+|localhost)(?::\d{1,5})?"
+    r"(?=$|[/?#]|[\s>)\]\}\"'\x60»*_~|.,;!])"
 )
+_HOST_PORT_ONLY_RE = re.compile(
+    r"^(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+|localhost):\d{1,5}$"
+)
+_NON_CRED_SCHEME_PREFIX_RE = re.compile(r"^(?:mailto|javascript|data):", re.IGNORECASE)
 _OUTER_WRAPPERS: tuple[tuple[str, str], ...] = (
     ("||", "||"),
     ("***", "***"),
@@ -139,12 +140,50 @@ _OUTER_WRAPPERS: tuple[tuple[str, str], ...] = (
     ("<", ">"),
     ("(", ")"),
     ("[", "]"),
+    ("{", "}"),
     ('"', '"'),
     ("'", "'"),
     ("`", "`"),
     ("«", "»"),
     ("*", "*"),
     ("_", "_"),
+)
+_LEADING_OUTER_DELIMS: tuple[str, ...] = (
+    "||",
+    "***",
+    "**",
+    "__",
+    "~~",
+    "<",
+    "(",
+    "[",
+    "{",
+    '"',
+    "'",
+    "`",
+    "«",
+    "*",
+    "_",
+)
+_TRAILING_OUTER_DELIMS: tuple[str, ...] = (
+    "||",
+    "***",
+    "**",
+    "__",
+    "~~",
+    ">",
+    ")",
+    "]",
+    "}",
+    '"',
+    "'",
+    "`",
+    "»",
+    "*",
+    "_",
+    ",",
+    ".",
+    ";",
 )
 _UNSUPPORTED_INLINE_SCHEME_RE = re.compile(
     r"(?:^|[\s<(\[\{\"'\x60«,:;*_~|])(?:javascript|mailto|data):",
@@ -318,6 +357,8 @@ def validate_music_url(text: str, *, max_len: int = MAX_MUSIC_URL_CHARS) -> tupl
         return False, "url_scheme_unsupported"
     if parts.username is not None or parts.password is not None:
         return False, "url_credentials_disallowed"
+    if _raw_authority_has_credentials(raw):
+        return False, "url_credentials_disallowed"
     if not parts.netloc:
         return False, "url_malformed"
 
@@ -434,16 +475,99 @@ def _has_unbalanced_trailing_delim(raw: str) -> bool:
     return False
 
 
+def _extract_markdown_link_target(cur: str) -> str | None:
+    """Extrae el destino de `[etiqueta](destino)` admitiendo paréntesis internos balanceados."""
+    if cur.startswith("[") and "](" in cur and cur.endswith(")"):
+        sep = cur.find("](")
+        if sep >= 1:
+            target = cur[sep + 2 : -1].strip()
+            if target and not _CONTROL_OR_SPACE_RE.search(target):
+                return target
+    md_match = _MARKDOWN_LINK_RE.fullmatch(cur)
+    if md_match is not None:
+        candidate = md_match.group(1).strip()
+        if candidate and not _CONTROL_OR_SPACE_RE.search(candidate):
+            return candidate
+    return None
+
+
+def _peel_outer_token(token: str) -> str:
+    """Pela iterativamente delimitadores externos emparejados y enlaces Markdown."""
+    cur = token.strip()
+    for _ in range(8):
+        target = _extract_markdown_link_target(cur)
+        if target is not None:
+            cur = target
+            continue
+        matched = False
+        for left, right in _OUTER_WRAPPERS:
+            min_len = len(left) + len(right) + 1
+            if len(cur) >= min_len and cur.startswith(left) and cur.endswith(right):
+                inner = cur[len(left) : len(cur) - len(right)].strip()
+                if inner:
+                    cur = inner
+                    matched = True
+                    break
+        if not matched:
+            break
+    return cur
+
+
+def _peel_leading_delims(text: str) -> str:
+    """Pela delimitadores externos de apertura sin alterar el contenido interno."""
+    cur = text
+    while cur:
+        stripped = False
+        for d in _LEADING_OUTER_DELIMS:
+            if cur.startswith(d) and len(cur) > len(d):
+                cur = cur[len(d) :]
+                stripped = True
+                break
+        if not stripped:
+            break
+    return cur
+
+
+def _trim_unbalanced_trailing_delims(text: str) -> str:
+    """Recorta delimitadores de cierre externos sin romper pares internos balanceados."""
+    cur = text
+    while cur:
+        trimmed = False
+        for d in ("||", "***", "**", "__", "~~"):
+            if cur.endswith(d) and len(cur) > len(d) and cur.count(d) % 2 == 1:
+                cur = cur[: -len(d)]
+                trimmed = True
+                break
+        if trimmed:
+            continue
+        for left, right in (("(", ")"), ("[", "]"), ("{", "}"), ("<", ">"), ("«", "»")):
+            if cur.endswith(right) and len(cur) > 1 and cur.count(right) > cur.count(left):
+                cur = cur[:-1]
+                trimmed = True
+                break
+        if trimmed:
+            continue
+        for ch in ('"', "'", "`", "*", "_"):
+            if cur.endswith(ch) and len(cur) > 1 and cur.count(ch) % 2 == 1:
+                cur = cur[:-1]
+                trimmed = True
+                break
+        if trimmed:
+            continue
+        if cur.endswith((",", ".", ";")) and len(cur) > 1:
+            cur = cur[:-1]
+            continue
+        break
+    return cur
+
+
 def _extract_single_wrapped_url(raw: str) -> str | None:
     cur = raw.strip()
     unwrapped = False
-    for _ in range(6):
-        md_match = _MARKDOWN_LINK_RE.fullmatch(cur)
-        if md_match is not None:
-            candidate = md_match.group(1).strip()
-            if not candidate or _CONTROL_OR_SPACE_RE.search(candidate):
-                break
-            cur = candidate
+    for _ in range(8):
+        target = _extract_markdown_link_target(cur)
+        if target is not None:
+            cur = target
             unwrapped = True
             continue
         matched_wrapper = False
@@ -461,26 +585,120 @@ def _extract_single_wrapped_url(raw: str) -> str | None:
     return cur if unwrapped else None
 
 
-def _candidate_has_credentials(text: str) -> bool:
-    if _BARE_CREDS_URL_RE.search(text):
-        return True
-    for m in _ANY_SCHEME_URL_RE.finditer(text):
-        end = m.start()
-        while end < len(text) and not _URL_DISALLOWED_CHARS_RE.match(text[end]):
-            end += 1
-        candidate = text[m.start() : end]
-        # Recortar delimitadores de cierre que queden pegados (ej. Markdown `)` o `]`).
-        while candidate and (
-            (candidate.endswith(")") and candidate.count(")") > candidate.count("("))
-            or (candidate.endswith("]") and candidate.count("]") > candidate.count("["))
-        ):
-            candidate = candidate[:-1]
-        try:
-            parts = urlsplit(candidate)
-        except ValueError:
+def _authority_or_bare_has_credentials(cand: str) -> bool:
+    """Detecta estructuralmente `usuario:clave@host` separando wrappers externos de chars internos."""
+    norm = _peel_leading_delims(_peel_outer_token(cand))
+    if not norm or "@" not in norm:
+        return False
+    if _NON_CRED_SCHEME_PREFIX_RE.match(norm):
+        return False
+
+    pos = -1
+    while True:
+        pos = norm.find("@", pos + 1)
+        if pos == -1:
+            break
+        left = norm[:pos]
+        right = norm[pos + 1 :]
+        if not left or not right:
             continue
-        if parts.username is not None or parts.password is not None:
+        if _HOST_AT_START_RE.match(right) is None:
+            continue
+        # Frontera estructural RFC 3986: '/' separa ruta de autoridad.
+        sub_left = left.rsplit("/", 1)[1] if "/" in left else left
+        sub_left = _peel_leading_delims(sub_left)
+        if not sub_left or _NON_CRED_SCHEME_PREFIX_RE.match(sub_left):
+            continue
+        if ":" not in sub_left:
+            continue
+        user, password = sub_left.split(":", 1)
+        if user and password:
             return True
+    return False
+
+
+def _raw_authority_has_credentials(url_str: str) -> bool:
+    """Detecta credenciales en la autoridad cruda cuando `#`/`?` rompen urlsplit()."""
+    m = _ANY_SCHEME_URL_RE.match(url_str)
+    if m is None:
+        return False
+    after_scheme = url_str[m.end() :]
+    raw_authority = after_scheme.split("/", 1)[0]
+    pre_qf = re.split(r"[?#]", raw_authority, maxsplit=1)[0]
+    if ":" not in pre_qf:
+        return False
+    if _HOST_PORT_ONLY_RE.fullmatch(pre_qf):
+        return False
+    return _authority_or_bare_has_credentials(raw_authority)
+
+
+def _scheme_url_has_credentials(url_token: str, *, _depth: int = 0) -> bool:
+    """Inspecciona URLs con esquema, autoridad cruda (p. ej. `#`/`?`/comillas) y parámetros anidados."""
+    if _depth > 3:
+        return False
+    for m in _ANY_SCHEME_URL_RE.finditer(url_token):
+        sub = _trim_unbalanced_trailing_delims(url_token[m.start() :])
+        parts = None
+        try:
+            parts = urlsplit(sub)
+        except ValueError:
+            parts = None
+        if parts is not None and (parts.username is not None or parts.password is not None):
+            return True
+
+        # Inspección de autoridad cruda antes del primer '/' para detectar `#`/`?`/`'`/`"` en userinfo.
+        if _raw_authority_has_credentials(sub):
+            return True
+
+        if parts is not None:
+            nested_seeds: list[str] = []
+            if parts.path:
+                nested_seeds.append(parts.path)
+            if parts.query:
+                for chunk in parts.query.split("&"):
+                    if chunk:
+                        nested_seeds.append(chunk)
+                for k, v in parse_qsl(parts.query, keep_blank_values=True):
+                    if k:
+                        nested_seeds.append(k)
+                    if v:
+                        nested_seeds.append(v)
+            if parts.fragment:
+                nested_seeds.append(parts.fragment)
+
+            seen: set[str] = set()
+            for seed in nested_seeds:
+                for variant in _unquote_twice(seed):
+                    if variant and variant not in seen:
+                        seen.add(variant)
+                        if _candidate_has_credentials(variant, _depth=_depth + 1):
+                            return True
+    return False
+
+
+def _candidate_has_credentials(text: str, *, _depth: int = 0) -> bool:
+    """Detecta credenciales en URLs completas, bare, envueltas, Markdown o anidadas."""
+    if _depth > 3 or not text or ("@" not in text and "%" not in text):
+        return False
+    for tok in text.split():
+        candidates: list[str] = [tok]
+        peeled = _peel_outer_token(tok)
+        if peeled and peeled not in candidates:
+            candidates.append(peeled)
+        md_target = _extract_markdown_link_target(tok)
+        if md_target and md_target not in candidates:
+            candidates.append(md_target)
+
+        for c in candidates:
+            if _ANY_SCHEME_URL_RE.search(c):
+                if _scheme_url_has_credentials(c, _depth=_depth):
+                    return True
+                continue
+            stripped = _peel_leading_delims(c)
+            if stripped.startswith("//") and _authority_or_bare_has_credentials(stripped[2:]):
+                return True
+            if _authority_or_bare_has_credentials(c):
+                return True
     return False
 
 
@@ -515,7 +733,7 @@ def _inspect_url_query(
     has_proto_rel = _PROTOCOL_RELATIVE_RE.search(raw) is not None
     has_bare_www = _BARE_WWW_RE.search(raw) is not None
     has_bare_provider = _BARE_PROVIDER_URL_RE.search(raw) is not None
-    has_bare_creds = _BARE_CREDS_URL_RE.search(raw) is not None
+    has_creds = _candidate_has_credentials(raw)
 
     if not (
         has_any_scheme
@@ -523,7 +741,7 @@ def _inspect_url_query(
         or has_proto_rel
         or has_bare_www
         or has_bare_provider
-        or has_bare_creds
+        or has_creds
         or md_match is not None
     ):
         return None
@@ -539,7 +757,7 @@ def _inspect_url_query(
         )
 
     # Política explícita para `written`: solo URLs independientes sin delimitadores exteriores.
-    if _candidate_has_credentials(raw):
+    if has_creds:
         return GuardDecision(
             allowed=False,
             reason="url_credentials_disallowed",
