@@ -137,9 +137,11 @@ def _start_connected_gate(
     *,
     max_barrier_drain_packets: int = MAX_BARRIER_DRAIN_PACKETS,
     max_tracked_ssrcs: int = 512,
+    sock_wrapper=None,
 ):
     sender, recv_sock = make_connected_udp_pair()
-    state = _StubState(recv_sock)
+    sock = sock_wrapper(recv_sock) if sock_wrapper is not None else recv_sock
+    state = _StubState(sock)
     reader = BarrierSocketReader(
         state,
         start_paused=True,
@@ -431,8 +433,6 @@ class TestP017TransportIsolation(unittest.TestCase):
     # ── T-P017-14..15: Pre-recv and post-recv/pre-cb deterministic barriers ──
     def _run_reader_suspend_case(self, mode: str) -> None:
         for _ in range(10):
-            sender, recv_sock, state, reader, gate = _start_connected_gate({1001: 11})
-            orig_recv = recv_sock.recv
             arm = threading.Event()
             hit = threading.Event()
             rel = threading.Event()
@@ -440,21 +440,28 @@ class TestP017TransportIsolation(unittest.TestCase):
             pkt26_done = threading.Event()
             got: list[int] = []
 
-            class _HookSock:
-                def __getattr__(self, name):
-                    return getattr(recv_sock, name)
+            def _wrap_hook(rs):
+                orig_recv = rs.recv
 
-                def fileno(self) -> int:
-                    return recv_sock.fileno()
+                class _HookSock:
+                    def __getattr__(self, name):
+                        return getattr(rs, name)
 
-                def recv(self, n: int) -> bytes:
-                    if mode == "pre_recv" and arm.is_set():
-                        arm.clear()
-                        hit.set()
-                        rel.wait(timeout=2.0)
-                    return orig_recv(n)
+                    def fileno(self) -> int:
+                        return rs.fileno()
 
-            state.socket = _HookSock()
+                    def recv(self, n: int) -> bytes:
+                        if mode == "pre_recv" and arm.is_set():
+                            arm.clear()
+                            hit.set()
+                            rel.wait(timeout=2.0)
+                        return orig_recv(n)
+
+                return _HookSock()
+
+            sender, recv_sock, state, reader, gate = _start_connected_gate(
+                {1001: 11}, sock_wrapper=_wrap_hook
+            )
             real_cb = gate._on_socket_datagram
 
             def obs(data: bytes) -> None:
@@ -608,8 +615,29 @@ class TestP017TransportIsolation(unittest.TestCase):
             _stop_connected_gate(sender, recv_sock, reader)
 
     def test_T_P017_22_discover_ip_and_drain_overflow_fail_closed(self):
+        arm = threading.Event()
+        rel = threading.Event()
+
+        def _wrap_hold(rs):
+            orig_recv = rs.recv
+
+            class _HoldSock:
+                def __getattr__(self, name):
+                    return getattr(rs, name)
+
+                def fileno(self) -> int:
+                    return rs.fileno()
+
+                def recv(self, n: int) -> bytes:
+                    if arm.is_set():
+                        arm.clear()
+                        rel.wait(timeout=1.0)
+                    return orig_recv(n)
+
+            return _HoldSock()
+
         sender, recv_sock, _st, reader, gate = _start_connected_gate(
-            {1001: 11}, max_barrier_drain_packets=2
+            {1001: 11}, max_barrier_drain_packets=2, sock_wrapper=_wrap_hold
         )
         ctrl_got = threading.Event()
         gate.add_socket_listener(lambda _d: ctrl_got.set(), is_control=True)
@@ -621,24 +649,6 @@ class TestP017TransportIsolation(unittest.TestCase):
             self.assertEqual(gate.control_packets, 1)
 
             # Force drain overflow (> max_barrier_drain_packets=2) -> FAILED fail-closed
-            arm = threading.Event()
-            rel = threading.Event()
-            orig_recv = recv_sock.recv
-
-            class _HoldSock:
-                def __getattr__(self, name):
-                    return getattr(recv_sock, name)
-
-                def fileno(self) -> int:
-                    return recv_sock.fileno()
-
-                def recv(self, n: int) -> bytes:
-                    if arm.is_set():
-                        arm.clear()
-                        rel.wait(timeout=1.0)
-                    return orig_recv(n)
-
-            _st.socket = _HoldSock()
             arm.set()
             sender.send(make_rtp_packet(1, ssrc=1001))
             for seq in range(2, 10):
@@ -906,25 +916,30 @@ class TestP017TransportIsolation(unittest.TestCase):
             _stop_connected_gate(sender, recv_sock, reader)
 
     def test_T_P017_30_heterogeneous_batch_fifo(self):
-        sender, recv_sock, state, reader, gate = _start_connected_gate({1001: 11, 2002: 22, 3003: 33})
         hit = threading.Event()
         rel = threading.Event()
-        orig_recv = recv_sock.recv
 
-        class _HoldSock:
-            def __getattr__(self, name):
-                return getattr(recv_sock, name)
+        def _wrap_hold(rs):
+            orig_recv = rs.recv
 
-            def fileno(self) -> int:
-                return recv_sock.fileno()
+            class _HoldSock:
+                def __getattr__(self, name):
+                    return getattr(rs, name)
 
-            def recv(self, n: int) -> bytes:
-                if not hit.is_set():
-                    hit.set()
-                    rel.wait(timeout=1.5)
-                return orig_recv(n)
+                def fileno(self) -> int:
+                    return rs.fileno()
 
-        state.socket = _HoldSock()
+                def recv(self, n: int) -> bytes:
+                    if not hit.is_set():
+                        hit.set()
+                        rel.wait(timeout=1.5)
+                    return orig_recv(n)
+
+            return _HoldSock()
+
+        sender, recv_sock, state, reader, gate = _start_connected_gate(
+            {1001: 11, 2002: 22, 3003: 33}, sock_wrapper=_wrap_hold
+        )
         try:
             sender.send(make_rtp_packet(1, ssrc=1001))
             self.assertTrue(hit.wait(timeout=1.0))
@@ -2440,6 +2455,370 @@ class TestP017TransportIsolation(unittest.TestCase):
                 self.assertFalse(reader.is_alive(), f"Orphan thread on iteration {i}")
                 self.assertEqual(wake_r.fileno(), -1, f"wake_r leak on iteration {i}")
                 self.assertEqual(wake_w.fileno(), -1, f"wake_w leak on iteration {i}")
+        finally:
+            sys.setswitchinterval(orig_sw)
+
+    # ── T-P017-53..55: Reporte #101 Residual A (barreras en vuelo) y Residual B (T-P017-30) ──
+    def test_T_P017_53_inflight_batch_invalidated_by_stop_pause_and_pause_resume_10x(self):
+        # 1) Invalidación en _after_eagain_hook (lote ya retirado de _pending_barriers, aún PENDING)
+        for mode in ("stop", "pause", "pause_resume"):
+            for i in range(10):
+                sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+                req_holder: list[BarrierRequest] = []
+                try:
+                    orig_enq = reader.enqueue_barrier
+
+                    def _capture_enq(*args, **kwargs):
+                        r = orig_enq(*args, **kwargs)
+                        if r is not None:
+                            req_holder.append(r)
+                        return r
+
+                    reader.enqueue_barrier = _capture_enq
+
+                    resumed_ev = threading.Event()
+
+                    def _hook():
+                        if mode == "stop":
+                            reader.stop()
+                        elif mode == "pause":
+                            reader.pause()
+                        else:
+                            reader.pause()
+                            reader.resume()
+                            resumed_ev.set()
+
+                    reader._after_eagain_hook = _hook
+                    st, _g, _em = gate.authorize_user(11, 100, timeout=1.0)
+                    self.assertIs(st, BarrierState.FAILED, f"{mode} iter {i}: got {st}")
+                    self.assertNotIn(11, gate._allowed_users)
+                    self.assertFalse(gate._capture_active)
+                    self.assertEqual(len(req_holder), 1)
+                    self.assertEqual(req_holder[0].resolve_count, 1)
+
+                    if mode == "pause_resume":
+                        self.assertTrue(resumed_ev.wait(timeout=1.0))
+                        reader._after_eagain_hook = None
+                        st_new, _g2, _em2 = gate.authorize_user(11, 100, timeout=1.0)
+                        self.assertIs(st_new, BarrierState.COMMITTED)
+                        self.assertIn(11, gate._allowed_users)
+                finally:
+                    _stop_connected_gate(sender, recv_sock, reader)
+
+        # 2) Invalidación en _before_apply_hook (ya en COMMITTING)
+        for mode in ("stop", "pause", "pause_resume"):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            req_holder = []
+            try:
+                orig_enq = reader.enqueue_barrier
+
+                def _capture_enq2(*args, **kwargs):
+                    r = orig_enq(*args, **kwargs)
+                    if r is not None:
+                        req_holder.append(r)
+                    return r
+
+                reader.enqueue_barrier = _capture_enq2
+
+                def _pre_hook(_req):
+                    if mode == "stop":
+                        reader.stop()
+                    elif mode == "pause":
+                        reader.pause()
+                    else:
+                        reader.pause()
+                        reader.resume()
+
+                reader._before_apply_hook = _pre_hook
+                st, _g, _em = gate.authorize_user(11, 100, timeout=1.0)
+                self.assertIs(st, BarrierState.FAILED, f"committing {mode}: got {st}")
+                self.assertNotIn(11, gate._allowed_users)
+                self.assertFalse(gate._capture_active)
+                self.assertEqual(len(req_holder), 1)
+                self.assertEqual(req_holder[0].resolve_count, 1)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_54_inflight_heterogeneous_batch_stop_pause_and_normal_disconnect(self):
+        # 1) Lote heterogéneo invalidado completo durante _after_eagain_hook
+        for mode in ("stop", "pause_resume"):
+            hit = threading.Event()
+            rel = threading.Event()
+
+            def _wrap_hold(rs):
+                orig_recv = rs.recv
+
+                class _HoldSock:
+                    def __getattr__(self, name):
+                        return getattr(rs, name)
+
+                    def fileno(self) -> int:
+                        return rs.fileno()
+
+                    def recv(self, n: int) -> bytes:
+                        if not hit.is_set():
+                            hit.set()
+                            rel.wait(timeout=1.5)
+                        return orig_recv(n)
+
+                return _HoldSock()
+
+            sender, recv_sock, _st, reader, gate = _start_connected_gate(
+                {1001: 11, 2002: 22, 3003: 33}, sock_wrapper=_wrap_hold
+            )
+            try:
+                sender.send(make_rtp_packet(1, ssrc=1001))
+                self.assertTrue(hit.wait(timeout=1.0))
+                tid, stok = gate._transport_id, gate._session_token
+                _k1, cgen_11, _t1, _s1 = gate.prepare_authorize(11, 100)
+                _k2, cgen_22, _t2, _s2 = gate.prepare_authorize(22, 100)
+                cgen_33, tid_33, stok_33 = gate.revoke_user_sync(33)
+                expected_cgen_after_a1 = gate._control_gen_seq + 1
+                reqs = [
+                    reader.enqueue_barrier(
+                        kind="authorize", user_id=11, expected_control_gen=cgen_11,
+                        expected_transport_id=tid, expected_session_token=stok,
+                        apply_fn=gate.make_authorize_apply_fn(11, 100, cgen_11, tid, stok),
+                    ),
+                    reader.enqueue_barrier(
+                        kind="authorize", user_id=22, expected_control_gen=cgen_22,
+                        expected_transport_id=tid, expected_session_token=stok,
+                        apply_fn=gate.make_authorize_apply_fn(22, 100, cgen_22, tid, stok),
+                    ),
+                    reader.enqueue_barrier(
+                        kind="change_dest", user_id=11, expected_control_gen=expected_cgen_after_a1,
+                        expected_transport_id=tid, expected_session_token=stok,
+                        apply_fn=gate.make_authorize_apply_fn(11, 200, expected_cgen_after_a1, tid, stok),
+                    ),
+                    reader.enqueue_barrier(
+                        kind="revoke", user_id=33, expected_control_gen=cgen_33,
+                        expected_transport_id=tid_33, expected_session_token=stok_33,
+                        apply_fn=lambda _r, _t: BarrierState.COMMITTED,
+                    ),
+                ]
+                reader._after_eagain_hook = (
+                    (lambda: reader.stop())
+                    if mode == "stop"
+                    else (lambda: (reader.pause(), reader.resume()))
+                )
+                rel.set()
+                for r in reqs:
+                    self.assertTrue(r.done_event.wait(timeout=1.5))
+                    self.assertEqual(r.resolve_count, 1)
+                    self.assertIs(r.get_state(), BarrierState.FAILED)
+                self.assertEqual(gate._allowed_users, set())
+                self.assertFalse(gate._capture_active)
+            finally:
+                rel.set()
+                _stop_connected_gate(sender, recv_sock, reader)
+
+        # 2) Interrupción a mitad de lote: ítem 1 confirma, pausa en _before_apply_hook de ítem 2.
+        hit2 = threading.Event()
+        rel2 = threading.Event()
+
+        def _wrap_hold2(rs):
+            orig_recv = rs.recv
+
+            class _HoldSock2:
+                def __getattr__(self, name):
+                    return getattr(rs, name)
+
+                def fileno(self) -> int:
+                    return rs.fileno()
+
+                def recv(self, n: int) -> bytes:
+                    if not hit2.is_set():
+                        hit2.set()
+                        rel2.wait(timeout=1.5)
+                    return orig_recv(n)
+
+            return _HoldSock2()
+
+        sender, recv_sock, _st, reader, gate = _start_connected_gate(
+            {1001: 11, 2002: 22}, sock_wrapper=_wrap_hold2
+        )
+        try:
+            sender.send(make_rtp_packet(1, ssrc=1001))
+            self.assertTrue(hit2.wait(timeout=1.0))
+            tid, stok = gate._transport_id, gate._session_token
+            _k1, cgen_11, _t1, _s1 = gate.prepare_authorize(11, 100)
+            _k2, cgen_22, _t2, _s2 = gate.prepare_authorize(22, 100)
+            r1 = reader.enqueue_barrier(
+                kind="authorize", user_id=11, expected_control_gen=cgen_11,
+                expected_transport_id=tid, expected_session_token=stok,
+                apply_fn=gate.make_authorize_apply_fn(11, 100, cgen_11, tid, stok),
+            )
+            r2 = reader.enqueue_barrier(
+                kind="authorize", user_id=22, expected_control_gen=cgen_22,
+                expected_transport_id=tid, expected_session_token=stok,
+                apply_fn=gate.make_authorize_apply_fn(22, 100, cgen_22, tid, stok),
+            )
+            reader._before_apply_hook = lambda req: reader.pause() if req.user_id == 22 else None
+            rel2.set()
+            self.assertTrue(r1.done_event.wait(timeout=1.5))
+            self.assertTrue(r2.done_event.wait(timeout=1.5))
+            self.assertIs(r1.get_state(), BarrierState.COMMITTED)
+            self.assertIs(r2.get_state(), BarrierState.FAILED)
+            self.assertEqual(r1.resolve_count, 1)
+            self.assertEqual(r2.resolve_count, 1)
+            self.assertIn(11, gate._allowed_users)
+            self.assertNotIn(22, gate._allowed_users)
+        finally:
+            rel2.set()
+            _stop_connected_gate(sender, recv_sock, reader)
+
+        # 3) 10x invalidación de época + stop() en _after_eagain_hook -> FAILED ("disconnect")
+        for _ in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            req_holder = []
+            try:
+                orig_enq = reader.enqueue_barrier
+                reader.enqueue_barrier = lambda *a, **kw: (
+                    req_holder.append(r := orig_enq(*a, **kw)) or r
+                )
+                reader._after_eagain_hook = lambda: (
+                    gate.bump_transport_epoch("disconnect"),
+                    reader.stop(),
+                )
+                st, _g, _em = gate.authorize_user(11, 100, timeout=1.0)
+                self.assertIs(st, BarrierState.FAILED)
+                self.assertEqual(len(req_holder), 1)
+                self.assertEqual(req_holder[0].error_type, "disconnect")
+                self.assertEqual(req_holder[0].resolve_count, 1)
+                self.assertNotIn(11, gate._allowed_users)
+                self.assertFalse(gate._capture_active)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+        # 4) bump_transport_epoch("reconnect") durante _before_apply_hook -> REVOKED ("stale_generation")
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        req_holder = []
+        try:
+            orig_enq = reader.enqueue_barrier
+            reader.enqueue_barrier = lambda *a, **kw: (
+                req_holder.append(r := orig_enq(*a, **kw)) or r
+            )
+            reader._before_apply_hook = lambda _req: gate.bump_transport_epoch("reconnect")
+            st, _g, _em = gate.authorize_user(11, 100, timeout=1.0)
+            self.assertIs(st, BarrierState.REVOKED)
+            self.assertEqual(len(req_holder), 1)
+            self.assertEqual(req_holder[0].error_type, "stale_generation")
+            self.assertEqual(req_holder[0].resolve_count, 1)
+            self.assertNotIn(11, gate._allowed_users)
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+        # 5) SewyVoiceConnectionState.disconnect(wait=True) real con UDP loopback en _after_eagain_hook
+        class _FakeVC:
+            def __init__(self):
+                self._ssrc_to_id = {1001: 11}
+                self._reader = vs.MISSING
+                self.channel = None
+
+            def stop(self) -> None:
+                pass
+
+            def cleanup(self) -> None:
+                pass
+
+        peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        peer.bind(("127.0.0.1", 0))
+        vcs = SewyVoiceConnectionState(_FakeVC())
+        try:
+            vcs._create_socket()
+            vcs.socket.connect(peer.getsockname())
+            wake_r, wake_w = vcs._socket_reader._wake_r, vcs._socket_reader._wake_w
+            hit_eagain = threading.Event()
+            rel_eagain = threading.Event()
+
+            def _eagain_hook():
+                if not hit_eagain.is_set():
+                    hit_eagain.set()
+                    rel_eagain.wait(timeout=2.0)
+
+            vcs._socket_reader._after_eagain_hook = _eagain_hook
+            auth_out: list[BarrierState] = []
+            t_auth = threading.Thread(
+                target=lambda: auth_out.append(vcs._transport_gate.authorize_user(11, 100, timeout=2.0)[0])
+            )
+            t_auth.start()
+            self.assertTrue(hit_eagain.wait(timeout=1.0))
+            stop_seen = threading.Event()
+            orig_stop = vcs._socket_reader.stop
+
+            def _tracked_stop():
+                orig_stop()
+                stop_seen.set()
+
+            vcs._socket_reader.stop = _tracked_stop
+            vcs._disconnected.set()
+            disc_thread = threading.Thread(target=lambda: asyncio.run(vcs.disconnect(wait=True)))
+            disc_thread.start()
+            self.assertTrue(stop_seen.wait(timeout=1.0))
+            self.assertTrue(vcs._socket_reader._end.is_set())
+            rel_eagain.set()
+            t_auth.join(timeout=2.0)
+            disc_thread.join(timeout=2.0)
+            self.assertEqual(auth_out, [BarrierState.FAILED])
+            self.assertNotIn(11, vcs._transport_gate._allowed_users)
+            self.assertFalse(vcs._transport_gate._capture_active)
+            self.assertFalse(vcs._socket_reader.is_alive())
+            self.assertEqual(wake_r.fileno(), -1)
+            self.assertEqual(wake_w.fileno(), -1)
+        finally:
+            vcs._socket_reader.stop()
+            vcs._socket_reader.join(timeout=1.0)
+            peer.close()
+
+    def test_T_P017_55_inflight_timeout_compensation_and_t_p017_30_deterministic_50x(self):
+        import sys
+
+        # 1) Compensación de timeout concurrente con stop()/pause() sobre barrera en vuelo.
+        for mode in ("stop", "pause"):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            req_holder: list[BarrierRequest] = []
+            in_hook = threading.Event()
+            rel_hook = threading.Event()
+            try:
+                orig_enq = reader.enqueue_barrier
+                reader.enqueue_barrier = lambda *a, **kw: (
+                    req_holder.append(r := orig_enq(*a, **kw)) or r
+                )
+
+                def _eagain_hold():
+                    in_hook.set()
+                    rel_hook.wait(timeout=1.5)
+                    if mode == "stop":
+                        reader.stop()
+                    else:
+                        reader.pause()
+
+                reader._after_eagain_hook = _eagain_hold
+                out: list[BarrierState] = []
+                t = threading.Thread(
+                    target=lambda: out.append(gate.authorize_user(11, 100, timeout=0.06)[0])
+                )
+                t.start()
+                self.assertTrue(in_hook.wait(timeout=1.0))
+                t.join(timeout=1.0)
+                rel_hook.set()
+                reader.stop()
+                reader.join(timeout=1.0)
+                self.assertEqual(len(out), 1)
+                self.assertIn(out[0], (BarrierState.CANCELLED, BarrierState.FAILED))
+                self.assertNotIn(11, gate._allowed_users)
+                self.assertFalse(gate._capture_active)
+                self.assertEqual(req_holder[0].resolve_count, 1)
+            finally:
+                rel_hook.set()
+                _stop_connected_gate(sender, recv_sock, reader)
+
+        # 2) 50 repeticiones consecutivas de T-P017-30 bajo switchinterval de 50 µs.
+        orig_sw = sys.getswitchinterval()
+        sys.setswitchinterval(0.00005)
+        try:
+            for _ in range(50):
+                self.test_T_P017_30_heterogeneous_batch_fifo()
         finally:
             sys.setswitchinterval(orig_sw)
 
