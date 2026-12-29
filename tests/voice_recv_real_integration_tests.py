@@ -198,6 +198,75 @@ class TestRealVoiceRecvPR65Integration(unittest.TestCase):
         finally:
             loop.close()
 
+    def test_p017_real_voice_recv_router_and_decoder_reset_semantics(self):
+        from discord.ext.voice_recv import router as vr_router
+        from utils.voice_transport_gate import (
+            BarrierSocketReader,
+            ConsentTransportGate,
+            SewyVoiceConnectionState,
+            reset_ssrc_decoder_safe,
+            stop_original_socket_reader,
+        )
+
+        # VoiceRecvClientCls must be wrapped with SewyVoiceRecvClient while subclassing real VoiceRecvClient
+        self.assertTrue(issubclass(vsm.VoiceRecvClientCls, voice_recv.VoiceRecvClient))
+        self.assertEqual(vsm.VoiceRecvClientCls.__name__, "SewyVoiceRecvClient")
+
+        # Real PacketRouter.destroy_decoder() blackholes ssrc; reset_ssrc_decoder_safe() does not & updates _cached_id
+        class _Sink:
+            def wants_opus(self) -> bool:
+                return True
+
+            def write(self, _u, _d) -> None:
+                pass
+
+            def cleanup(self) -> None:
+                pass
+
+        class _Reader:
+            error = None
+
+            def _get_id_from_ssrc(self, _ssrc: int):
+                return None
+
+        r_pitfall = vr_router.PacketRouter(_Sink(), _Reader())
+        dec_pitfall = vr_opus.PacketDecoder(r_pitfall, 777)
+        r_pitfall.decoders[777] = dec_pitfall
+        r_pitfall.destroy_decoder(777)
+        self.assertIn(777, r_pitfall._dropped_ssrcs)
+
+        r_safe = vr_router.PacketRouter(_Sink(), _Reader())
+        dec_safe = vr_opus.PacketDecoder(r_safe, 777)
+        dec_safe.set_user_id(11)
+        dec_safe._last_seq = 55
+        dec_safe._last_ts = 52800
+        dec_safe._dave_ok.add(55)
+        dec_safe._dave_bad.add(54)
+        r_safe.decoders[777] = dec_safe
+        # Prove upstream reset() leaves _cached_id untouched
+        dec_safe.reset()
+        self.assertEqual(dec_safe._cached_id, 11)
+        # Prove reset_ssrc_decoder_safe() updates _cached_id and avoids _dropped_ssrcs
+        self.assertTrue(reset_ssrc_decoder_safe(r_safe, 777, 33))
+        self.assertEqual(dec_safe._cached_id, 33)
+        self.assertNotIn(777, r_safe._dropped_ssrcs)
+        self.assertEqual(dec_safe._last_seq, -1)
+        self.assertEqual(dec_safe._dave_ok, set())
+        self.assertEqual(dec_safe._dave_bad, set())
+
+        # Real SewyVoiceConnectionState stops original SocketReader and installs BarrierSocketReader + Gate
+        fake_vc = types.SimpleNamespace(_ssrc_to_id={}, _reader=None)
+        conn = SewyVoiceConnectionState(fake_vc)
+        try:
+            self.assertFalse(conn._orig_reader.is_alive())
+            self.assertIsInstance(conn._socket_reader, BarrierSocketReader)
+            self.assertIsInstance(conn._transport_gate, ConsentTransportGate)
+            self.assertEqual(len(conn._socket_reader._callbacks), 1)
+        finally:
+            conn._socket_reader.stop()
+            conn._socket_reader.join(timeout=1.0)
+            stop_original_socket_reader(conn._orig_reader, timeout=0.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

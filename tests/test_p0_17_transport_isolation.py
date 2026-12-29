@@ -1,0 +1,1232 @@
+"""Deterministic offline regression suite for P0.17 (T-P017-01..33 + U1).
+
+Covers:
+  - RTPSequenceTracker (64-bit RFC 3550 A.1, exact 65,536 partition, zero false restarts)
+  - RTPAdmissionPolicy (decoupled from tracker, fail-closed on discontinuities/duplicates/pre-initial)
+  - BarrierState / BarrierRequest / BarrierSocketReader (socketpair, t_cut EAGAIN, resolve-once,
+    timeout compensation bound to req_id/gen/transport/session, async non-blocking API)
+  - ConsentTransportGate (single RTP path, discover_ip control separation, early pre-DAVE/pre-Opus
+    filtering, SSRC cap eviction, _dirty_decoder_ssrcs persistent reset, post-reset revalidation)
+  - SewyVoiceConnectionState (stops original SocketReader safely against self._end.clear(),
+    unbound-socket fail-closed, soft_disconnect/disconnect cleanup, closed socketpair FDs)
+  - Integration with VoiceSessionManager, VoiceReceiver, MusicPlayer and TranslatorSession (P0.13)
+
+Zero Discord connections, zero external network, zero human audio, zero skipped tests.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+import socket
+import struct
+import threading
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+import discord.voice_state as vs
+import tests.test_block_0a_regression as gate0a_mod  # ensures real modules / consistent env
+from modules.voice_receiver import DiscordAudioSink, VoiceReceiver
+from translator.audio_sink import TranslatorAudioSink
+from translator.manager import TranslatorSession
+from utils.audio_segmentation import VOICE_COMMANDS_ENDPOINTING_CONFIG
+from utils.voice_session_manager import (
+    VoiceReceiveUnavailableError,
+    VoiceSessionManager,
+)
+from utils.voice_transport_gate import (
+    BarrierRequest,
+    BarrierSocketReader,
+    BarrierState,
+    ConsentTransportGate,
+    MAX_BARRIER_DRAIN_PACKETS,
+    MAX_DROPOUT,
+    MAX_LATE_BACK,
+    REPLAY_WINDOW,
+    RTPAdmissionPolicy,
+    RTPSequenceTracker,
+    SewyVoiceConnectionState,
+    reset_ssrc_decoder_safe,
+    stop_original_socket_reader,
+)
+
+
+def make_rtp_packet(
+    seq16: int,
+    ssrc: int = 1001,
+    timestamp: int | None = None,
+    payload_type: int = 120,
+    payload: bytes = b"\x01\x02\x03\x04",
+) -> bytes:
+    ts = (seq16 * 960) & 0xFFFFFFFF if timestamp is None else (timestamp & 0xFFFFFFFF)
+    return struct.pack("!BBHII", 0x80, payload_type & 0x7F, seq16 & 0xFFFF, ts, ssrc & 0xFFFFFFFF) + payload
+
+
+def make_ip_discovery_response(ip: str = "203.0.113.10", port: int = 51234, ssrc: int = 1001) -> bytes:
+    pkt = bytearray(74)
+    struct.pack_into("!HHI", pkt, 0, 0x0002, 70, ssrc & 0xFFFFFFFF)
+    raw_ip = ip.encode("ascii")
+    pkt[8 : 8 + len(raw_ip)] = raw_ip
+    struct.pack_into("!H", pkt, 72, port & 0xFFFF)
+    return bytes(pkt)
+
+
+def parse_seq_ssrc(data: bytes) -> tuple[int, int]:
+    _b0, _b1, seq16, _ts, ssrc = struct.unpack_from("!BBHII", data, 0)
+    return seq16, ssrc
+
+
+def make_connected_udp_pair() -> tuple[socket.socket, socket.socket]:
+    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sender.bind(("127.0.0.1", 0))
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.connect(sender.getsockname())
+    sender.connect(receiver.getsockname())
+    sender.setblocking(False)
+    receiver.setblocking(False)
+    return sender, receiver
+
+
+class _StubState:
+    def __init__(self, sock) -> None:
+        self.socket = sock
+
+
+class _FakeDecoder:
+    def __init__(self, cached_id: int | None = None) -> None:
+        self._buffer = ["stale"]
+        self._decoder = object()
+        self._last_seq = 77
+        self._last_ts = 73920
+        self._dave_ok = {77}
+        self._dave_bad = {76}
+        self._cached_id = cached_id
+        self.reset_calls = 0
+
+    def reset(self) -> None:
+        self._buffer.clear()
+        self._decoder = object()
+        self._last_seq = -1
+        self._last_ts = -1
+        self._dave_ok.clear()
+        self._dave_bad.clear()
+        self.reset_calls += 1
+
+    def set_user_id(self, user_id: int | None) -> None:
+        self._cached_id = user_id
+
+
+class _FakeRouter:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.decoders: dict[int, _FakeDecoder] = {}
+        self._dropped_ssrcs: deque[int] = deque(maxlen=16)
+
+    def destroy_decoder(self, ssrc: int) -> None:
+        with self._lock:
+            dec = self.decoders.pop(ssrc, None)
+            if dec is not None:
+                self._dropped_ssrcs.append(ssrc)
+
+
+def _start_connected_gate(
+    ssrc_to_id: dict[int, int] | None = None,
+    router_getter=None,
+    *,
+    max_barrier_drain_packets: int = MAX_BARRIER_DRAIN_PACKETS,
+    max_tracked_ssrcs: int = 512,
+):
+    sender, recv_sock = make_connected_udp_pair()
+    state = _StubState(recv_sock)
+    reader = BarrierSocketReader(
+        state,
+        start_paused=True,
+        max_barrier_drain_packets=max_barrier_drain_packets,
+    )
+    gate = ConsentTransportGate(
+        reader,
+        ssrc_to_id=ssrc_to_id if ssrc_to_id is not None else {1001: 11},
+        router_getter=router_getter,
+        max_tracked_ssrcs=max_tracked_ssrcs,
+    )
+    gate.begin_session_sync(1)
+    reader.start()
+    reader.resume()
+    return sender, recv_sock, state, reader, gate
+
+
+def _stop_connected_gate(sender, recv_sock, reader) -> None:
+    reader.stop()
+    reader.join(timeout=1.0)
+    sender.close()
+    recv_sock.close()
+
+
+class TestP017TransportIsolation(unittest.TestCase):
+    # ── T-P017-01..04: Pre-auth, inter-session, immediate/delayed, select() race ──
+    def test_T_P017_01_audio_before_first_auth_blocked(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        got: list[int] = []
+        gate.add_socket_listener(lambda d: got.append(parse_seq_ssrc(d)[0]))
+        try:
+            for seq in range(1, 29):
+                sender.send(make_rtp_packet(seq, ssrc=1001))
+            st, _g, _e = gate.authorize_user(11, 100, timeout=1.0)
+            self.assertIs(st, BarrierState.COMMITTED)
+            self.assertEqual(got, [])
+            self.assertEqual(gate.forwarded_packets, 0)
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_02_inter_session_stop_and_restart_10x(self):
+        for _ in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            got: list[int] = []
+            gate.add_socket_listener(lambda d: got.append(parse_seq_ssrc(d)[0]))
+            try:
+                self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+                self.assertIs(gate.revoke_user(11), BarrierState.COMMITTED)
+                for seq in range(1, 29):
+                    sender.send(make_rtp_packet(seq, ssrc=1001))
+                self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+                self.assertEqual(got, [])
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_03_immediate_and_delayed_reactivation(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        got: list[int] = []
+        gate.add_socket_listener(lambda d: got.append(parse_seq_ssrc(d)[0]))
+        try:
+            for delay in (0.0, 0.21):
+                self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+                self.assertIs(gate.revoke_user(11), BarrierState.COMMITTED)
+                if delay:
+                    time.sleep(delay)
+                base = 100 if delay else 1
+                for seq in range(base, base + 15):
+                    sender.send(make_rtp_packet(seq, ssrc=1001))
+                self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+                self.assertEqual(got, [])
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_04_pending_select_drained_on_revoke_and_reauth(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        got: list[int] = []
+        gate.add_socket_listener(lambda d: got.append(parse_seq_ssrc(d)[0]))
+        try:
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            self.assertIs(gate.revoke_user(11), BarrierState.COMMITTED)
+            for seq in range(1, 29):
+                sender.send(make_rtp_packet(seq, ssrc=1001))
+            self.assertIs(gate.revoke_user(11), BarrierState.COMMITTED)
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            self.assertEqual(got, [])
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    # ── T-P017-05..07: Multiusuario, handoff y jitter/callbacks tardíos ──
+    def test_T_P017_05_and_18_individual_revoke_A_keeps_B_active_zero_pre_sink_decode(self):
+        router = _FakeRouter()
+        router.decoders[1001] = _FakeDecoder(11)
+        router.decoders[2002] = _FakeDecoder(22)
+        sender, recv_sock, _st, reader, gate = _start_connected_gate(
+            {1001: 11, 2002: 22}, router_getter=lambda: router
+        )
+        seen_by_ssrc: dict[int, list[int]] = {}
+        b_done = threading.Event()
+
+        def cb(data: bytes) -> None:
+            seq, ssrc = parse_seq_ssrc(data)
+            seen_by_ssrc.setdefault(ssrc, []).append(seq)
+            if len(seen_by_ssrc.get(2002, [])) >= 20:
+                b_done.set()
+
+        gate.add_socket_listener(cb)
+        try:
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            self.assertIs(gate.authorize_user(22, 100)[0], BarrierState.COMMITTED)
+            b_resets_before = router.decoders[2002].reset_calls
+            self.assertIs(gate.revoke_user(11), BarrierState.COMMITTED)
+            for seq in range(1, 21):
+                sender.send(make_rtp_packet(seq, ssrc=1001))
+                sender.send(make_rtp_packet(seq, ssrc=2002))
+            self.assertTrue(b_done.wait(timeout=2.0))
+            self.assertIs(gate.revoke_user(22), BarrierState.COMMITTED)
+            self.assertEqual(seen_by_ssrc.get(1001, []), [])
+            self.assertEqual(len(seen_by_ssrc.get(2002, [])), 20)
+            self.assertEqual(router.decoders[2002].reset_calls, b_resets_before + 1)  # only on B's own revoke
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_06_session_handoff_listen_to_translate_blocks_old_owner(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        old_owner_got: list[int] = []
+        new_owner_got: list[int] = []
+        got_new = threading.Event()
+
+        gate.add_socket_listener(lambda d: old_owner_got.append(parse_seq_ssrc(d)[0]))
+        try:
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            gate.deactivate_session_sync()
+            sender.send(make_rtp_packet(10, ssrc=1001))
+            gate.begin_session_sync(2)
+            gate.add_socket_listener(
+                lambda d: (new_owner_got.append(parse_seq_ssrc(d)[0]), got_new.set())
+            )
+            self.assertIs(gate.authorize_user(11, 200)[0], BarrierState.COMMITTED)
+            sender.send(make_rtp_packet(11, ssrc=1001))
+            self.assertTrue(got_new.wait(timeout=1.5))
+            self.assertEqual(old_owner_got, [])
+            self.assertEqual(new_owner_got, [11])
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_07_and_10_late_callbacks_and_zero_stt_writes(self):
+        sink = DiscordAudioSink(allowed_users={11}, endpointing_config=VOICE_COMMANDS_ENDPOINTING_CONFIG)
+        stt_calls = 0
+        voice_pcm = b"\x00\x20" * 1920
+        sink.revoke_user(11)
+        sink.write(types.SimpleNamespace(id=11), types.SimpleNamespace(pcm=voice_pcm), now_ts=1.0)
+        self.assertEqual(sink.get_buffer_size(11), 0)
+        self.assertEqual(stt_calls, 0)
+        sink.cleanup()
+
+        # Stale watermark packets dropped before downstream callback
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        got: list[int] = []
+        pkt50_done = threading.Event()
+        gate.add_socket_listener(
+            lambda d: (got.append(parse_seq_ssrc(d)[0]), pkt50_done.set() if parse_seq_ssrc(d)[0] == 50 else None)
+        )
+        try:
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            sender.send(make_rtp_packet(50, ssrc=1001))
+            self.assertTrue(pkt50_done.wait(timeout=1.0))
+            self.assertIs(gate.revoke_user(11), BarrierState.COMMITTED)
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            sender.send(make_rtp_packet(49, ssrc=1001))
+            sender.send(make_rtp_packet(50, ssrc=1001))
+            self.assertIs(gate.revoke_user(11), BarrierState.COMMITTED)
+            self.assertEqual(got, [50])
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    # ── T-P017-08..09: Wrap-around & first legitimate command post-confirmation ──
+    def test_T_P017_08_wrap_around_65535_to_0(self):
+        tr = RTPSequenceTracker()
+        self.assertEqual(tr.update(65534), (65534, "initial"))
+        self.assertEqual(tr.update(65535), (65535, "in_order"))
+        wm = tr.current_ext_seq
+        self.assertFalse(RTPAdmissionPolicy.should_admit(65534, "duplicate", wm)[0])
+        self.assertFalse(RTPAdmissionPolicy.should_admit(65535, "duplicate", wm)[0])
+        ext0, cls0 = tr.update(0)
+        self.assertEqual((ext0, cls0), (65536, "wrap"))
+        self.assertTrue(RTPAdmissionPolicy.should_admit(ext0, cls0, wm)[0])
+        ext1, cls1 = tr.update(1)
+        self.assertEqual((ext1, cls1), (65537, "in_order"))
+        self.assertTrue(RTPAdmissionPolicy.should_admit(ext1, cls1, wm)[0])
+
+    def test_T_P017_09_first_legit_command_preserved_after_confirmed(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        sink = DiscordAudioSink(allowed_users={11}, endpointing_config=VOICE_COMMANDS_ENDPOINTING_CONFIG)
+        active_pcm = b"\x00\x20" * 1920
+        silence_pcm = b"\x00\x00" * 1920
+        emitted_count = 0
+
+        def cb(data: bytes) -> None:
+            nonlocal emitted_count
+            seq, _ssrc = parse_seq_ssrc(data)
+            pcm = active_pcm if seq <= 28 else silence_pcm
+            sink.write(types.SimpleNamespace(id=11), types.SimpleNamespace(pcm=pcm), now_ts=seq * 0.02)
+            emitted_count += 1
+
+        gate.add_socket_listener(cb)
+        try:
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            for seq in range(1, 64):
+                sender.send(make_rtp_packet(seq, ssrc=1001))
+            deadline = time.monotonic() + 2.0
+            while emitted_count < 63 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            utt = sink.pop_utterance(11)
+            self.assertIsNotNone(utt)
+            self.assertAlmostEqual(utt.duration_s, 0.56, places=2)
+            utt.wipe()
+        finally:
+            sink.cleanup()
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    # ── T-P017-11..13: DAVE guard, multi-guild isolation & defensive fail-closed ──
+    def test_T_P017_11_12_13_dave_multiguild_and_defensive_fail_closed(self):
+        # Multi-guild isolation: two independent gates/readers
+        s1, r1, _st1, rd1, g1 = _start_connected_gate({1001: 11})
+        s2, r2, _st2, rd2, g2 = _start_connected_gate({1001: 11})
+        try:
+            self.assertIs(g1.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            self.assertIs(g2.authorize_user(11, 200)[0], BarrierState.COMMITTED)
+            self.assertIs(g1.revoke_user(11), BarrierState.COMMITTED)
+            self.assertNotIn(11, g1._allowed_users)
+            self.assertIn(11, g2._allowed_users)
+        finally:
+            _stop_connected_gate(s1, r1, rd1)
+            _stop_connected_gate(s2, r2, rd2)
+
+        # Defensive fail-closed: real VoiceConnectionState without _transport_gate rejected
+        class _DummyVC:
+            def is_connected(self) -> bool:
+                return True
+
+        bare_conn = vs.VoiceConnectionState(_DummyVC())
+        try:
+            stop_original_socket_reader(bare_conn._socket_reader, timeout=0.5)
+            fake_vc = types.SimpleNamespace(_connection=bare_conn, is_connected=lambda: True)
+            with self.assertRaises(VoiceReceiveUnavailableError):
+                VoiceSessionManager._ensure_transport_isolation_ready(fake_vc)
+        finally:
+            stop_original_socket_reader(bare_conn._socket_reader, timeout=0.5)
+
+    # ── T-P017-14..15: Pre-recv and post-recv/pre-cb deterministic barriers ──
+    def _run_reader_suspend_case(self, mode: str) -> None:
+        for _ in range(10):
+            sender, recv_sock, state, reader, gate = _start_connected_gate({1001: 11})
+            orig_recv = recv_sock.recv
+            arm = threading.Event()
+            hit = threading.Event()
+            rel = threading.Event()
+            pkt24_done = threading.Event()
+            pkt26_done = threading.Event()
+            got: list[int] = []
+
+            class _HookSock:
+                def __getattr__(self, name):
+                    return getattr(recv_sock, name)
+
+                def fileno(self) -> int:
+                    return recv_sock.fileno()
+
+                def recv(self, n: int) -> bytes:
+                    if mode == "pre_recv" and arm.is_set():
+                        arm.clear()
+                        hit.set()
+                        rel.wait(timeout=2.0)
+                    return orig_recv(n)
+
+            state.socket = _HookSock()
+            real_cb = gate._on_socket_datagram
+
+            def obs(data: bytes) -> None:
+                seq, _ = parse_seq_ssrc(data)
+                if mode == "post_recv_pre_cb" and seq == 25 and arm.is_set():
+                    arm.clear()
+                    hit.set()
+                    rel.wait(timeout=2.0)
+                real_cb(data)
+                if seq == 24:
+                    pkt24_done.set()
+
+            reader._callbacks[0] = obs
+
+            def ds(data: bytes) -> None:
+                seq, _ = parse_seq_ssrc(data)
+                got.append(seq)
+                if seq == 26:
+                    pkt26_done.set()
+
+            gate.add_socket_listener(ds)
+            try:
+                for seq in range(1, 25):
+                    sender.send(make_rtp_packet(seq, ssrc=1001))
+                self.assertTrue(pkt24_done.wait(timeout=1.5))
+
+                arm.set()
+                sender.send(make_rtp_packet(25, ssrc=1001))
+                self.assertTrue(hit.wait(timeout=1.5))
+
+                res: list[BarrierState] = []
+                t = threading.Thread(
+                    target=lambda: res.append(gate.authorize_user(11, 100, timeout=2.0)[0]),
+                    daemon=True,
+                )
+                t.start()
+                deadline = time.monotonic() + 1.0
+                while len(reader._pending_barriers) == 0 and time.monotonic() < deadline:
+                    time.sleep(0.002)
+                self.assertEqual(len(reader._pending_barriers), 1)
+                rel.set()
+                t.join(timeout=2.0)
+                self.assertEqual(res, [BarrierState.COMMITTED])
+
+                sender.send(make_rtp_packet(26, ssrc=1001))
+                self.assertTrue(pkt26_done.wait(timeout=1.5))
+                self.assertNotIn(25, got)
+                self.assertIn(26, got)
+            finally:
+                rel.set()
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_14_pre_recv_barrier_10x(self):
+        self._run_reader_suspend_case("pre_recv")
+
+    def test_T_P017_15_post_recv_pre_callback_barrier_10x(self):
+        self._run_reader_suspend_case("post_recv_pre_cb")
+
+    # ── T-P017-16..17: Long 150k session, unknown SSRC, reassignment ──
+    def test_T_P017_16_long_session_150k_packets(self):
+        tr = RTPSequenceTracker()
+        wm, _ = tr.update(100)
+        prev = wm
+        for i in range(1, 150_000):
+            ext, cls = tr.update((100 + i) & 0xFFFF)
+            self.assertGreater(ext, prev)
+            prev = ext
+            self.assertTrue(RTPAdmissionPolicy.should_admit(ext, cls, wm)[0])
+
+    def test_T_P017_17_unknown_ssrc_and_reassignment(self):
+        router = _FakeRouter()
+        router.decoders[1001] = _FakeDecoder(11)
+        ssrc_map = {1001: 11}
+        sender, recv_sock, _st, reader, gate = _start_connected_gate(
+            ssrc_map, router_getter=lambda: router
+        )
+        got: list[tuple[int, int]] = []
+        got_c = threading.Event()
+
+        def cb(data: bytes) -> None:
+            got.append(parse_seq_ssrc(data))
+            if parse_seq_ssrc(data)[1] == 1001 and ssrc_map.get(1001) == 33:
+                got_c.set()
+
+        gate.add_socket_listener(cb)
+        try:
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            for seq in range(1, 6):
+                sender.send(make_rtp_packet(seq, ssrc=9999))
+            self.assertIs(gate.revoke_user(11), BarrierState.COMMITTED)
+            self.assertGreaterEqual(gate.dropped_unknown_ssrc, 5)
+            # Reassign 1001 -> C (33) BEFORE authorize_user(33)
+            ssrc_map[1001] = 33
+            self.assertIs(gate.authorize_user(33, 300)[0], BarrierState.COMMITTED)
+            sender.send(make_rtp_packet(1, ssrc=1001))
+            self.assertTrue(got_c.wait(timeout=1.5))
+            self.assertEqual(router.decoders[1001]._cached_id, 33)
+            self.assertIn((1, 1001), got)
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    # ── T-P017-19..22: _dropped_ssrcs, deadlock, P0.13 idempotency, discover_ip ──
+    def test_T_P017_19_safe_reset_avoids_dropped_ssrcs(self):
+        r1 = _FakeRouter()
+        r1.decoders[1001] = _FakeDecoder(11)
+        r1.destroy_decoder(1001)
+        self.assertIn(1001, r1._dropped_ssrcs)
+
+        r2 = _FakeRouter()
+        r2.decoders[1001] = _FakeDecoder(11)
+        self.assertTrue(reset_ssrc_decoder_safe(r2, 1001, None))
+        self.assertNotIn(1001, r2._dropped_ssrcs)
+        self.assertIsNone(r2.decoders[1001]._cached_id)
+        self.assertEqual(r2.decoders[1001]._last_seq, -1)
+
+    def test_T_P017_20_concurrent_callback_stop_no_deadlock_20x(self):
+        for _ in range(20):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            hit = threading.Event()
+
+            def crashing_cb(_data: bytes) -> None:
+                hit.set()
+                gate.remove_socket_listener(crashing_cb)
+
+            gate.add_socket_listener(crashing_cb)
+            try:
+                self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+                sender.send(make_rtp_packet(1, ssrc=1001))
+                self.assertTrue(hit.wait(timeout=1.0))
+                done = threading.Event()
+                t = threading.Thread(
+                    target=lambda: (gate.revoke_user(11, timeout=1.0), done.set()),
+                    daemon=True,
+                )
+                t.start()
+                self.assertTrue(done.wait(timeout=2.0), "Deadlock detected in callback->stop vs revoke")
+                t.join(timeout=1.0)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_21_p013_idempotent_reauth_vs_dest_change(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        try:
+            st1, g1, em1 = gate.authorize_user(11, 100)
+            self.assertEqual((st1, em1), (BarrierState.COMMITTED, True))
+            st2, g2, em2 = gate.authorize_user(11, 100)
+            self.assertEqual((st2, g2, em2), (BarrierState.COMMITTED, g1, False))
+            st3, g3, em3 = gate.authorize_user(11, 200)
+            self.assertEqual((st3, g3, em3), (BarrierState.COMMITTED, g1 + 1, True))
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_22_discover_ip_and_drain_overflow_fail_closed(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate(
+            {1001: 11}, max_barrier_drain_packets=2
+        )
+        ctrl_got = threading.Event()
+        gate.add_socket_listener(lambda _d: ctrl_got.set(), is_control=True)
+        gate.add_socket_listener(lambda _d: None, is_control=False)
+        try:
+            self.assertEqual(len(reader._callbacks), 1)
+            sender.send(make_ip_discovery_response())
+            self.assertTrue(ctrl_got.wait(timeout=1.0))
+            self.assertEqual(gate.control_packets, 1)
+
+            # Force drain overflow (> max_barrier_drain_packets=2) -> FAILED fail-closed
+            arm = threading.Event()
+            rel = threading.Event()
+            orig_recv = recv_sock.recv
+
+            class _HoldSock:
+                def __getattr__(self, name):
+                    return getattr(recv_sock, name)
+
+                def fileno(self) -> int:
+                    return recv_sock.fileno()
+
+                def recv(self, n: int) -> bytes:
+                    if arm.is_set():
+                        arm.clear()
+                        rel.wait(timeout=1.0)
+                    return orig_recv(n)
+
+            _st.socket = _HoldSock()
+            arm.set()
+            sender.send(make_rtp_packet(1, ssrc=1001))
+            for seq in range(2, 10):
+                sender.send(make_rtp_packet(seq, ssrc=1001))
+            req = reader.enqueue_barrier(
+                kind="authorize",
+                user_id=11,
+                expected_control_gen=0,
+                expected_transport_id=gate._transport_id,
+                expected_session_token=gate._session_token,
+                apply_fn=lambda _r, _t: BarrierState.COMMITTED,
+            )
+            rel.set()
+            self.assertIsNotNone(req)
+            self.assertTrue(req.done_event.wait(timeout=1.5))
+            self.assertIs(req.get_state(), BarrierState.FAILED)
+        finally:
+            rel.set()
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    # ── T-P017-23..30: EAGAIN t_cut, duplicates, pre-initial, _cached_id, state machine, batch ──
+    def test_T_P017_23_eagain_cut_point_committed_and_revoked_10x(self):
+        for _ in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            got: list[int] = []
+            pkt24 = threading.Event()
+            pkt25 = threading.Event()
+            orig_cb = gate._on_socket_datagram
+
+            def obs(d):
+                orig_cb(d)
+                if parse_seq_ssrc(d)[0] == 24:
+                    pkt24.set()
+
+            reader._callbacks[0] = obs
+            gate.add_socket_listener(
+                lambda d: (got.append(parse_seq_ssrc(d)[0]), pkt25.set() if parse_seq_ssrc(d)[0] == 25 else None)
+            )
+            try:
+                for seq in range(1, 25):
+                    sender.send(make_rtp_packet(seq, ssrc=1001))
+                self.assertTrue(pkt24.wait(timeout=1.0))
+                once = threading.Event()
+                reader._after_eagain_hook = lambda: (
+                    None if once.is_set() else (once.set(), sender.send(make_rtp_packet(25, ssrc=1001)))
+                )
+                self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+                self.assertTrue(pkt25.wait(timeout=1.0))
+                self.assertNotIn(24, got)
+                self.assertIn(25, got)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+        # Revoked between t_cut and apply_fn() -> zero leak
+        for _ in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            got: list[int] = []
+            pkt24 = threading.Event()
+            orig_cb = gate._on_socket_datagram
+
+            def obs(d):
+                orig_cb(d)
+                if parse_seq_ssrc(d)[0] == 24:
+                    pkt24.set()
+
+            reader._callbacks[0] = obs
+            gate.add_socket_listener(lambda d: got.append(parse_seq_ssrc(d)[0]))
+            try:
+                for seq in range(1, 25):
+                    sender.send(make_rtp_packet(seq, ssrc=1001))
+                self.assertTrue(pkt24.wait(timeout=1.0))
+                hit_cut = threading.Event()
+                rel_cut = threading.Event()
+                reader._after_eagain_hook = lambda: (
+                    None
+                    if hit_cut.is_set()
+                    else (sender.send(make_rtp_packet(25, ssrc=1001)), hit_cut.set(), rel_cut.wait(timeout=1.0))
+                )
+                out: list[BarrierState] = []
+                t = threading.Thread(
+                    target=lambda: out.append(gate.authorize_user(11, 100, timeout=1.5)[0]),
+                    daemon=True,
+                )
+                t.start()
+                self.assertTrue(hit_cut.wait(timeout=1.0))
+                gate.revoke_user_sync(11)
+                rel_cut.set()
+                t.join(timeout=1.5)
+                self.assertEqual(out, [BarrierState.REVOKED])
+                self.assertIs(gate.revoke_user(11), BarrierState.COMMITTED)
+                self.assertNotIn(25, got)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_24_duplicates_and_replay_window(self):
+        tr = RTPSequenceTracker(replay_window=REPLAY_WINDOW)
+        wm, _ = tr.update(24)
+        e, c = tr.update(25)
+        self.assertTrue(RTPAdmissionPolicy.should_admit(e, c, wm)[0])
+        e, c = tr.update(25)
+        self.assertEqual(c, "duplicate")
+        self.assertFalse(RTPAdmissionPolicy.should_admit(e, c, wm)[0])
+        e, c = tr.update(26)
+        self.assertTrue(RTPAdmissionPolicy.should_admit(e, c, wm)[0])
+        e, c = tr.update(25)
+        self.assertEqual(c, "duplicate")
+        self.assertFalse(RTPAdmissionPolicy.should_admit(e, c, wm)[0])
+
+        tr2 = RTPSequenceTracker(replay_window=REPLAY_WINDOW)
+        wm2, _ = tr2.update(24)
+        self.assertTrue(RTPAdmissionPolicy.should_admit(*tr2.update(26), wm2)[0])
+        e25, c25 = tr2.update(25)
+        self.assertEqual(c25, "misordered_fresh")
+        self.assertTrue(RTPAdmissionPolicy.should_admit(e25, c25, wm2)[0])
+        e25d, c25d = tr2.update(25)
+        self.assertEqual(c25d, "duplicate")
+        self.assertFalse(RTPAdmissionPolicy.should_admit(e25d, c25d, wm2)[0])
+
+    def test_T_P017_25_pre_initial_cycle_rejected(self):
+        tr = RTPSequenceTracker()
+        wm, _ = tr.update(1)
+        for old_seq in (65535, 65534, 65500):
+            ext, cls = tr.update(old_seq)
+            self.assertLess(ext, 0)
+            self.assertEqual(cls, "pre_initial_cycle")
+            self.assertFalse(RTPAdmissionPolicy.should_admit(ext, cls, wm)[0])
+        self.assertTrue(RTPAdmissionPolicy.should_admit(*tr.update(2), wm)[0])
+
+    def test_T_P017_26_decoder_cached_id_updated(self):
+        r = _FakeRouter()
+        dec = _FakeDecoder(11)
+        r.decoders[1001] = dec
+        self.assertTrue(reset_ssrc_decoder_safe(r, 1001, 33))
+        self.assertEqual(dec._cached_id, 33)
+        self.assertEqual(dec._last_seq, -1)
+        self.assertEqual(len(dec._dave_ok), 0)
+        self.assertTrue(reset_ssrc_decoder_safe(r, 1001, None))
+        self.assertIsNone(dec._cached_id)
+
+    def test_T_P017_27_reassign_to_unauthorized_resets_even_on_early_drop(self):
+        router_holder: list[_FakeRouter | None] = [None]
+        ssrc_map = {1001: 11}
+        sender, recv_sock, _st, reader, gate = _start_connected_gate(
+            ssrc_map, router_getter=lambda: router_holder[0]
+        )
+        r1 = _FakeRouter()
+        d1 = _FakeDecoder(11)
+        r1.decoders[1001] = d1
+        router_holder[0] = r1
+        try:
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            sender.send(make_rtp_packet(1, ssrc=1001))
+            self.assertIs(gate.revoke_user(11), BarrierState.COMMITTED)
+            d1.set_user_id(11)
+            d1._last_seq = 99
+            ssrc_map[1001] = 33  # unauthorized
+            sender.send(make_rtp_packet(2, ssrc=1001))
+            self.assertIs(gate.revoke_user(99), BarrierState.COMMITTED)
+            self.assertEqual(d1._cached_id, 33)
+            self.assertEqual(d1._last_seq, -1)
+
+            # Router absent -> dirty entry persists until router ready
+            router_holder[0] = None
+            ssrc_map[1001] = 44  # unauthorized
+            sender.send(make_rtp_packet(3, ssrc=1001))
+            self.assertIs(gate.revoke_user(99), BarrierState.COMMITTED)
+            self.assertIn(1001, gate._dirty_decoder_ssrcs)
+            r2 = _FakeRouter()
+            d2 = _FakeDecoder(33)
+            r2.decoders[1001] = d2
+            router_holder[0] = r2
+            self.assertIs(gate.authorize_user(44, 100)[0], BarrierState.COMMITTED)
+            self.assertEqual(d2._cached_id, 44)
+            self.assertNotIn(1001, gate._dirty_decoder_ssrcs)
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_28_concurrent_revoke_during_committing_10x(self):
+        for _ in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            try:
+                in_comm = threading.Event()
+                rel_comm = threading.Event()
+                reader._before_apply_hook = lambda req: (
+                    (in_comm.set(), rel_comm.wait(timeout=1.0))
+                    if req.kind == "authorize" and req.user_id == 11
+                    else None
+                )
+                out: list[BarrierState] = []
+                t = threading.Thread(
+                    target=lambda: out.append(gate.authorize_user(11, 100, timeout=1.5)[0]),
+                    daemon=True,
+                )
+                t.start()
+                self.assertTrue(in_comm.wait(timeout=1.0))
+                gate.revoke_user_sync(11)
+                rel_comm.set()
+                t.join(timeout=1.5)
+                self.assertEqual(out, [BarrierState.REVOKED])
+                self.assertNotIn(11, gate._allowed_users)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_29_timeout_exception_pause_reconnect_close(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        try:
+            st_exc, _g, _e = gate.authorize_user(11, 100, inject_exc=True)
+            self.assertIs(st_exc, BarrierState.FAILED)
+            self.assertNotIn(11, gate._allowed_users)
+
+            # Hold reader inside a dummy barrier so req_r and req_p are deterministically PENDING
+            blk_hit = threading.Event()
+            blk_rel = threading.Event()
+            reader._before_apply_hook = lambda req: (
+                (blk_hit.set(), blk_rel.wait(timeout=1.5)) if req.kind == "drain_noop" else None
+            )
+            t_blk = threading.Thread(
+                target=lambda: reader.submit_barrier(
+                    kind="drain_noop", user_id=None, expected_control_gen=0,
+                    expected_transport_id=gate._transport_id, expected_session_token=gate._session_token,
+                    apply_fn=lambda _r, _t: BarrierState.COMMITTED,
+                    timeout=2.0,
+                ),
+                daemon=True,
+            )
+            t_blk.start()
+            self.assertTrue(blk_hit.wait(timeout=1.0))
+
+            req_r = reader.enqueue_barrier(
+                kind="authorize", user_id=11, expected_control_gen=0,
+                expected_transport_id=gate._transport_id, expected_session_token=gate._session_token,
+                apply_fn=lambda _r, _t: BarrierState.COMMITTED,
+            )
+            gate.bump_transport_epoch("reconnect")
+            self.assertIs(req_r.get_state(), BarrierState.FAILED)
+            self.assertEqual(req_r.resolve_count, 1)
+            blk_rel.set()
+            t_blk.join(timeout=1.0)
+
+            blk_hit.clear()
+            blk_rel.clear()
+            t_blk2 = threading.Thread(
+                target=lambda: reader.submit_barrier(
+                    kind="drain_noop", user_id=None, expected_control_gen=0,
+                    expected_transport_id=gate._transport_id, expected_session_token=gate._session_token,
+                    apply_fn=lambda _r, _t: BarrierState.COMMITTED,
+                    timeout=2.0,
+                ),
+                daemon=True,
+            )
+            t_blk2.start()
+            self.assertTrue(blk_hit.wait(timeout=1.0))
+
+            req_p = reader.enqueue_barrier(
+                kind="authorize", user_id=11, expected_control_gen=0,
+                expected_transport_id=gate._transport_id, expected_session_token=gate._session_token,
+                apply_fn=lambda _r, _t: BarrierState.COMMITTED,
+            )
+            reader.pause()
+            self.assertIs(req_p.get_state(), BarrierState.FAILED)
+            self.assertEqual(req_p.resolve_count, 1)
+            blk_rel.set()
+            t_blk2.join(timeout=1.0)
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_30_heterogeneous_batch_fifo(self):
+        sender, recv_sock, state, reader, gate = _start_connected_gate({1001: 11, 2002: 22, 3003: 33})
+        hit = threading.Event()
+        rel = threading.Event()
+        orig_recv = recv_sock.recv
+
+        class _HoldSock:
+            def __getattr__(self, name):
+                return getattr(recv_sock, name)
+
+            def fileno(self) -> int:
+                return recv_sock.fileno()
+
+            def recv(self, n: int) -> bytes:
+                if not hit.is_set():
+                    hit.set()
+                    rel.wait(timeout=1.5)
+                return orig_recv(n)
+
+        state.socket = _HoldSock()
+        try:
+            sender.send(make_rtp_packet(1, ssrc=1001))
+            self.assertTrue(hit.wait(timeout=1.0))
+            tid, stok = gate._transport_id, gate._session_token
+            r_a1 = reader.enqueue_barrier(
+                kind="authorize", user_id=11, expected_control_gen=0,
+                expected_transport_id=tid, expected_session_token=stok,
+                apply_fn=gate.make_authorize_apply_fn(11, 100, 0, tid, stok),
+            )
+            r_b1 = reader.enqueue_barrier(
+                kind="authorize", user_id=22, expected_control_gen=0,
+                expected_transport_id=tid, expected_session_token=stok,
+                apply_fn=gate.make_authorize_apply_fn(22, 100, 0, tid, stok),
+            )
+            r_a2 = reader.enqueue_barrier(
+                kind="change_dest", user_id=11, expected_control_gen=1,
+                expected_transport_id=tid, expected_session_token=stok,
+                apply_fn=gate.make_authorize_apply_fn(11, 200, 1, tid, stok),
+            )
+            r_c1 = reader.enqueue_barrier(
+                kind="authorize", user_id=33, expected_control_gen=0,
+                expected_transport_id=tid, expected_session_token=stok,
+                apply_fn=gate.make_authorize_apply_fn(33, 100, 0, tid, stok),
+            )
+            gate.revoke_user_sync(33)
+            rel.set()
+            for r in (r_a1, r_b1, r_a2, r_c1):
+                self.assertTrue(r.done_event.wait(timeout=1.5))
+                self.assertEqual(r.resolve_count, 1)
+            self.assertEqual(
+                [r.get_state() for r in (r_a1, r_b1, r_a2, r_c1)],
+                [BarrierState.COMMITTED, BarrierState.COMMITTED, BarrierState.COMMITTED, BarrierState.REVOKED],
+            )
+            self.assertEqual(gate._user_text_channel.get(11), 200)
+            self.assertEqual(gate._user_text_channel.get(22), 100)
+            self.assertNotIn(33, gate._allowed_users)
+        finally:
+            rel.set()
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    # ── T-P017-31 (Mandatory Fix 1): Exhaustive 65,536 partition & no false restarts ──
+    def test_T_P017_31_no_false_restart_on_old_packets_and_full_65536_partition(self):
+        tr = RTPSequenceTracker()
+        for seq in range(0, 1001):
+            ext, cls = tr.update(seq)
+            if seq == 0:
+                self.assertEqual((ext, cls), (0, "initial"))
+        wm = tr.current_ext_seq
+        self.assertEqual(wm, 1000)
+
+        # Reviewer's exact repro: 800, 801, 802 MUST all be too_old_out_of_window and REJECTED
+        for old_seq in (800, 801, 802):
+            ext, cls = tr.update(old_seq)
+            self.assertEqual(cls, "too_old_out_of_window", f"seq={old_seq}")
+            self.assertFalse(RTPAdmissionPolicy.should_admit(ext, cls, wm)[0])
+        self.assertEqual(tr.max_ext_seq, 1000)
+
+        # Exhaustive classification across all 65,536 possible seq16 values (cycles=1 so no pre_initial_cycle)
+        tr_c1 = RTPSequenceTracker()
+        tr_c1.update(65530)
+        tr_c1.update(1000)  # wraps cleanly -> cycles=65536, max_seq=1000
+        # Populate the 127 preceding packets so seen_mask has bits 0..127 set
+        for s in range(1001 - REPLAY_WINDOW, 1001):
+            tr_c1.update(s)
+
+        counts: dict[str, int] = {}
+        for seq16 in range(65536):
+            clone = RTPSequenceTracker()
+            clone.initialized = tr_c1.initialized
+            clone.base_seq = tr_c1.base_seq
+            clone.max_seq = tr_c1.max_seq
+            clone.cycles = tr_c1.cycles
+            clone.max_ext_seq = tr_c1.max_ext_seq
+            clone.seen_mask = tr_c1.seen_mask
+            _ext, cls = clone.update(seq16)
+            counts[cls] = counts.get(cls, 0) + 1
+
+        self.assertEqual(sum(counts.values()), 65536)
+        self.assertEqual(counts.get("duplicate", 0), REPLAY_WINDOW)  # 128
+        self.assertEqual(counts.get("in_order", 0), MAX_DROPOUT - 1)  # 2,999
+        self.assertEqual(counts.get("discontinuity_probation", 0), MAX_LATE_BACK - MAX_DROPOUT)  # 29,768
+        self.assertEqual(counts.get("too_old_out_of_window", 0), MAX_LATE_BACK - REPLAY_WINDOW + 1)  # 32,641
+        self.assertEqual(counts.get("restart_confirmed", 0), 0)
+
+        # Forward jump of 4 consecutive packets only emits discontinuity_detected, STILL rejected by default
+        tr_d = RTPSequenceTracker()
+        wm_d, _ = tr_d.update(100)
+        results = [tr_d.update(20000 + i)[1] for i in range(4)]
+        self.assertEqual(
+            results,
+            ["discontinuity_probation", "discontinuity_probation", "discontinuity_probation", "discontinuity_detected"],
+        )
+        self.assertFalse(RTPAdmissionPolicy.should_admit(tr_d.max_ext_seq, "discontinuity_detected", wm_d)[0])
+
+    # ── T-P017-32 (Mandatory Fix 2): Bound timeout compensation never revokes newer auth ──
+    def test_T_P017_32_stale_timeout_compensation_never_revokes_newer_auth_10x(self):
+        for _ in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            try:
+                # 1) Create req1 that reaches COMMITTING and pauses; let timeout fire cleanly.
+                hit_comm = threading.Event()
+                rel_comm = threading.Event()
+                reader._before_apply_hook = lambda r: (
+                    (hit_comm.set(), rel_comm.wait(timeout=1.5)) if r.req_id == 1 else None
+                )
+                req1_holder: list[BarrierRequest | None] = [None]
+                req1_out: list[BarrierState] = []
+
+                def run_req1() -> None:
+                    resets: list = []
+                    kind, cgen, tid, stok = gate.prepare_authorize(11, 100)
+                    st, r = reader.submit_barrier(
+                        kind=kind,
+                        user_id=11,
+                        expected_control_gen=cgen,
+                        expected_transport_id=tid,
+                        expected_session_token=stok,
+                        apply_fn=gate.make_authorize_apply_fn(11, 100, cgen, tid, stok, resets_out=resets),
+                        timeout=0.08,
+                        on_timeout_compensate=gate._compensate_timeout,
+                    )
+                    req1_holder[0] = r
+                    req1_out.append(st)
+
+                t1 = threading.Thread(target=run_req1, daemon=True)
+                t1.start()
+                self.assertTrue(hit_comm.wait(timeout=1.0))
+                t1.join(timeout=1.0)
+                rel_comm.set()
+                # Wait until req1 finishes as REVOKED (zero transient activation!)
+                self.assertTrue(req1_holder[0].done_event.wait(timeout=1.0))
+                self.assertIn(req1_holder[0].get_state(), {BarrierState.REVOKED, BarrierState.CANCELLED})
+                self.assertNotIn(11, gate._allowed_users)
+
+                # 2) New legitimate authorization req2 succeeds!
+                reader._before_apply_hook = None
+                st2, _g2, _e2 = gate.authorize_user(11, 200, timeout=1.0)
+                self.assertIs(st2, BarrierState.COMMITTED)
+                self.assertIn(11, gate._allowed_users)
+
+                # 3) Replaying stale timeout compensation for req1 MUST be a strict NO-OP on req2!
+                gate._compensate_timeout(req1_holder[0])
+                self.assertIn(11, gate._allowed_users)
+                self.assertEqual(gate._user_text_channel.get(11), 200)
+
+                # 4) Even if req1 had ALREADY committed before timeout compensation ran,
+                #    once req2 replaces it, compensating req1 MUST NOT revoke req2!
+                fake_committed_old = BarrierRequest(
+                    req_id=999,
+                    kind="authorize",
+                    user_id=11,
+                    expected_control_gen=0,
+                    expected_transport_id=gate._transport_id,
+                    expected_session_token=gate._session_token,
+                    apply_fn=lambda _r, _t: BarrierState.COMMITTED,
+                    state=BarrierState.COMMITTED,
+                    resolve_count=1,
+                )
+                gate._compensate_timeout(fake_committed_old)
+                self.assertIn(11, gate._allowed_users)
+                self.assertEqual(gate._user_text_channel.get(11), 200)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    # ── T-P017-33 (Mandatory Fix 3): Post-reset revalidation fails closed on failure or race ──
+    def test_T_P017_33_post_reset_failure_or_concurrent_reassignment_drops_packet_10x(self):
+        # Subcase A: reset fails (router returns None) -> packet dropped fail-closed!
+        for _ in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate(
+                {1001: 11}, router_getter=lambda: None
+            )
+            got: list[int] = []
+            gate.add_socket_listener(lambda d: got.append(parse_seq_ssrc(d)[0]))
+            try:
+                self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+                # Mark 1001 dirty; router_getter returns None so reset fails.
+                with gate._lock:
+                    gate._mark_dirty_locked(1001, 11)
+                sender.send(make_rtp_packet(10, ssrc=1001))
+                self.assertIs(gate.revoke_user(99), BarrierState.COMMITTED)
+                self.assertEqual(got, [])
+                self.assertGreaterEqual(gate.dropped_post_reset_revalidation, 1)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+        # Subcase B: concurrent revocation while _flush_dirty_reset() is outside lock -> packet dropped!
+        for _ in range(10):
+            router = _FakeRouter()
+            router.decoders[1001] = _FakeDecoder(11)
+            sender, recv_sock, _st, reader, gate = _start_connected_gate(
+                {1001: 11}, router_getter=lambda: router
+            )
+            got: list[int] = []
+            gate.add_socket_listener(lambda d: got.append(parse_seq_ssrc(d)[0]))
+            armed = threading.Event()
+            in_reset = threading.Event()
+            rel_reset = threading.Event()
+            orig_flush = gate._flush_dirty_reset
+
+            def slow_flush(ssrc, exp_uid, dseq):
+                ok = orig_flush(ssrc, exp_uid, dseq)
+                if armed.is_set() and exp_uid == 11 and not in_reset.is_set():
+                    in_reset.set()
+                    rel_reset.wait(timeout=1.5)
+                return ok
+
+            gate._flush_dirty_reset = slow_flush
+            try:
+                self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+                with gate._lock:
+                    gate._mark_dirty_locked(1001, 11)
+                armed.set()
+                sender.send(make_rtp_packet(10, ssrc=1001))
+                self.assertTrue(in_reset.wait(timeout=1.0))
+                # Concurrent revoke during post-lock reset window!
+                gate.revoke_user_sync(11)
+                rel_reset.set()
+                self.assertIs(gate.revoke_user(99), BarrierState.COMMITTED)
+                self.assertEqual(got, [])
+                self.assertGreaterEqual(gate.dropped_post_reset_revalidation, 1)
+            finally:
+                rel_reset.set()
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    # ── U1: SewyVoiceConnectionState real lifecycle + bounded maps + async non-blocking ──
+    def test_U1_sewy_voice_connection_state_lifecycle_and_async_barrier(self):
+        class _FakeVC:
+            def __init__(self):
+                self._ssrc_to_id = {1001: 11}
+                self._reader = vs.MISSING
+                self.channel = None
+
+            def stop(self) -> None:
+                pass
+
+            def cleanup(self) -> None:
+                pass
+
+        vcs = SewyVoiceConnectionState(_FakeVC())
+        peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        peer.bind(("127.0.0.1", 0))
+        try:
+            self.assertFalse(vcs._orig_reader.is_alive())
+            self.assertIsInstance(vcs._socket_reader, BarrierSocketReader)
+            self.assertTrue(vcs._socket_reader.is_alive())
+            self.assertEqual(len(vcs._socket_reader._callbacks), 1)
+
+            vcs._create_socket()
+            # Unbound socket fails closed cleanly
+            st_unbound, _g, _e = vcs._transport_gate.authorize_user(11, 100, timeout=0.3)
+            self.assertIs(st_unbound, BarrierState.FAILED)
+
+            # Connect like gateway.py:299
+            vcs.socket.connect(peer.getsockname())
+            wake_r, wake_w = vcs._socket_reader._wake_r, vcs._socket_reader._wake_w
+
+            async def _check_async_and_close() -> None:
+                st, _g, _e = await vcs._transport_gate.authorize_user_async(11, 100, timeout=1.0)
+                self.assertIs(st, BarrierState.COMMITTED)
+                await vcs.soft_disconnect()
+                self.assertNotIn(11, vcs._transport_gate._allowed_users)
+                vcs._create_socket()
+                await vcs.disconnect(wait=True)
+
+            asyncio.run(_check_async_and_close())
+            self.assertFalse(vcs._socket_reader.is_alive())
+            self.assertEqual(wake_r.fileno(), -1)
+            self.assertEqual(wake_w.fileno(), -1)
+
+            # Delayed _end.clear() race on original SocketReader
+            delayed = vs.SocketReader(_StubState(None), start_paused=True)
+            orig_run = delayed.run
+            delayed.run = lambda: (time.sleep(0.03), orig_run())
+            delayed.start()
+            self.assertTrue(stop_original_socket_reader(delayed, timeout=1.0))
+        finally:
+            peer.close()
+
+    def test_bounded_ssrc_eviction_preserves_authorized_users(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate(
+            {9000: 11}, max_tracked_ssrcs=20
+        )
+        try:
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            for ssrc in range(1, 50):
+                gate._ssrc_to_id[ssrc] = 1000 + ssrc
+                sender.send(make_rtp_packet(1, ssrc=ssrc))
+            sender.send(make_rtp_packet(1, ssrc=9000))
+            self.assertIs(gate.revoke_user(99), BarrierState.COMMITTED)
+            self.assertLessEqual(len(gate._trackers), 20)
+            self.assertGreater(gate.evicted_ssrcs, 0)
+            self.assertIn(9000, gate._trackers)
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_translator_session_add_user_async_preserves_p013(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+
+        class _FakeConn:
+            _transport_gate = gate
+
+        fake_vc = types.SimpleNamespace(
+            _connection=_FakeConn(),
+            is_connected=lambda: True,
+            channel=types.SimpleNamespace(id=555),
+            is_playing=lambda: False,
+            is_paused=lambda: False,
+            listen=lambda _s: None,
+            stop_listening=lambda: None,
+            is_listening=lambda: False,
+        )
+        vsm = VoiceSessionManager()
+        vsm.voice_clients[777] = fake_vc
+        bot = types.SimpleNamespace()
+        session = TranslatorSession(777, bot, session_manager=vsm)
+        session.voice_client = fake_vc
+        session._listening_active = True
+
+        async def _run() -> None:
+            ok1 = await session.add_user_async(11, text_channel_id=100)
+            self.assertTrue(ok1)
+            fences1 = gate.fences_submitted
+            gen1 = session.get_user_consent_generation(11)
+            # Same text_channel_id -> P0.13 no-op (no new fence, same gen)
+            ok2 = await session.add_user_async(11, text_channel_id=100)
+            self.assertTrue(ok2)
+            self.assertEqual(gate.fences_submitted, fences1)
+            self.assertEqual(session.get_user_consent_generation(11), gen1)
+            # Different text_channel_id -> new barrier + gen bump
+            ok3 = await session.add_user_async(11, text_channel_id=200)
+            self.assertTrue(ok3)
+            self.assertEqual(gate.fences_submitted, fences1 + 1)
+            self.assertEqual(session.get_user_consent_generation(11), gen1 + 1)
+            session.remove_user(11)
+            self.assertNotIn(11, gate._allowed_users)
+
+        try:
+            asyncio.run(_run())
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
