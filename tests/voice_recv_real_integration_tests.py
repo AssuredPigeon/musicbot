@@ -347,6 +347,88 @@ class TestRealVoiceRecvPR65Integration(unittest.TestCase):
             recv_sock.close()
             fake_loop.close()
 
+    def test_T_P017_45_client_disconnect_without_reader_reentry_and_reassignment(self):
+        import asyncio
+        from discord.ext.voice_recv import voice_client as vr_vc
+        from discord.utils import MISSING
+
+        fake_guild = types.SimpleNamespace(get_member=lambda uid: types.SimpleNamespace(id=uid))
+        fake_channel = types.SimpleNamespace(guild=fake_guild)
+        fake_loop = asyncio.new_event_loop()
+        fake_client = types.SimpleNamespace(
+            _connection=types.SimpleNamespace(loop=fake_loop),
+            dispatch=lambda *_a, **_kw: None,
+        )
+        vc = vsm.VoiceRecvClientCls(fake_client, fake_channel)
+        try:
+            self.assertIs(vc._connection.hook, vr_vc.hook)
+            self.assertIs(vc._reader, MISSING)
+            ws_stub = types.SimpleNamespace(
+                _connection=vc._connection,
+                SPEAKING=5,
+                READY=2,
+                SESSION_DESCRIPTION=4,
+                CLIENT_DISCONNECT=13,
+            )
+
+            # 1) SPEAKING(11, 1001) + SPEAKING(22, 2002) -> CLIENT_DISCONNECT(11) without AudioReader.
+            fake_loop.run_until_complete(
+                vc._connection.hook(ws_stub, {"op": 5, "d": {"user_id": "11", "ssrc": 1001, "speaking": 1}})
+            )
+            fake_loop.run_until_complete(
+                vc._connection.hook(ws_stub, {"op": 5, "d": {"user_id": "22", "ssrc": 2002, "speaking": 1}})
+            )
+            fake_loop.run_until_complete(
+                vc._connection.hook(ws_stub, {"op": 13, "d": {"user_id": "11"}})
+            )
+            self.assertEqual(vc._id_to_ssrc, {22: 2002})
+            self.assertEqual(vc._ssrc_to_id, {2002: 22})
+
+            # 2) Re-entry SPEAKING(11, 1002) leaves zero stale 1001 mapping.
+            fake_loop.run_until_complete(
+                vc._connection.hook(ws_stub, {"op": 5, "d": {"user_id": "11", "ssrc": 1002, "speaking": 1}})
+            )
+            self.assertEqual(vc._id_to_ssrc, {22: 2002, 11: 1002})
+            self.assertEqual(vc._ssrc_to_id, {2002: 22, 1002: 11})
+
+            # 3) Reassignment of 1002 to user 33 followed by late disconnect of 11 preserves 33.
+            fake_loop.run_until_complete(
+                vc._connection.hook(ws_stub, {"op": 5, "d": {"user_id": "33", "ssrc": 1002, "speaking": 1}})
+            )
+            fake_loop.run_until_complete(
+                vc._connection.hook(ws_stub, {"op": 13, "d": {"user_id": "11"}})
+            )
+            self.assertEqual(vc._ssrc_to_id.get(1002), 33)
+            self.assertEqual(vc._id_to_ssrc.get(33), 1002)
+            self.assertEqual(vc._ssrc_to_id.get(2002), 22)
+
+            # 4) With active speaking_timer, drop_ssrc is called only for disconnected user's own SSRC.
+            dropped: list[int] = []
+
+            class _FakeSpeakingTimer:
+                def drop_ssrc(self, ssrc: int) -> None:
+                    dropped.append(ssrc)
+
+            class _FakePacketRouter:
+                _lock = __import__("threading").RLock()
+                decoders = {}
+
+                def set_user_id(self, _ssrc: int, _uid: int) -> None:
+                    pass
+
+            vc._reader = types.SimpleNamespace(
+                speaking_timer=_FakeSpeakingTimer(),
+                packet_router=_FakePacketRouter(),
+            )
+            vc._remove_ssrc(user_id=22)
+            self.assertEqual(dropped, [2002])
+            self.assertEqual(vc._ssrc_to_id, {1002: 33})
+            self.assertEqual(vc._id_to_ssrc, {33: 1002})
+        finally:
+            vc._connection._socket_reader.stop()
+            vc._connection._socket_reader.join(timeout=1.0)
+            fake_loop.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

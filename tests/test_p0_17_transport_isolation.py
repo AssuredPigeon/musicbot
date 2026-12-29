@@ -929,27 +929,32 @@ class TestP017TransportIsolation(unittest.TestCase):
             sender.send(make_rtp_packet(1, ssrc=1001))
             self.assertTrue(hit.wait(timeout=1.0))
             tid, stok = gate._transport_id, gate._session_token
+            _k1, cgen_11, _t1, _s1 = gate.prepare_authorize(11, 100)
+            _k2, cgen_22, _t2, _s2 = gate.prepare_authorize(22, 100)
+            _k3, cgen_33, _t3, _s3 = gate.prepare_authorize(33, 100)
+            gate.revoke_user_sync(33)
+            # In global monotonic mode (P0.17-H), r_a1 will receive _control_gen_seq + 1.
+            expected_cgen_after_a1 = gate._control_gen_seq + 1
             r_a1 = reader.enqueue_barrier(
-                kind="authorize", user_id=11, expected_control_gen=0,
+                kind="authorize", user_id=11, expected_control_gen=cgen_11,
                 expected_transport_id=tid, expected_session_token=stok,
-                apply_fn=gate.make_authorize_apply_fn(11, 100, 0, tid, stok),
+                apply_fn=gate.make_authorize_apply_fn(11, 100, cgen_11, tid, stok),
             )
             r_b1 = reader.enqueue_barrier(
-                kind="authorize", user_id=22, expected_control_gen=0,
+                kind="authorize", user_id=22, expected_control_gen=cgen_22,
                 expected_transport_id=tid, expected_session_token=stok,
-                apply_fn=gate.make_authorize_apply_fn(22, 100, 0, tid, stok),
+                apply_fn=gate.make_authorize_apply_fn(22, 100, cgen_22, tid, stok),
             )
             r_a2 = reader.enqueue_barrier(
-                kind="change_dest", user_id=11, expected_control_gen=1,
+                kind="change_dest", user_id=11, expected_control_gen=expected_cgen_after_a1,
                 expected_transport_id=tid, expected_session_token=stok,
-                apply_fn=gate.make_authorize_apply_fn(11, 200, 1, tid, stok),
+                apply_fn=gate.make_authorize_apply_fn(11, 200, expected_cgen_after_a1, tid, stok),
             )
             r_c1 = reader.enqueue_barrier(
-                kind="authorize", user_id=33, expected_control_gen=0,
+                kind="authorize", user_id=33, expected_control_gen=cgen_33,
                 expected_transport_id=tid, expected_session_token=stok,
-                apply_fn=gate.make_authorize_apply_fn(33, 100, 0, tid, stok),
+                apply_fn=gate.make_authorize_apply_fn(33, 100, cgen_33, tid, stok),
             )
-            gate.revoke_user_sync(33)
             rel.set()
             for r in (r_a1, r_b1, r_a2, r_c1):
                 self.assertTrue(r.done_event.wait(timeout=1.5))
@@ -1599,6 +1604,344 @@ class TestP017TransportIsolation(unittest.TestCase):
         self.assertEqual(discord_msgs, 0)
         self.assertEqual(tts_enqueued, 0)
         self.assertEqual(vc_play_calls, 0)
+
+    def test_T_P017_42_monotonic_control_gen_prevents_aba_after_prune(self):
+        # 1) 10x: revoke + prune 1,024 inactive users while stale pending request resumes -> always REVOKED
+        for _ in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate(
+                {1001: 11}, max_tracked_ssrcs=32
+            )
+            gate._max_tracked_users = 32
+            try:
+                kind, stale_cgen, tid, stok = gate.prepare_authorize(11, 100)
+                self.assertEqual(kind, "authorize")
+                self.assertGreater(stale_cgen, 0)
+                apply_fn = gate.make_authorize_apply_fn(11, 100, stale_cgen, tid, stok)
+                gate.revoke_user_sync(11)
+                for uid in range(10_000, 11_024):
+                    gate.revoke_user_sync(uid)
+                with gate._lock:
+                    self.assertIsNone(gate._user_control_gen.get(11))
+                    self.assertGreaterEqual(gate._pruned_control_gen_watermark, stale_cgen)
+                req = BarrierRequest(
+                    req_id=999,
+                    kind=kind,
+                    user_id=11,
+                    expected_control_gen=stale_cgen,
+                    expected_transport_id=tid,
+                    expected_session_token=stok,
+                    apply_fn=apply_fn,
+                )
+                req.try_begin_committing()
+                st_res = apply_fn(req, time.monotonic_ns())
+                self.assertIs(st_res, BarrierState.REVOKED)
+                self.assertNotIn(11, gate._allowed_users)
+                self.assertEqual(gate.forwarded_packets, 0)
+
+                # Fresh re-authorization after prune gets a strictly larger control_gen and commits.
+                kind2, new_cgen, _tid2, _stok2 = gate.prepare_authorize(11, 100)
+                self.assertEqual(kind2, "authorize")
+                self.assertGreater(new_cgen, gate._pruned_control_gen_watermark)
+                st_fresh, _cg_fresh, _em_fresh = gate.authorize_user(11, 100)
+                self.assertIs(st_fresh, BarrierState.COMMITTED)
+                self.assertIn(11, gate._allowed_users)
+                # Stale request still cannot match after user re-entered the table.
+                req2 = BarrierRequest(
+                    req_id=1000,
+                    kind=kind,
+                    user_id=11,
+                    expected_control_gen=stale_cgen,
+                    expected_transport_id=tid,
+                    expected_session_token=stok,
+                    apply_fn=apply_fn,
+                )
+                req2.try_begin_committing()
+                self.assertIs(apply_fn(req2, time.monotonic_ns()), BarrierState.REVOKED)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+        # 2) User with an in-flight authorize_user request is NEVER pruned by inactive-user churn.
+        sender, recv_sock, _st, reader, gate = _start_connected_gate(
+            {1001: 11}, max_tracked_ssrcs=32
+        )
+        gate._max_tracked_users = 32
+        try:
+            in_comm = threading.Event()
+            rel_comm = threading.Event()
+            reader._before_apply_hook = lambda req: (
+                (in_comm.set(), rel_comm.wait(timeout=1.5))
+                if req.kind == "authorize" and req.user_id == 11
+                else None
+            )
+            res: list[BarrierState] = []
+            t = threading.Thread(
+                target=lambda: res.append(gate.authorize_user(11, 100, timeout=2.0)[0]),
+                daemon=True,
+            )
+            t.start()
+            self.assertTrue(in_comm.wait(timeout=1.0))
+            for uid in range(20_000, 21_024):
+                gate.revoke_user_sync(uid)
+            with gate._lock:
+                self.assertIn(11, gate._user_control_gen)
+                self.assertIn(11, gate._pending_auth_users)
+            rel_comm.set()
+            t.join(timeout=2.0)
+            self.assertEqual(res, [BarrierState.COMMITTED])
+            self.assertIn(11, gate._allowed_users)
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_43_translator_transport_epoch_isolation_and_positive_control(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        try:
+            async def _run() -> None:
+                counters = {"stt": 0, "tr": 0, "db": 0, "discord": 0, "tts_synth": 0, "tts_enq": 0}
+                vsm = VoiceSessionManager()
+                fake_vc = types.SimpleNamespace(
+                    _connection=types.SimpleNamespace(_transport_gate=gate, _socket_reader=reader),
+                    is_connected=lambda: True,
+                    is_playing=lambda: False,
+                    is_paused=lambda: False,
+                    channel=types.SimpleNamespace(id=555),
+                    play=lambda *_a, **_kw: None,
+                )
+                vsm.voice_clients[777] = fake_vc
+
+                async def _send(*_a, **_kw):
+                    counters["discord"] += 1
+
+                fake_channel = types.SimpleNamespace(send=_send)
+                fake_guild = types.SimpleNamespace(get_channel=lambda cid: fake_channel if cid == 100 else None)
+                fake_bot = types.SimpleNamespace(get_guild=lambda gid: fake_guild if gid == 777 else None)
+
+                session = TranslatorSession(777, fake_bot, session_manager=vsm)
+                session.voice_client = fake_vc
+                session._listening_active = True
+                session._session_token = 1
+                session._text_channel_id = 100
+                session._authorized_voice_channel_id = None
+                session._enqueue_tts = lambda *_a, **_kw: counters.__setitem__(
+                    "tts_enq", counters["tts_enq"] + 1
+                )
+
+                async def _fake_settings(_uid):
+                    return {"target_lang": "en", "save_history": 1, "voice_name": "test"}
+
+                async def _fake_prompt(_uid):
+                    return ""
+
+                async def _fake_transcribe(*_a, **_kw):
+                    counters["stt"] += 1
+                    return {"text": "hola", "language": "es", "confidence": 0.99}
+
+                async def _fake_translate(**_kw):
+                    counters["tr"] += 1
+                    return {"translated": "hello"}
+
+                async def _fake_synth(*_a, **_kw):
+                    counters["tts_synth"] += 1
+                    return "dummy.mp3"
+
+                async def _fake_save(**_kw):
+                    counters["db"] += 1
+
+                with (
+                    patch("translator.manager.get_user_settings", side_effect=_fake_settings),
+                    patch("translator.manager.build_whisper_prompt", side_effect=_fake_prompt),
+                    patch("translator.manager.stt.preprocess_audio", return_value=bytearray(16)),
+                    patch("translator.manager.stt.transcribe", side_effect=_fake_transcribe),
+                    patch("translator.manager.tr.translate_text", side_effect=_fake_translate),
+                    patch("translator.manager.tts.synthesize", side_effect=_fake_synth),
+                    patch("translator.manager.save_translation", side_effect=_fake_save),
+                ):
+                    # 1) Authorize on epoch 1 -> positive spy control fires every effect once.
+                    self.assertTrue(await session.add_user_async(11, text_channel_id=100))
+                    gen1 = session.get_user_consent_generation(11)
+                    fences_after_auth = gate.fences_submitted
+
+                    # P0.13 idempotency preserved when user + dest + transport unchanged.
+                    self.assertTrue(await session.add_user_async(11, text_channel_id=100))
+                    self.assertEqual(gate.fences_submitted, fences_after_auth)
+                    self.assertEqual(session.get_user_consent_generation(11), gen1)
+
+                    await session._on_speech(11, bytearray(3200), consent_gen=gen1)
+                    self.assertEqual(
+                        counters,
+                        {"stt": 1, "tr": 1, "db": 1, "discord": 1, "tts_synth": 1, "tts_enq": 1},
+                    )
+
+                    # 2) bump_transport_epoch() blocks stale callback immediately (all effects 0).
+                    counters.update({k: 0 for k in counters})
+                    gate.bump_transport_epoch("reconnect")
+                    await session._on_speech(11, bytearray(3200), consent_gen=gen1)
+                    self.assertEqual(
+                        counters,
+                        {"stt": 0, "tr": 0, "db": 0, "discord": 0, "tts_synth": 0, "tts_enq": 0},
+                    )
+
+                    # 3) Re-auth same user & same dest on new epoch bumps consent_gen; stale gen1 still 0, gen2 -> 1.
+                    self.assertTrue(await session.add_user_async(11, text_channel_id=100))
+                    gen2 = session.get_user_consent_generation(11)
+                    self.assertGreater(gen2, gen1)
+                    await session._on_speech(11, bytearray(3200), consent_gen=gen1)
+                    self.assertEqual(
+                        counters,
+                        {"stt": 0, "tr": 0, "db": 0, "discord": 0, "tts_synth": 0, "tts_enq": 0},
+                    )
+                    await session._on_speech(11, bytearray(3200), consent_gen=gen2)
+                    self.assertEqual(
+                        counters,
+                        {"stt": 1, "tr": 1, "db": 1, "discord": 1, "tts_synth": 1, "tts_enq": 1},
+                    )
+
+            asyncio.run(_run())
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_44_listen_transport_epoch_isolation_and_positive_control(self):
+        import numpy as np
+
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        try:
+            async def _run() -> None:
+                vsm = VoiceSessionManager()
+                fake_vc = types.SimpleNamespace(
+                    _connection=types.SimpleNamespace(_transport_gate=gate, _socket_reader=reader),
+                    is_connected=lambda: True,
+                    channel=types.SimpleNamespace(id=555),
+                    guild=types.SimpleNamespace(id=777),
+                )
+                vsm.voice_clients[777] = fake_vc
+
+                vr = VoiceReceiver(voice_client=fake_vc, guild_id=777, session_manager=vsm)
+                vr._sink = DiscordAudioSink(
+                    allowed_users={11}, endpointing_config=VOICE_COMMANDS_ENDPOINTING_CONFIG
+                )
+                vr._state = "ACTIVE"
+                vr._session_token = 1
+                self.assertTrue(await vr.authorize_user_async(11))
+
+                # Helper to push a valid utterance into the sink segmenter queue directly.
+                def _push_utt() -> None:
+                    from utils.audio_segmentation import SegmentedUtterance
+
+                    with vr._sink._lock:
+                        with vr._sink._segmenter._lock:
+                            gen = vr._sink._segmenter._generations.get(11, 0)
+                            st_u = vr._sink._segmenter._get_or_create_user_locked(11)
+                            pcm = bytearray(b"\x00\x20" * 1920)
+                            st_u.pending_utterances.append(
+                                SegmentedUtterance(
+                                    user_id=11,
+                                    generation=gen,
+                                    pcm_data=pcm,
+                                    close_reason="silence",
+                                    voiced_bytes=len(pcm),
+                                    duration_s=0.02,
+                                    created_at=time.monotonic(),
+                                )
+                            )
+                        vr._sink._signal_user_locked(11)
+
+                # 1) Positive control on valid epoch -> returns 16k numpy array.
+                _push_utt()
+                arr_ok = await vr.capture_utterance_audio(11, max_wait_s=0.5)
+                self.assertIsInstance(arr_ok, np.ndarray)
+                self.assertGreater(arr_ok.size, 0)
+
+                # 2) bump_transport_epoch() discards queued/captured utterance (None) & invalidates _still_authorized.
+                _push_utt()
+                gate.bump_transport_epoch("reconnect")
+                arr_stale = await vr.capture_utterance_audio(11, max_wait_s=0.5)
+                self.assertIsNone(arr_stale)
+
+                # 3) Re-auth on new transport epoch allows fresh capture again (positive control post-reauth).
+                self.assertTrue(await vr.authorize_user_async(11))
+                _push_utt()
+                arr_reauth = await vr.capture_utterance_audio(11, max_wait_s=0.5)
+                self.assertIsInstance(arr_reauth, np.ndarray)
+                self.assertGreater(arr_reauth.size, 0)
+
+                # 4) Transport epoch bumped while awaiting DSP also zeroes and discards output.
+                _push_utt()
+                orig_dsp = "modules.voice_receiver.run_dsp_with_buffer_ownership"
+
+                async def _dsp_then_reconnect(buf, fn, **_kw):
+                    out = fn(buf)
+                    gate.bump_transport_epoch("mid_dsp_reconnect")
+                    return out
+
+                with patch(orig_dsp, side_effect=_dsp_then_reconnect):
+                    arr_mid = await vr.capture_utterance_audio(11, max_wait_s=0.5)
+                self.assertIsNone(arr_mid)
+                vr._sink.cleanup()
+
+            asyncio.run(_run())
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_46_strict_ssrc_cap_under_authorized_user_churn_and_saturation(self):
+        # 1) Single authorized user churning 600 SSRCs stays strictly bounded (<= max_tracked_ssrcs, in fact 1).
+        ssrc_map: dict[int, int] = {}
+        sender, recv_sock, _st, reader, gate = _start_connected_gate(
+            ssrc_map, max_tracked_ssrcs=32
+        )
+        try:
+            st, _cg, _em = gate.authorize_user(11, 100)
+            self.assertIs(st, BarrierState.COMMITTED)
+            for s in range(1, 601):
+                gate.notify_ssrc_mapping(11, s)
+            with gate._lock:
+                self.assertLessEqual(len(gate._trackers), 32)
+                self.assertLessEqual(len(gate._ssrc_last_seen_seq), 32)
+                self.assertLessEqual(len(gate._last_mapped_user_by_ssrc), 32)
+                self.assertLessEqual(len(gate._min_ext_seq_by_user_ssrc), 32)
+                self.assertLessEqual(len(gate._dirty_decoder_ssrcs), 32)
+                self.assertLessEqual(len(gate._ssrc_to_id), 32)
+                self.assertEqual(gate._ssrc_to_id, {600: 11})
+                self.assertIn(11, gate._allowed_users)
+
+            # User 11 still receives traffic on latest SSRC 600.
+            got: list[int] = []
+            got_ev = threading.Event()
+            gate.add_socket_listener(lambda d: (got.append(parse_seq_ssrc(d)[1]), got_ev.set()))
+            sender.send(make_rtp_packet(1, ssrc=600))
+            self.assertTrue(got_ev.wait(timeout=1.0))
+            self.assertEqual(got, [600])
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+        # 2) Saturation by 32 distinct active authorized users rejects 33rd overflow fail-closed.
+        ssrc_map2: dict[int, int] = {}
+        sender2, recv_sock2, _st2, reader2, gate2 = _start_connected_gate(
+            ssrc_map2, max_tracked_ssrcs=32
+        )
+        try:
+            for i in range(32):
+                uid = 100 + i
+                ssrc = 5000 + i
+                gate2.notify_ssrc_mapping(uid, ssrc)
+                st_u, _cg_u, _em_u = gate2.authorize_user(uid, 200)
+                self.assertIs(st_u, BarrierState.COMMITTED)
+            with gate2._lock:
+                self.assertEqual(len(gate2._last_mapped_user_by_ssrc), 32)
+
+            # 33rd unauthorized & 33rd authorized overflow SSRCs are rejected without evicting existing 32.
+            gate2.notify_ssrc_mapping(999, 9999)
+            st_33, _cg_33, _em_33 = gate2.authorize_user(200, 200)
+            self.assertIs(st_33, BarrierState.COMMITTED)
+            gate2.notify_ssrc_mapping(200, 9998)
+            with gate2._lock:
+                self.assertGreaterEqual(gate2.dropped_ssrc_cap_saturated, 2)
+                self.assertEqual(len(gate2._last_mapped_user_by_ssrc), 32)
+                self.assertEqual(len(gate2._ssrc_last_seen_seq), 32)
+                self.assertNotIn(9999, gate2._ssrc_to_id)
+                self.assertNotIn(9998, gate2._ssrc_to_id)
+                for i in range(32):
+                    self.assertEqual(gate2._ssrc_to_id.get(5000 + i), 100 + i)
+        finally:
+            _stop_connected_gate(sender2, recv_sock2, reader2)
 
 
 if __name__ == "__main__":
