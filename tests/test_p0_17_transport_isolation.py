@@ -2822,6 +2822,258 @@ class TestP017TransportIsolation(unittest.TestCase):
         finally:
             sys.setswitchinterval(orig_sw)
 
+    # ── T-P017-56..57: Reporte #102 Residual A (commit atómico) y Residual B (invalidación selectiva) ──
+    def test_T_P017_56_atomic_commit_excludes_lifecycle_transitions_10x(self):
+        # 1) 10x por modo: interrupción inmediatamente antes de acquire_for_commit() dentro de _apply().
+        for mode in ("stop", "pause", "pause_resume"):
+            for i in range(10):
+                sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+                req_holder: list[BarrierRequest] = []
+                try:
+                    orig_enq = reader.enqueue_barrier
+                    reader.enqueue_barrier = lambda *a, **kw: (
+                        req_holder.append(r := orig_enq(*a, **kw)) or r
+                    )
+                    orig_acquire = reader.acquire_for_commit
+                    once = threading.Event()
+
+                    def _wrap_acquire(exp_gen):
+                        if not once.is_set():
+                            once.set()
+                            if mode == "stop":
+                                reader.stop()
+                            elif mode == "pause":
+                                reader.pause()
+                            else:
+                                reader.pause()
+                                reader.resume()
+                        return orig_acquire(exp_gen)
+
+                    reader.acquire_for_commit = _wrap_acquire
+                    st, _g, _em = gate.authorize_user(11, 100, timeout=1.0)
+                    self.assertIs(st, BarrierState.FAILED, f"{mode} iter {i}: got {st}")
+                    self.assertNotIn(11, gate._allowed_users)
+                    self.assertFalse(gate._capture_active)
+                    self.assertEqual(len(req_holder), 1)
+                    self.assertEqual(req_holder[0].resolve_count, 1)
+                finally:
+                    _stop_connected_gate(sender, recv_sock, reader)
+
+        # 2) Exclusión mutua real durante mutación en _bump_user_control_gen_locked (stop y pause):
+        #    _lifecycle_lock está tomado, cero notificaciones aún, y la transición concurrente
+        #    espera sin deadlock hasta que _apply libera _lifecycle_lock.
+        for mode in ("stop", "pause"):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            req_holder = []
+            try:
+                orig_enq = reader.enqueue_barrier
+                reader.enqueue_barrier = lambda *a, **kw: (
+                    req_holder.append(r := orig_enq(*a, **kw)) or r
+                )
+                orig_bump = gate._bump_user_control_gen_locked
+                expected_gen = reader._reader_gen
+                t_started = threading.Event()
+                t_done = threading.Event()
+                t_holder: list[threading.Thread] = []
+                checked = threading.Event()
+
+                def _do_transition():
+                    t_started.set()
+                    if mode == "stop":
+                        reader.stop()
+                    else:
+                        reader.pause()
+                    t_done.set()
+
+                def _wrap_bump(uid):
+                    if not checked.is_set() and req_holder:
+                        checked.set()
+                        self.assertTrue(reader._lifecycle_lock.locked())
+                        self.assertFalse(req_holder[0].done_event.is_set())
+                        self.assertEqual(req_holder[0].resolve_count, 0)
+                        t = threading.Thread(target=_do_transition, daemon=True)
+                        t_holder.append(t)
+                        t.start()
+                        self.assertTrue(t_started.wait(timeout=1.0))
+                        # Mientras _lifecycle_lock siga tomado por acquire_for_commit(),
+                        # la transición no puede haber alterado estado ni terminado.
+                        self.assertFalse(t_done.is_set())
+                        self.assertFalse(reader._stop_requested)
+                        self.assertEqual(reader._reader_gen, expected_gen)
+                    return orig_bump(uid)
+
+                gate._bump_user_control_gen_locked = _wrap_bump
+                st, _g, _em = gate.authorize_user(11, 100, timeout=1.5)
+                self.assertTrue(checked.is_set())
+                self.assertIs(st, BarrierState.COMMITTED)
+                self.assertEqual(req_holder[0].resolve_count, 1)
+                self.assertTrue(t_holder)
+                t_holder[0].join(timeout=1.5)
+                self.assertFalse(t_holder[0].is_alive())
+                self.assertTrue(t_done.is_set())
+                if mode == "stop":
+                    # stop() incrementa _reader_gen y el finally: de run() puede volver a incrementarlo.
+                    self.assertGreaterEqual(reader._reader_gen, expected_gen + 1)
+                    self.assertTrue(reader._stop_requested)
+                else:
+                    self.assertEqual(reader._reader_gen, expected_gen + 1)
+                    self.assertTrue(reader._explicitly_paused)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_57_selective_generation_invalidation_pause_and_unregister_10x(self):
+        # 1) 10x pause() -> resume() -> nueva autorización mientras pause() resuelve fuera de lock:
+        #    req_old (gen 0) falla por reader_paused; req_new (gen 1) confirma COMMITTED.
+        for i in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            at_resolve = threading.Event()
+            allow_resolve = threading.Event()
+            blk_hit = threading.Event()
+            blk_rel = threading.Event()
+            try:
+                orig_resolve = reader._resolve_stolen_pending
+
+                def _paused_resolve(reqs, reason, error_type=None):
+                    if error_type == "reader_paused" and not at_resolve.is_set():
+                        at_resolve.set()
+                        allow_resolve.wait(timeout=1.5)
+                    return orig_resolve(reqs, reason, error_type=error_type)
+
+                reader._resolve_stolen_pending = _paused_resolve
+                reader._before_apply_hook = lambda r: (
+                    (blk_hit.set(), blk_rel.wait(timeout=1.5)) if r.kind == "drain_noop" else None
+                )
+                t_blk = threading.Thread(
+                    target=lambda: reader.submit_barrier(
+                        kind="drain_noop", user_id=None, expected_control_gen=0,
+                        expected_transport_id=gate._transport_id, expected_session_token=gate._session_token,
+                        apply_fn=lambda _r, _t: BarrierState.COMMITTED, timeout=2.0,
+                    ),
+                    daemon=True,
+                )
+                t_blk.start()
+                self.assertTrue(blk_hit.wait(timeout=1.0))
+
+                tid, stok = gate._transport_id, gate._session_token
+                _k, cgen, _t, _s = gate.prepare_authorize(11, 100)
+                req_old = reader.enqueue_barrier(
+                    kind="authorize", user_id=11, expected_control_gen=cgen,
+                    expected_transport_id=tid, expected_session_token=stok,
+                    apply_fn=gate.make_authorize_apply_fn(11, 100, cgen, tid, stok),
+                )
+                self.assertIsNotNone(req_old)
+
+                t_p = threading.Thread(target=reader.pause, daemon=True)
+                t_p.start()
+                self.assertTrue(at_resolve.wait(timeout=1.0))
+
+                # Nueva reanudación y solicitud bajo generación nueva antes de que pause() resuelva.
+                reader.resume()
+                req_new = reader.enqueue_barrier(
+                    kind="authorize", user_id=11, expected_control_gen=cgen,
+                    expected_transport_id=tid, expected_session_token=stok,
+                    apply_fn=gate.make_authorize_apply_fn(11, 100, cgen, tid, stok),
+                )
+                self.assertIsNotNone(req_new)
+                self.assertGreater(req_new.expected_reader_gen, req_old.expected_reader_gen)
+
+                allow_resolve.set()
+                t_p.join(timeout=1.5)
+                blk_rel.set()
+                t_blk.join(timeout=1.5)
+
+                self.assertTrue(req_old.done_event.wait(timeout=1.5))
+                self.assertTrue(req_new.done_event.wait(timeout=1.5))
+                self.assertIs(req_old.get_state(), BarrierState.FAILED, f"pause iter {i}")
+                self.assertEqual(req_old.error_type, "reader_paused")
+                self.assertEqual(req_old.resolve_count, 1)
+                self.assertIs(req_new.get_state(), BarrierState.COMMITTED, f"pause iter {i}")
+                self.assertEqual(req_new.resolve_count, 1)
+                self.assertIn(11, gate._allowed_users)
+            finally:
+                allow_resolve.set()
+                blk_rel.set()
+                _stop_connected_gate(sender, recv_sock, reader)
+
+        # 2) 10x unregister() del último callback -> register() -> nueva autorización.
+        for i in range(10):
+            sender, recv_sock = make_connected_udp_pair()
+            state = _StubState(recv_sock)
+            reader = BarrierSocketReader(state, start_paused=False)
+            gate = ConsentTransportGate(reader, ssrc_to_id={1001: 11})
+            gate.begin_session_sync(1)
+            reader.start()
+
+            at_resolve = threading.Event()
+            allow_resolve = threading.Event()
+            blk_hit = threading.Event()
+            blk_rel = threading.Event()
+            try:
+                orig_resolve = reader._resolve_stolen_pending
+
+                def _paused_resolve2(reqs, reason, error_type=None):
+                    if error_type == "reader_paused" and not at_resolve.is_set():
+                        at_resolve.set()
+                        allow_resolve.wait(timeout=1.5)
+                    return orig_resolve(reqs, reason, error_type=error_type)
+
+                reader._resolve_stolen_pending = _paused_resolve2
+                reader._before_apply_hook = lambda r: (
+                    (blk_hit.set(), blk_rel.wait(timeout=1.5)) if r.kind == "drain_noop" else None
+                )
+                t_blk = threading.Thread(
+                    target=lambda: reader.submit_barrier(
+                        kind="drain_noop", user_id=None, expected_control_gen=0,
+                        expected_transport_id=gate._transport_id, expected_session_token=gate._session_token,
+                        apply_fn=lambda _r, _t: BarrierState.COMMITTED, timeout=2.0,
+                    ),
+                    daemon=True,
+                )
+                t_blk.start()
+                self.assertTrue(blk_hit.wait(timeout=1.0))
+
+                tid, stok = gate._transport_id, gate._session_token
+                _k, cgen, _t, _s = gate.prepare_authorize(11, 100)
+                req_old = reader.enqueue_barrier(
+                    kind="authorize", user_id=11, expected_control_gen=cgen,
+                    expected_transport_id=tid, expected_session_token=stok,
+                    apply_fn=gate.make_authorize_apply_fn(11, 100, cgen, tid, stok),
+                )
+                self.assertIsNotNone(req_old)
+
+                t_u = threading.Thread(
+                    target=lambda: reader.unregister(gate._on_socket_datagram), daemon=True
+                )
+                t_u.start()
+                self.assertTrue(at_resolve.wait(timeout=1.0))
+
+                reader.register(gate._on_socket_datagram)
+                req_new = reader.enqueue_barrier(
+                    kind="authorize", user_id=11, expected_control_gen=cgen,
+                    expected_transport_id=tid, expected_session_token=stok,
+                    apply_fn=gate.make_authorize_apply_fn(11, 100, cgen, tid, stok),
+                )
+                self.assertIsNotNone(req_new)
+                self.assertGreater(req_new.expected_reader_gen, req_old.expected_reader_gen)
+
+                allow_resolve.set()
+                t_u.join(timeout=1.5)
+                blk_rel.set()
+                t_blk.join(timeout=1.5)
+
+                self.assertTrue(req_old.done_event.wait(timeout=1.5))
+                self.assertTrue(req_new.done_event.wait(timeout=1.5))
+                self.assertIs(req_old.get_state(), BarrierState.FAILED, f"unregister iter {i}")
+                self.assertEqual(req_old.error_type, "reader_paused")
+                self.assertEqual(req_old.resolve_count, 1)
+                self.assertIs(req_new.get_state(), BarrierState.COMMITTED, f"unregister iter {i}")
+                self.assertEqual(req_new.resolve_count, 1)
+                self.assertIn(11, gate._allowed_users)
+            finally:
+                allow_resolve.set()
+                blk_rel.set()
+                _stop_connected_gate(sender, recv_sock, reader)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
