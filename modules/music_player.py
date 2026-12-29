@@ -92,6 +92,7 @@ class MusicPlayer:
         self._listen_initial_join_tickets: dict[tuple[int, int], ListenRequestTicket] = {}
         self._receiver_init_locks: dict[int, asyncio.Lock] = {}
         self._closing: bool = False
+        self._closing_event = threading.Event()
 
         # Métricas fail-closed thread-safe en cierre de loop
         self._closed_loop_metrics_lock = threading.Lock()
@@ -417,12 +418,25 @@ class MusicPlayer:
 
     # ── Conexión y consultas de estado ──────────────────────────
 
+    def is_closing(self) -> bool:
+        """Comprobación thread-safe de cierre (compatible con MusicPlayer.__new__ y stubs)."""
+        ev = getattr(self, "_closing_event", None)
+        if ev is not None and ev.is_set():
+            return True
+        return getattr(self, "_closing", False) is True
+
     def begin_closing(self) -> None:
         self._closing = True
+        ev = getattr(self, "_closing_event", None)
+        if ev is not None:
+            ev.set()
         self._vsm.begin_closing()
 
     def reset_closing_state(self) -> None:
         self._closing = False
+        ev = getattr(self, "_closing_event", None)
+        if ev is not None:
+            ev.clear()
         self._vsm._closing = False
 
     def register_voice_command_handler(self, handler: Any) -> None:
@@ -610,20 +624,22 @@ class MusicPlayer:
             if getattr(self, "_closing", False) is True:
                 return "⚠️ El bot está en proceso de apagado."
 
-            search_result = await search_youtube(query)
-            if getattr(self, "_closing", False) is True:
+            search_result = await search_youtube(query, should_cancel=self.is_closing)
+            if self.is_closing():
                 return "⚠️ El bot está en proceso de apagado."
             if not search_result:
                 spotify_token = get_spotify_token()
-                if getattr(self, "_closing", False) is True:
+                if self.is_closing():
                     return "⚠️ El bot está en proceso de apagado."
                 if spotify_token:
                     spotify_result = search_spotify_track(query, spotify_token)
-                    if getattr(self, "_closing", False) is True:
+                    if self.is_closing():
                         return "⚠️ El bot está en proceso de apagado."
                     if spotify_result:
                         search_query = f"{spotify_result['name']} {spotify_result['artist']}"
-                        search_result = await search_youtube(search_query)
+                        search_result = await search_youtube(
+                            search_query, should_cancel=self.is_closing
+                        )
             if not search_result:
                 return "❌ No pude encontrar resultados para esa búsqueda."
             if getattr(self, "_closing", False) is True:
@@ -1361,25 +1377,11 @@ class MusicPlayer:
             if not history or len(history) < 3:
                 return "Necesito más canciones en tu historial para generar recomendaciones personalizadas."
 
-            rec_fn = self.recommendation_system.get_user_recommendations
-            should_cancel_cb = lambda: getattr(self, "_closing", False) is True
-            import inspect
-            try:
-                sig = inspect.signature(rec_fn)
-                accepts_cancel = "should_cancel" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                )
-            except (TypeError, ValueError):
-                accepts_cancel = False
+            recommendations = await self.recommendation_system.get_user_recommendations(
+                user_id, history, num_recommendations, should_cancel=self.is_closing
+            )
 
-            if accepts_cancel:
-                recommendations = await rec_fn(
-                    user_id, history, num_recommendations, should_cancel=should_cancel_cb
-                )
-            else:
-                recommendations = await rec_fn(user_id, history, num_recommendations)
-
-            if getattr(self, "_closing", False) is True:
+            if self.is_closing():
                 return "⚠️ El bot está en proceso de apagado."
             if not recommendations:
                 return "No pude generar recomendaciones en este momento. Inténtalo más tarde."

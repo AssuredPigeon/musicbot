@@ -62,7 +62,9 @@ class RecommendationSystem:
                     return []
 
                 try:
-                    search_result = await search_youtube(f"best songs {artist}")
+                    search_result = await search_youtube(
+                        f"best songs {artist}", should_cancel=should_cancel
+                    )
                     if _cancelled():
                         return []
 
@@ -97,7 +99,7 @@ class RecommendationSystem:
                         return []
                     try:
                         query = random.choice(popular_genres)
-                        search_result = await search_youtube(query)
+                        search_result = await search_youtube(query, should_cancel=should_cancel)
                         if _cancelled():
                             return []
 

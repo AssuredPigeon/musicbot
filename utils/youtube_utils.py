@@ -33,18 +33,34 @@ def build_safe_ydl_options(base_options: dict | None = None) -> dict:
     opts["logger"] = SILENT_YDL_LOGGER
     return opts
 
-async def search_youtube(query, max_results=1):
+def _is_cancelled(should_cancel) -> bool:
+    if should_cancel is None:
+        return False
+    is_set_fn = getattr(should_cancel, "is_set", None)
+    if callable(is_set_fn):
+        return bool(is_set_fn())
+    if callable(should_cancel):
+        return bool(should_cancel())
+    return bool(should_cancel)
+
+
+async def search_youtube(query, max_results=1, *, should_cancel=None):
     """
-    Busca una canción en YouTube
-    
+    Busca una canción en YouTube.
+
     Args:
         query: Consulta de búsqueda
         max_results: Número máximo de resultados
-        
+        should_cancel: Señal opcional thread-safe (callable o Event con is_set())
+            revalidada antes de encolar y dentro del worker antes de yt-dlp.
+
     Returns:
-        Diccionario con información de la canción o None si hay error
+        Diccionario con información de la canción o None si hay error/cancelación
     """
     try:
+        if _is_cancelled(should_cancel):
+            return None
+
         # Opciones para YoutubeDL
         ydl_opts = build_safe_ydl_options({
             'format': 'bestaudio',
@@ -54,19 +70,23 @@ async def search_youtube(query, max_results=1):
             'skip_download': True,
             'cookiefile': config.COOKIES_PATH
         })
-        
-        # Buscar con límite de tiempo para evitar bloqueos
-        async def search():
+
+        # Worker síncrono con revalidación thread-safe antes de instanciar/ejecutar yt-dlp (R2.3)
+        def _search_sync():
+            if _is_cancelled(should_cancel):
+                return None
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                if _is_cancelled(should_cancel):
+                    return None
                 result = ydl.extract_info(f"ytsearch{max_results}:{query}", download=False)
                 if not result or 'entries' not in result:
                     return None
                 return result['entries'][:max_results]
-                
+
         # Ejecutar búsqueda con timeout
         try:
             search_results = await asyncio.wait_for(
-                asyncio.get_event_loop().run_in_executor(None, lambda: asyncio.run(search())),
+                asyncio.get_running_loop().run_in_executor(None, _search_sync),
                 timeout=config.SEARCH_TIMEOUT
             )
         except asyncio.TimeoutError:
@@ -75,8 +95,8 @@ async def search_youtube(query, max_results=1):
                 len(query or ""),
             )
             return None
-        
-        if not search_results:
+
+        if _is_cancelled(should_cancel) or not search_results:
             return None
             
         # Procesar el primer resultado
@@ -115,34 +135,41 @@ async def search_youtube(query, max_results=1):
         )
         return None
 
-async def extract_youtube_info(url):
+async def extract_youtube_info(url, *, should_cancel=None):
     """
-    Extrae información detallada de un video de YouTube
-    
+    Extrae información detallada de un video de YouTube.
+
     Args:
         url: URL del video
-        
+        should_cancel: Señal opcional thread-safe (callable o Event con is_set()).
+
     Returns:
-        Diccionario con información o None si hay error
+        Diccionario con información o None si hay error/cancelación
     """
     try:
+        if _is_cancelled(should_cancel):
+            return None
+
         ydl_opts = build_safe_ydl_options({
             'format': 'bestaudio',
             'skip_download': True,
             'cookiefile': config.COOKIES_PATH
         })
-        
-        # Extraer información con límite de tiempo
-        async def extract():
+
+        def _extract_sync():
+            if _is_cancelled(should_cancel):
+                return None
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                if _is_cancelled(should_cancel):
+                    return None
                 return ydl.extract_info(url, download=False)
-                
+
         info = await asyncio.wait_for(
-            asyncio.get_event_loop().run_in_executor(None, lambda: asyncio.run(extract())),
+            asyncio.get_running_loop().run_in_executor(None, _extract_sync),
             timeout=config.SEARCH_TIMEOUT
         )
-        
-        if not info:
+
+        if _is_cancelled(should_cancel) or not info:
             return None
             
         # Extraer datos relevantes
