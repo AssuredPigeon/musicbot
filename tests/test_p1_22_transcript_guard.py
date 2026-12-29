@@ -626,6 +626,310 @@ class TestP122TranscriptGuard(unittest.TestCase):
 
         asyncio.run(_run())
 
+    # ── T-P122-21: P1.22-A wrapped, embedded, malformed URLs vs. legit titles ──
+    def test_T_P122_21_wrapped_embedded_and_malformed_urls_unit(self):
+        url_reject_cases = [
+            ("https://youtu.be/abc", "ok_url"),
+            ("<https://youtu.be/abc>", "url_wrapped_disallowed"),
+            ("(https://youtu.be/abc)", "url_wrapped_disallowed"),
+            ("[https://youtu.be/abc]", "url_wrapped_disallowed"),
+            ('"https://youtu.be/abc"', "url_wrapped_disallowed"),
+            ("`https://youtu.be/abc`", "url_wrapped_disallowed"),
+            ("«https://youtu.be/abc»", "url_wrapped_disallowed"),
+            ("[tema](https://youtu.be/abc)", "url_wrapped_disallowed"),
+            ("<https://user:pass_synth@youtu.be/abc>", "url_credentials_disallowed"),
+            ("[tema](https://user:pass_synth@youtu.be/abc)", "url_credentials_disallowed"),
+            ("el video https://user:pass_synth@example.org/abc", "url_credentials_disallowed"),
+            ("user:pass_synth@youtu.be/abc", "url_credentials_disallowed"),
+            ("el video https://example.org/abc", "url_embedded_disallowed"),
+            ("https://youtu.be/abc extra", "url_embedded_disallowed"),
+            ("https://youtu.be/abc)", "url_malformed"),
+            ("https:/example.org/abc", "url_malformed"),
+            ("https:\\example.org\\abc", "url_malformed"),
+            ("http:example.org/abc", "url_malformed"),
+            ("//youtu.be/abc", "url_scheme_unsupported"),
+            ("www.youtube.com/watch?v=abc", "url_scheme_unsupported"),
+            ("youtu.be/abc", "url_scheme_unsupported"),
+            ("open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT", "url_scheme_unsupported"),
+            ("javascript:alert(1)", "url_scheme_unsupported"),
+            ("mailto:test@example.org", "url_scheme_unsupported"),
+            ("data:text/html,hi", "url_scheme_unsupported"),
+            ("<https://evil.com/abc>", "url_host_unsupported"),
+            ("<ftp://youtu.be/abc>", "url_scheme_unsupported"),
+        ]
+        for query, expected_written_reason in url_reject_cases:
+            for src in ("voice", "http"):
+                dec = evaluate_music_query(query, source=src)
+                self.assertFalse(dec.allowed, f"Expected reject ({src}): {query}")
+                self.assertEqual(dec.reason, "url_not_allowed_for_source", query)
+                self.assertTrue(dec.metrics.get("is_url"), query)
+
+            w_dec = evaluate_music_query(query, source="written")
+            if expected_written_reason == "ok_url":
+                self.assertTrue(w_dec.allowed, query)
+            else:
+                self.assertFalse(w_dec.allowed, f"Expected written reject: {query}")
+            self.assertEqual(w_dec.reason, expected_written_reason, query)
+
+        # Positive controls: legitimate titles with dots, slashes, colons, brackets must pass!
+        legit_titles = [
+            "AC/DC",
+            "AC/DC - Back in Black",
+            "will.i.am Scream and Shout",
+            "Mr. Brightside",
+            "St. Vincent",
+            "B.B. King - The Thrill Is Gone",
+            "R.E.M. - Losing My Religion",
+            "Dr. Dre - Still D.R.E.",
+            "24/7 de Celina",
+            "50/50",
+            "Love/Hate",
+            "Re:Zero opening",
+            "2001: A Space Odyssey",
+            "HTTP: The Song",
+            "Track 1 // Track 2",
+            "Song [Live] (Remastered)",
+        ]
+        for title in legit_titles:
+            for src in ("voice", "http", "written"):
+                dec = evaluate_music_query(title, source=src)
+                self.assertTrue(dec.allowed, f"False positive ({src}): {title} -> {dec.reason}")
+                self.assertFalse(dec.metrics.get("is_url"), f"Flagged as URL: {title}")
+
+    # ── T-P122-22: P1.22-A E2E Flask /transcription + !play + /play with full spies ──
+    @unittest.skipUnless(_has_real_flask(), "Real Flask required for E2E HTTP URL guard test")
+    def test_T_P122_22_wrapped_embedded_urls_e2e_http_and_play_spies(self):
+        from modules import bot_client
+
+        transcription_server.reset_request_ledger()
+        loop = asyncio.new_event_loop()
+        loop_ready = threading.Event()
+
+        def _run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            loop.call_soon(loop_ready.set)
+            loop.run_forever()
+
+        t = threading.Thread(target=_run_loop, daemon=True)
+        t.start()
+        self.assertTrue(loop_ready.wait(timeout=1.0))
+
+        fake_vc_ch = types.SimpleNamespace(id=555, guild=types.SimpleNamespace(id=777))
+        fake_member = types.SimpleNamespace(id=11, voice=types.SimpleNamespace(channel=fake_vc_ch))
+        fake_guild = types.SimpleNamespace(id=777, get_member=lambda uid: fake_member if uid == 11 else None)
+        fake_bot = types.SimpleNamespace(loop=loop, get_guild=lambda gid: fake_guild if gid == 777 else None, guilds=[fake_guild])
+        mp_real = MusicPlayer(fake_bot)
+        mp_real.is_connected = MagicMock(return_value=False)
+        handler_real = VoiceCommandHandler(fake_bot, mp_real)
+
+        orig_bot = transcription_server.bot
+        orig_handler = transcription_server.voice_command_handler
+        transcription_server.bot = fake_bot
+        transcription_server.voice_command_handler = handler_real
+        client = transcription_server.app.test_client()
+
+        synth_secret = "synth_cred_do_not_leak_991"
+        http_blocked_cases = [
+            "Pon https://youtu.be/abc",
+            "Pon <https://youtu.be/abc>",
+            "Pon el video https://example.org/abc",
+            "Pon https:/example.org/abc",
+            "Pon //youtu.be/abc",
+            f"Pon <https://user:{synth_secret}@youtu.be/abc>",
+            "Pon [tema](https://youtu.be/abc)",
+            "Pon www.youtube.com/watch?v=abc",
+            "Pon youtu.be/abc",
+        ]
+        try:
+            with (
+                patch.object(transcription_server.config, "TRANSCRIPTION_API_TOKEN", "tok-test"),
+                patch.object(mp_real, "join_voice_channel", new=AsyncMock(return_value=True)) as m_join,
+                patch("modules.music_player.search_youtube", new=AsyncMock(return_value=None)) as m_yt,
+                patch("modules.music_player.get_spotify_token", return_value="sp-tok") as m_sp_tok,
+                patch("modules.music_player.search_spotify_track", return_value=None) as m_sp_track,
+                patch("modules.music_player.add_song_to_history", new=AsyncMock()) as m_hist,
+                patch.object(mp_real, "enqueue_song", return_value=True) as m_enq,
+            ):
+                with self.assertLogs("musicbot.transcription_server", level="WARNING") as log_cm:
+                    for idx, phrase in enumerate(http_blocked_cases):
+                        req_id = f"req-url-blk-{idx}"
+                        resp = client.post(
+                            "/transcription",
+                            json={"user_id": 11, "guild_id": 777, "transcription": phrase},
+                            headers={"X-Transcription-Token": "tok-test", "X-Request-ID": req_id},
+                        )
+                        self.assertEqual(resp.status_code, 400, f"Expected 400 for {phrase}")
+                        body = resp.get_json()
+                        self.assertFalse(body["accepted"])
+                        self.assertEqual(body["status"], "rejected_anomalous_query")
+                        self.assertEqual(m_join.await_count, 0, phrase)
+                        self.assertEqual(m_yt.await_count, 0, phrase)
+                        self.assertEqual(m_sp_tok.call_count, 0, phrase)
+                        self.assertEqual(m_sp_track.call_count, 0, phrase)
+                        self.assertEqual(m_hist.await_count, 0, phrase)
+                        self.assertEqual(m_enq.call_count, 0, phrase)
+
+                    # Replay idempotency & payload mismatch on wrapped credentialed URL
+                    cred_phrase = f"Pon <https://user:{synth_secret}@youtu.be/abc>"
+                    replay = client.post(
+                        "/transcription",
+                        json={"user_id": 11, "guild_id": 777, "transcription": cred_phrase},
+                        headers={"X-Transcription-Token": "tok-test", "X-Request-ID": "req-url-blk-5"},
+                    )
+                    self.assertEqual(replay.status_code, 400)
+                    self.assertTrue(replay.get_json().get("deduplicated"))
+
+                    mismatch = client.post(
+                        "/transcription",
+                        json={"user_id": 11, "guild_id": 777, "transcription": "pausa"},
+                        headers={"X-Transcription-Token": "tok-test", "X-Request-ID": "req-url-blk-5"},
+                    )
+                    self.assertEqual(mismatch.status_code, 409)
+                    self.assertEqual(mismatch.get_json()["status"], "payload_mismatch")
+
+                self.assertNotIn(synth_secret, "\n".join(log_cm.output))
+
+                # Positive controls execute cleanly via HTTP -> IntentProcessor -> Handler -> MusicPlayer
+                m_yt.return_value = {
+                    "url": "https://www.youtube.com/watch?v=ok1",
+                    "id": "ok1",
+                    "title": "OK Track",
+                    "artist": "Artist",
+                }
+                for idx, ok_phrase in enumerate([
+                    "Pon De Música Ligera",
+                    "Pon AC/DC Back in Black",
+                    "Pon Mr. Brightside",
+                ]):
+                    resp = client.post(
+                        "/transcription",
+                        json={"user_id": 11, "guild_id": 777, "transcription": ok_phrase},
+                        headers={"X-Transcription-Token": "tok-test", "X-Request-ID": f"req-url-ok-{idx}"},
+                    )
+                    self.assertEqual(resp.status_code, 200, ok_phrase)
+                    self.assertTrue(resp.get_json()["accepted"])
+                    self.assertEqual(resp.get_json()["status"], "executed")
+                self.assertEqual(m_join.await_count, 3)
+                self.assertEqual(m_yt.await_count, 3)
+                self.assertEqual(m_enq.call_count, 3)
+
+                # !play and /play reject wrapped/embedded URLs BEFORE join_voice_channel()
+                async def _run_play_checks() -> None:
+                    fake_mp = MagicMock()
+                    fake_mp.is_connected = MagicMock(return_value=False)
+                    fake_mp.join_voice_channel = AsyncMock(return_value=True)
+                    fake_mp.play_song = AsyncMock(return_value="played")
+
+                    for bad in (f"<https://user:{synth_secret}@youtu.be/abc>", "el video https://example.org/abc"):
+                        ctx = types.SimpleNamespace(author=fake_member, guild=fake_guild, send=AsyncMock())
+                        with patch.object(bot_client, "music_player", fake_mp):
+                            await bot_client.play.callback(ctx, query=bad)
+                        inter = types.SimpleNamespace(
+                            user=fake_member,
+                            guild_id=777,
+                            response=types.SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False),
+                            followup=types.SimpleNamespace(send=AsyncMock()),
+                        )
+                        with patch.object(bot_client, "music_player", fake_mp):
+                            await bot_client.slash_play.callback(inter, query=bad)
+
+                    self.assertEqual(fake_mp.join_voice_channel.await_count, 0)
+                    self.assertEqual(fake_mp.play_song.await_count, 0)
+
+                    # Bare valid URL is still allowed in written /play
+                    inter_ok = types.SimpleNamespace(
+                        user=fake_member,
+                        guild_id=777,
+                        response=types.SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False),
+                        followup=types.SimpleNamespace(send=AsyncMock()),
+                    )
+                    with patch.object(bot_client, "music_player", fake_mp):
+                        await bot_client.slash_play.callback(inter_ok, query="https://youtu.be/dQw4w9WgXcQ")
+                    self.assertEqual(fake_mp.join_voice_channel.await_count, 1)
+                    self.assertEqual(fake_mp.play_song.await_count, 1)
+
+                asyncio.run_coroutine_threadsafe(_run_play_checks(), loop).result(timeout=5.0)
+        finally:
+            transcription_server.bot = orig_bot
+            transcription_server.voice_command_handler = orig_handler
+            transcription_server.reset_request_ledger()
+            loop.call_soon_threadsafe(loop.stop)
+            t.join(timeout=1.0)
+            loop.close()
+
+    # ── T-P122-23: P1.22-B Unicode NFC/NFD consistency (no NFKC) ──
+    def test_T_P122_23_nfc_nfd_consistency_across_all_rules_and_profiles(self):
+        import unicodedata
+
+        # 1) Reviewer's exact title: 177 chars NFC vs 190 chars NFD (23 tokens)
+        title = (
+            "Sinfonía número veintidós para violín y orquesta sinfónica, edición histórica "
+            "remasterizada, interpretación acústica de la filarmónica de México en el auditorio, "
+            "versión íntegra"
+        )
+        t_nfc = unicodedata.normalize("NFC", title)
+        t_nfd = unicodedata.normalize("NFD", title)
+        self.assertEqual(len(t_nfc), 177)
+        self.assertEqual(len(t_nfd), 190)
+        for src in ("voice", "http", "written"):
+            d_nfc = evaluate_music_query(t_nfc, source=src)
+            d_nfd = evaluate_music_query(t_nfd, source=src)
+            self.assertEqual(d_nfc, d_nfd, f"NFC/NFD mismatch on music query ({src})")
+            self.assertTrue(d_nfc.allowed)
+            self.assertEqual(d_nfc.metrics["text_len"], 177)
+            self.assertEqual(d_nfc.metrics["token_count"], 23)
+
+        # 2) Reviewer's exact density boundary phrase: 37 NFC vs 42 NFD at 0.7s translate
+        phrase = "¡Sí, claro! ¿Qué día será la reunión?"
+        p_nfc = unicodedata.normalize("NFC", phrase)
+        p_nfd = unicodedata.normalize("NFD", phrase)
+        self.assertEqual(len(p_nfc), 37)
+        self.assertEqual(len(p_nfd), 42)
+        dp_nfc = evaluate_transcript(p_nfc, profile="translate", duration_s=0.7)
+        dp_nfd = evaluate_transcript(p_nfd, profile="translate", duration_s=0.7)
+        self.assertEqual(dp_nfc, dp_nfd)
+        self.assertTrue(dp_nfc.allowed)
+        self.assertEqual(dp_nfc.metrics["text_len"], 37)
+
+        # 3) Parameterized boundary checks across char caps, density, char loops, short loops, zlib, profiles
+        transcript_cases = [
+            (("á" * 10 + "b" * 290), "voice", 10.0),      # exactly 300 NFC (>300 NFD)
+            (("á" * 10 + "b" * 291), "voice", 10.0),      # 301 NFC
+            (("é" * 10 + "x" * 490), "translate", 15.0),  # exactly 500 NFC (>500 NFD)
+            (("é" * 10 + "x" * 491), "translate", 15.0),  # 501 NFC
+            (("á" * 10 + "b" * 290), "http", None),       # http 300 NFC
+            (("á" * 12), "voice", 2.0),                   # char loop NFC vs NFD ("a\u0301"*12)
+            ("ñandú " * 6, "voice", 2.0),                 # single-token repeat with ñ & accent
+            ("café té " * 4, "http", None),               # short cycle with accents
+            ("canción única melódica " * 5, "translate", 8.0),  # zlib/repeat boundary
+        ]
+        for text, prof, dur in transcript_cases:
+            nfc_dec = evaluate_transcript(unicodedata.normalize("NFC", text), profile=prof, duration_s=dur)
+            nfd_dec = evaluate_transcript(unicodedata.normalize("NFD", text), profile=prof, duration_s=dur)
+            self.assertEqual(nfc_dec, nfd_dec, f"Transcript NFC/NFD mismatch ({prof}): {text[:24]!r}")
+
+        music_cases = [
+            ("á" * 10 + " ".join(f"w{i}" for i in range(12)) + " " + "z" * (180 - 10 - len(" ".join(f"w{i}" for i in range(12))) - 1), "voice"),
+            ("á" * 10 + " ".join(f"w{i}" for i in range(12)) + " " + "z" * (181 - 10 - len(" ".join(f"w{i}" for i in range(12))) - 1), "voice"),
+            ("é" * 10 + " ".join(f"p{i}" for i in range(14)) + " " + "k" * (220 - 10 - len(" ".join(f"p{i}" for i in range(14))) - 1), "written"),
+            ("é" * 10 + " ".join(f"p{i}" for i in range(14)) + " " + "k" * (221 - 10 - len(" ".join(f"p{i}" for i in range(14))) - 1), "written"),
+            (" ".join(f"música{i}" for i in range(24)), "written"),  # 24 words exact
+            (" ".join(f"música{i}" for i in range(25)), "written"),  # 25 words exact
+            ("ó" * 12, "voice"),                                     # char loop NFC vs NFD
+        ]
+        for query, src in music_cases:
+            nfc_dec = evaluate_music_query(unicodedata.normalize("NFC", query), source=src)
+            nfd_dec = evaluate_music_query(unicodedata.normalize("NFD", query), source=src)
+            self.assertEqual(nfc_dec, nfd_dec, f"Music NFC/NFD mismatch ({src}): {query[:24]!r}")
+
+        # 4) Verify NFKC is NOT applied (superscripts, fractions, ligatures remain uncollapsed)
+        nfkc_sample = "Canción ² ½ ﬁ"
+        d_nfkc = evaluate_transcript(nfkc_sample, profile="voice", duration_s=2.0)
+        self.assertEqual(d_nfkc.metrics["text_len"], len(unicodedata.normalize("NFC", nfkc_sample)))
+        self.assertNotEqual(
+            d_nfkc.metrics["text_len"], len(unicodedata.normalize("NFKC", nfkc_sample))
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
