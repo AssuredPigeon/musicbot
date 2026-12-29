@@ -256,13 +256,31 @@ async def play(ctx, *, query):
             return
             
         voice_channel = ctx.author.voice.channel
-        
+
+        from utils.transcript_guard import evaluate_music_query
+
+        q_dec = evaluate_music_query(query, source="written")
+        if not q_dec.allowed:
+            logger.warning(
+                "Consulta escrita !play rechazada antes de conectar a voz "
+                "(code=music_query_rejected, source=written, reason=%s, text_len=%d).",
+                q_dec.reason,
+                q_dec.metrics.get("text_len", 0),
+            )
+            await ctx.send("⚠️ No pude procesar esa búsqueda musical. Intenta con un título, artista o URL válida.")
+            return
+
         # Unirse al canal si no lo está ya
         if not music_player.is_connected(ctx.guild.id):
             await music_player.join_voice_channel(voice_channel)
-            
+
         # Procesar y reproducir
-        response = await music_player.play_song(query, ctx.author.id, guild_id=ctx.guild.id if ctx.guild else None)
+        response = await music_player.play_song(
+            query,
+            ctx.author.id,
+            guild_id=ctx.guild.id if ctx.guild else None,
+            source="written",
+        )
         await ctx.send(response)
     except Exception as e:
         log_exception("Error en comando play", e)
@@ -396,16 +414,34 @@ async def slash_play(interaction: discord.Interaction, query: str):
             return
             
         voice_channel = interaction.user.voice.channel
-        
+
+        from utils.transcript_guard import evaluate_music_query
+
+        q_dec = evaluate_music_query(query, source="written")
+        if not q_dec.allowed:
+            logger.warning(
+                "Consulta escrita /play rechazada antes de conectar a voz "
+                "(code=music_query_rejected, source=written, reason=%s, text_len=%d).",
+                q_dec.reason,
+                q_dec.metrics.get("text_len", 0),
+            )
+            await interaction.response.send_message(
+                "⚠️ No pude procesar esa búsqueda musical. Intenta con un título, artista o URL válida.",
+                ephemeral=True,
+            )
+            return
+
         # Responder inmediatamente para evitar timeout
         await interaction.response.defer(thinking=True)
-        
+
         # Unirse al canal si no lo está ya
         if not music_player.is_connected(interaction.guild_id):
             await music_player.join_voice_channel(voice_channel)
-            
+
         # Procesar y reproducir
-        response = await music_player.play_song(query, interaction.user.id, guild_id=interaction.guild_id)
+        response = await music_player.play_song(
+            query, interaction.user.id, guild_id=interaction.guild_id, source="written"
+        )
         await interaction.followup.send(response)
     except Exception as e:
         log_exception("Error en comando slash play", e)
@@ -1819,7 +1855,20 @@ async def handle_voice_command(user_id, transcription, intent, entities, guild_i
                 query = song_query
                 
             if query:
-                response = await music_player.play_song(query, user_id, guild_id=guild.id)
+                from utils.transcript_guard import evaluate_music_query
+
+                q_dec = evaluate_music_query(query, source="voice")
+                if not q_dec.allowed:
+                    logger.warning(
+                        "Consulta musical legada rechazada por guarda P1.22 "
+                        "(code=music_query_rejected, source=voice, reason=%s, text_len=%d).",
+                        q_dec.reason,
+                        q_dec.metrics.get("text_len", 0),
+                    )
+                    return
+                response = await music_player.play_song(
+                    query, user_id, guild_id=guild.id, source="voice"
+                )
                 # Enviar respuesta al canal de texto asociado con el canal de voz
                 vc = music_player.voice_clients.get(guild.id)
                 if vc and getattr(vc, "channel", None):

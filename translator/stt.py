@@ -49,6 +49,7 @@ async def transcribe(
         min_chars=2,
         audio_duration_s=duration_s,
         is_cancelled_cb=is_cancelled_cb,
+        guard_profile="translate",
     )
 
     if result.status == STTStatus.OK:
@@ -64,7 +65,12 @@ async def transcribe(
             "total_s": result.total_s,
         }
 
-    if result.status in (
+    if result.status == STTStatus.DROPPED_ANOMALOUS:
+        logger.warning(
+            "STT traductor descartado por política de anomalías (code=stt_anomalous_transcript_dropped, reason=%s).",
+            result.anomaly_reason or "unknown",
+        )
+    elif result.status in (
         STTStatus.DROPPED_QUEUE_FULL,
         STTStatus.DROPPED_STALE,
         STTStatus.DROPPED_CANCELLED,

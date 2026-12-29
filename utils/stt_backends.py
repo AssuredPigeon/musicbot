@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable
 
+from utils.transcript_guard import SegmentMetadata, safe_finite_float
+
 logger = logging.getLogger("musicbot.stt_backends")
 
 SUPPORTED_STT_BACKENDS: tuple[str, ...] = ("auto", "faster_whisper", "openai_whisper")
@@ -44,6 +46,7 @@ class STTErrorCode(str, Enum):
     QUEUE_STALE = "stt_queue_stale"
     OVERLOADED = "stt_overloaded"
     SHUTDOWN = "stt_shutdown"
+    ANOMALOUS_TRANSCRIPT = "stt_anomalous_transcript"
 
 
 class STTBackendUnavailableError(RuntimeError):
@@ -277,6 +280,7 @@ class STTBackendResponse:
     inference_s: float = 0.0
     backend_name: str = ""
     compute_type_effective: str | None = None
+    segment_metadata: tuple[SegmentMetadata, ...] = ()
 
 
 class STTBackend(ABC):
@@ -464,13 +468,28 @@ class OpenAIWhisperBackend(STTBackend):
         raw_segments = payload.get("segments") or []
         segments = list(raw_segments) if not isinstance(raw_segments, list) else raw_segments
         logprobs: list[float] = []
+        seg_meta: list[SegmentMetadata] = []
         for seg in segments:
             if isinstance(seg, dict):
-                lp = seg.get("avg_logprob")
+                seg_text = str(seg.get("text", "") or "").strip()
+                lp = safe_finite_float(seg.get("avg_logprob"))
+                comp = safe_finite_float(seg.get("compression_ratio"))
+                nsp = safe_finite_float(seg.get("no_speech_prob"))
             else:
-                lp = getattr(seg, "avg_logprob", None)
-            if isinstance(lp, (int, float)) and not isinstance(lp, bool) and math.isfinite(float(lp)):
-                logprobs.append(float(lp))
+                seg_text = str(getattr(seg, "text", "") or "").strip()
+                lp = safe_finite_float(getattr(seg, "avg_logprob", None))
+                comp = safe_finite_float(getattr(seg, "compression_ratio", None))
+                nsp = safe_finite_float(getattr(seg, "no_speech_prob", None))
+            if lp is not None:
+                logprobs.append(lp)
+            seg_meta.append(
+                SegmentMetadata(
+                    text_len=len(seg_text),
+                    compression_ratio=comp,
+                    no_speech_prob=nsp,
+                    avg_logprob=lp,
+                )
+            )
 
         if logprobs:
             avg_logprob: float | None = sum(logprobs) / len(logprobs)
@@ -493,6 +512,7 @@ class OpenAIWhisperBackend(STTBackend):
             inference_s=inference_s,
             backend_name=self.name,
             compute_type_effective=self.compute_type_effective,
+            segment_metadata=tuple(seg_meta),
         )
 
     def unload(self) -> None:
@@ -614,13 +634,24 @@ class FasterWhisperBackend(STTBackend):
 
         text_parts: list[str] = []
         logprobs: list[float] = []
+        seg_meta: list[SegmentMetadata] = []
         for seg in segments:
             seg_text = str(getattr(seg, "text", "") or "").strip()
             if seg_text:
                 text_parts.append(seg_text)
-            lp = getattr(seg, "avg_logprob", None)
-            if isinstance(lp, (int, float)) and not isinstance(lp, bool) and math.isfinite(float(lp)):
-                logprobs.append(float(lp))
+            lp = safe_finite_float(getattr(seg, "avg_logprob", None))
+            comp = safe_finite_float(getattr(seg, "compression_ratio", None))
+            nsp = safe_finite_float(getattr(seg, "no_speech_prob", None))
+            if lp is not None:
+                logprobs.append(lp)
+            seg_meta.append(
+                SegmentMetadata(
+                    text_len=len(seg_text),
+                    compression_ratio=comp,
+                    no_speech_prob=nsp,
+                    avg_logprob=lp,
+                )
+            )
 
         text = " ".join(text_parts).strip()
 
@@ -657,6 +688,7 @@ class FasterWhisperBackend(STTBackend):
             inference_s=inference_s,
             backend_name=self.name,
             compute_type_effective=self._compute_type_effective,
+            segment_metadata=tuple(seg_meta),
         )
 
     def unload(self) -> None:

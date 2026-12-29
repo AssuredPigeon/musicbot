@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import logging
 import tempfile
+import wave
 from typing import Callable
 
 import numpy as np
@@ -22,6 +23,7 @@ import numpy as np
 import config
 from utils.audio_utils import save_audio_to_file, zero_numpy_array
 from utils.stt_queue import STTStatus, stt_queue_manager
+from utils.transcript_guard import evaluate_transcript
 from modules.intent_processor import IntentProcessor
 
 logger = logging.getLogger('musicbot.voice')
@@ -62,14 +64,29 @@ def _load_openai_client():
     return _openai_client
 
 
+def _probe_wav_duration_s(audio_path: str) -> float | None:
+    """Obtiene duración aproximada de un archivo WAV local sin cargar todo en RAM."""
+    try:
+        with wave.open(audio_path, "rb") as wf:
+            rate = wf.getframerate()
+            if rate <= 0:
+                return None
+            return float(wf.getnframes()) / float(rate)
+    except Exception:
+        return None
+
+
 async def _transcribe_with_local(
     audio_path: str,
     language: str = "es",
     is_cancelled_cb: Callable[[], bool] | None = None,
+    *,
+    audio_duration_s: float | None = None,
 ) -> str | None:
     """
     Transcribe usando el administrador centralizado STTQueueManager (instancia única lazy).
     """
+    dur = audio_duration_s if audio_duration_s is not None else _probe_wav_duration_s(audio_path)
     result = await stt_queue_manager.transcribe(
         audio_path,
         language=language,
@@ -77,13 +94,20 @@ async def _transcribe_with_local(
         initial_prompt=_VOICE_COMMANDS_PROMPT,
         hallucination_set=_INVALID_TRANSCRIPTIONS,
         min_chars=3,
+        audio_duration_s=dur,
         is_cancelled_cb=is_cancelled_cb,
+        guard_profile="voice",
     )
 
     if result.status == STTStatus.OK:
         return result.text
 
-    if result.status in (
+    if result.status == STTStatus.DROPPED_ANOMALOUS:
+        logger.warning(
+            "Transcripción local descartada por política de anomalías (code=stt_anomalous_transcript_dropped, reason=%s).",
+            result.anomaly_reason or "unknown",
+        )
+    elif result.status in (
         STTStatus.DROPPED_QUEUE_FULL,
         STTStatus.DROPPED_STALE,
         STTStatus.DROPPED_CANCELLED,
@@ -123,30 +147,57 @@ async def transcribe_audio(
     audio_path: str,
     language: str = "es",
     is_cancelled_cb: Callable[[], bool] | None = None,
+    *,
+    audio_duration_s: float | None = None,
 ) -> str | None:
     """
     Selecciona el motor de transcripción según configuración explícita:
       - WHISPER_USE_API=false -> STTQueueManager local (NUNCA hace fallback a API externa)
-      - WHISPER_USE_API=true  -> OpenAI API explícita (fallback API -> local si falla)
+      - WHISPER_USE_API=true  -> OpenAI API explícita (fallback API -> local solo si API falla;
+        NO hace fallback cuando una transcripción válida técnicamente es rechazada por política P1.22).
     """
     if not os.path.exists(audio_path):
         logger.warning(f"Archivo de audio no encontrado: {audio_path}")
         return None
 
+    dur = audio_duration_s if audio_duration_s is not None else _probe_wav_duration_s(audio_path)
+
     if config.WHISPER_USE_API:
         logger.debug("Usando OpenAI API para transcripción.")
         text = await _transcribe_with_api(audio_path, language)
         if text:
+            guard_dec = evaluate_transcript(text, profile="voice", duration_s=dur)
+            if not guard_dec.allowed:
+                logger.warning(
+                    "Transcripción API descartada por política de anomalías "
+                    "(code=stt_anomalous_transcript_dropped, profile=voice, reason=%s, text_len=%d, duration_s=%s).",
+                    guard_dec.reason,
+                    guard_dec.metrics.get("text_len", 0),
+                    guard_dec.metrics.get("duration_s"),
+                )
+                return None
             return text
         logger.warning("API falló, intentando con cola STT local como fallback...")
-        return await _transcribe_with_local(audio_path, language=language, is_cancelled_cb=is_cancelled_cb)
+        return await _transcribe_with_local(
+            audio_path,
+            language=language,
+            is_cancelled_cb=is_cancelled_cb,
+            audio_duration_s=dur,
+        )
 
     logger.debug("Usando STTQueueManager local para transcripción.")
-    return await _transcribe_with_local(audio_path, language=language, is_cancelled_cb=is_cancelled_cb)
+    return await _transcribe_with_local(
+        audio_path,
+        language=language,
+        is_cancelled_cb=is_cancelled_cb,
+        audio_duration_s=dur,
+    )
 
 
-def _is_valid_transcription(text: str | None) -> bool:
-    """Filtra transcripciones vacías o alucinaciones comunes de Whisper."""
+def _is_valid_transcription(
+    text: str | None, *, duration_s: float | None = None
+) -> bool:
+    """Filtra transcripciones vacías, alucinaciones comunes o salidas anómalas (P1.22)."""
     if not text:
         return False
     cleaned = text.lower().strip(" .,!?")
@@ -154,6 +205,14 @@ def _is_valid_transcription(text: str | None) -> bool:
         logger.debug("Transcripción filtrada por filtro de alucinación (len=%d)", len(text))
         return False
     if len(cleaned) < 3:
+        return False
+    guard_dec = evaluate_transcript(text, profile="voice", duration_s=duration_s)
+    if not guard_dec.allowed:
+        logger.warning(
+            "Transcripción rechazada por guarda P1.22 (code=stt_anomalous_transcript_dropped, reason=%s, text_len=%d).",
+            guard_dec.reason,
+            guard_dec.metrics.get("text_len", 0),
+        )
         return False
     return True
 
@@ -171,8 +230,13 @@ async def process_audio_file(
         return None
 
     try:
+        audio_duration_s = _probe_wav_duration_s(audio_path)
         try:
-            transcription = await transcribe_audio(audio_path, is_cancelled_cb=is_cancelled_cb)
+            transcription = await transcribe_audio(
+                audio_path,
+                is_cancelled_cb=is_cancelled_cb,
+                audio_duration_s=audio_duration_s,
+            )
         finally:
             try:
                 if os.path.exists(audio_path):
@@ -184,7 +248,7 @@ async def process_audio_file(
             logger.info("Comando descartado para usuario %s: sesión cancelada.", user_id)
             return None
 
-        if not _is_valid_transcription(transcription):
+        if not _is_valid_transcription(transcription, duration_s=audio_duration_s):
             logger.info("Transcripción inválida o vacía para usuario %s.", user_id)
             return None
 
@@ -224,6 +288,7 @@ async def process_audio_array(
         if is_cancelled_cb is not None and is_cancelled_cb():
             return None
 
+        duration_s = float(len(audio_array)) / 16_000.0 if hasattr(audio_array, "__len__") else None
         if config.WHISPER_USE_API:
             tmp_file = tempfile.NamedTemporaryFile(prefix=f"user_{user_id}_", suffix=".wav", delete=False)
             tmp_path = tmp_file.name
@@ -231,10 +296,12 @@ async def process_audio_array(
             if not save_audio_to_file(audio_array, sample_rate=16_000, file_path=tmp_path):
                 return None
             transcription = await transcribe_audio(
-                tmp_path, language=language, is_cancelled_cb=is_cancelled_cb
+                tmp_path,
+                language=language,
+                is_cancelled_cb=is_cancelled_cb,
+                audio_duration_s=duration_s,
             )
         else:
-            duration_s = float(len(audio_array)) / 16_000.0 if hasattr(audio_array, "__len__") else None
             result = await stt_queue_manager.transcribe(
                 audio_array,
                 language=language,
@@ -244,11 +311,18 @@ async def process_audio_array(
                 min_chars=3,
                 audio_duration_s=duration_s,
                 is_cancelled_cb=is_cancelled_cb,
+                guard_profile="voice",
             )
             if result.status == STTStatus.OK:
                 transcription = result.text
             else:
-                if result.status in (
+                if result.status == STTStatus.DROPPED_ANOMALOUS:
+                    logger.warning(
+                        "Transcripción en RAM descartada por política de anomalías "
+                        "(code=stt_anomalous_transcript_dropped, reason=%s).",
+                        result.anomaly_reason or "unknown",
+                    )
+                elif result.status in (
                     STTStatus.DROPPED_QUEUE_FULL,
                     STTStatus.DROPPED_STALE,
                     STTStatus.DROPPED_CANCELLED,
@@ -267,7 +341,7 @@ async def process_audio_array(
             logger.info("Comando descartado para usuario %s: sesión cancelada.", user_id)
             return None
 
-        if not _is_valid_transcription(transcription):
+        if not _is_valid_transcription(transcription, duration_s=duration_s):
             logger.info("Transcripción inválida o vacía para usuario %s.", user_id)
             return None
 

@@ -45,6 +45,7 @@ from utils.stt_backends import (
     resolve_stt_backend_name,
     sanitize_stt_error,
 )
+from utils.transcript_guard import evaluate_transcript
 
 logger = logging.getLogger("musicbot.stt_queue")
 
@@ -52,6 +53,7 @@ logger = logging.getLogger("musicbot.stt_queue")
 class STTStatus(str, Enum):
     OK = "ok"
     EMPTY_OR_HALLUCINATION = "empty_or_hallucination"
+    DROPPED_ANOMALOUS = "dropped_anomalous"
     DROPPED_QUEUE_FULL = "dropped_queue_full"
     DROPPED_STALE = "dropped_stale"
     DROPPED_CANCELLED = "dropped_cancelled"
@@ -73,6 +75,7 @@ class STTResult:
     total_s: float = 0.0
     backend: str = ""
     language_probability: float | None = None
+    anomaly_reason: str | None = None
 
 
 @dataclass
@@ -97,6 +100,7 @@ class _STTJob:
     caller_cancelled: bool = False
     owns_audio_buffer: bool = False
     vad_filter: bool | None = None
+    guard_profile: str | None = "voice"
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -195,6 +199,7 @@ class STTQueueManager:
         self.metrics: dict[str, int] = {
             "submitted": 0,
             "completed_ok": 0,
+            "dropped_anomalous": 0,
             "dropped_full": 0,
             "dropped_stale": 0,
             "dropped_cancelled": 0,
@@ -1059,6 +1064,43 @@ class STTQueueManager:
                         )
                     continue
 
+                if job.guard_profile is not None:
+                    guard_dec = evaluate_transcript(
+                        text,
+                        profile=job.guard_profile,
+                        duration_s=dur,
+                        metadata=getattr(resp, "segment_metadata", ()),
+                    )
+                    if not guard_dec.allowed:
+                        self.metrics["dropped_anomalous"] += 1
+                        logger.warning(
+                            "Transcripción anómala descartada (code=stt_anomalous_transcript_dropped, "
+                            "profile=%s, reason=%s, text_len=%d, duration_s=%s).",
+                            guard_dec.profile,
+                            guard_dec.reason,
+                            guard_dec.metrics.get("text_len", 0),
+                            guard_dec.metrics.get("duration_s"),
+                        )
+                        if not job.future.done():
+                            job.future.set_result(
+                                STTResult(
+                                    status=STTStatus.DROPPED_ANOMALOUS,
+                                    text="",
+                                    language=lang,
+                                    confidence=0.0,
+                                    latency_s=latency_s,
+                                    queue_wait_s=queue_wait_s,
+                                    model_load_s=total_load_s,
+                                    inference_s=inference_s,
+                                    total_s=total_s,
+                                    backend=resp.backend_name,
+                                    language_probability=resp.language_probability,
+                                    error=STTErrorCode.ANOMALOUS_TRANSCRIPT.value,
+                                    anomaly_reason=guard_dec.reason,
+                                )
+                            )
+                        continue
+
                 self.metrics["completed_ok"] += 1
                 if not job.future.done():
                     job.future.set_result(
@@ -1151,6 +1193,7 @@ class STTQueueManager:
         is_cancelled_cb: Callable[[], bool] | None = None,
         vad_filter: bool | None = None,
         take_buffer_ownership: bool = False,
+        guard_profile: str | None = "voice",
     ) -> STTResult:
         """
         Encola una petición de transcripción y espera su STTResult tipado.
@@ -1249,6 +1292,7 @@ class STTQueueManager:
             is_cancelled_cb=is_cancelled_cb,
             owns_audio_buffer=owns_buf,
             vad_filter=vad_filter,
+            guard_profile=guard_profile,
         )
 
         self.metrics["submitted"] += 1

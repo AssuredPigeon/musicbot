@@ -537,8 +537,28 @@ class MusicPlayer:
 
         return self._is_current(guild_id, op_token)
 
-    async def play_song(self, query: str, user_id: int, guild_id: int | None = None) -> str:
+    async def play_song(
+        self,
+        query: str,
+        user_id: int,
+        guild_id: int | None = None,
+        *,
+        source: str = "voice",
+    ) -> str:
         try:
+            from utils.transcript_guard import evaluate_music_query
+
+            q_dec = evaluate_music_query(query, source=source)
+            if not q_dec.allowed:
+                logger.warning(
+                    "Consulta musical rechazada antes de efectos externos "
+                    "(code=music_query_rejected, source=%s, reason=%s, text_len=%d).",
+                    q_dec.profile,
+                    q_dec.reason,
+                    q_dec.metrics.get("text_len", 0),
+                )
+                return "⚠️ No pude procesar esa búsqueda musical. Intenta con un título o artista válido."
+
             member = None
             guild = None
             if guild_id is not None:
@@ -2050,10 +2070,23 @@ class MusicPlayer:
         try:
             response = None
             if intent == "play_song":
-                song_entity = next((e for e in entities if e["type"] == "song"), None)
-                query = song_entity["value"] if song_entity else ""
+                from utils.transcript_guard import evaluate_music_query
+
+                song_entity = next((e for e in entities if isinstance(e, dict) and e.get("type") == "song"), None)
+                raw_query = song_entity.get("value") if song_entity is not None else None
+                query = raw_query.strip() if isinstance(raw_query, str) else ""
                 if query:
-                    response = await self.play_song(query, user_id, guild_id=guild_id)
+                    q_dec = evaluate_music_query(query, source="voice")
+                    if not q_dec.allowed:
+                        logger.warning(
+                            "Consulta musical rechazada en comando básico "
+                            "(code=music_query_rejected, source=voice, reason=%s, text_len=%d).",
+                            q_dec.reason,
+                            q_dec.metrics.get("text_len", 0),
+                        )
+                        response = "⚠️ No pude procesar esa búsqueda musical. Intenta con un título o artista más corto y claro."
+                    else:
+                        response = await self.play_song(query, user_id, guild_id=guild_id, source="voice")
             elif intent == "pause":
                 response = await self.pause(guild_id)
             elif intent == "resume":

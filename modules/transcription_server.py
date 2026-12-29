@@ -25,6 +25,7 @@ from flask import Flask, jsonify, request
 import config
 from modules.intent_processor import IntentProcessor
 from modules.voice_commands import VoiceCommandHandler
+from utils.transcript_guard import evaluate_music_query, evaluate_transcript
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024  # 16 KB máx.
@@ -98,6 +99,35 @@ async def _process_and_handle(
             "message": f"Intención no permitida o no reconocida: {intent}",
         }
 
+    # Guarda de segunda capa (R7) ANTES de marcar started_execution o invocar el handler.
+    if intent == "play_song":
+        song_entity = next(
+            (e for e in entities if isinstance(e, dict) and e.get("type") == "song"), None
+        )
+        raw_query = song_entity.get("value") if song_entity is not None else None
+        query = raw_query.strip() if isinstance(raw_query, str) else ""
+        if not query:
+            return {
+                "accepted": False,
+                "status": "rejected_anomalous_query",
+                "intent": intent,
+                "reason": "empty_query",
+            }
+        q_dec = evaluate_music_query(query, source="http")
+        if not q_dec.allowed:
+            logger.warning(
+                "Consulta HTTP /transcription rechazada por guarda P1.22 "
+                "(code=music_query_rejected, source=http, reason=%s, text_len=%d).",
+                q_dec.reason,
+                q_dec.metrics.get("text_len", 0),
+            )
+            return {
+                "accepted": False,
+                "status": "rejected_anomalous_query",
+                "intent": intent,
+                "reason": q_dec.reason,
+            }
+
     # Compuerta atómica: si el endpoint ya expiró antes de entrar, abortar sin ejecutar acción
     with gate_lock:
         if cancel_event.is_set():
@@ -110,7 +140,7 @@ async def _process_and_handle(
         exec_state["started_execution"] = True
 
     reply = await voice_command_handler.handle_voice_command(
-        user_id, guild_id, intent, entities, transcription
+        user_id, guild_id, intent, entities, transcription, source="http"
     )
     return {
         "accepted": True,
@@ -219,6 +249,32 @@ def handle_transcription():
             "updated_at": now,
             "payload_hash": payload_hash,
         }
+
+    # Guarda de primera capa (perfil HTTP, sin inventar audio_duration_s).
+    # Se registra en _request_ledger como COMPLETED (400) para preservar idempotencia por request_id.
+    t_dec = evaluate_transcript(transcription_clean, profile="http", duration_s=None)
+    if not t_dec.allowed:
+        logger.warning(
+            "Transcripción HTTP /transcription rechazada por guarda P1.22 "
+            "(code=stt_anomalous_transcript_dropped, profile=http, reason=%s, text_len=%d).",
+            t_dec.reason,
+            t_dec.metrics.get("text_len", 0),
+        )
+        payload = {
+            "accepted": False,
+            "status": "rejected_anomalous_transcript",
+            "reason": t_dec.reason,
+            "request_id": req_id,
+        }
+        with _ledger_lock:
+            _request_ledger[req_id] = {
+                "state": "COMPLETED",
+                "updated_at": time.monotonic(),
+                "payload": payload,
+                "http_code": 400,
+                "payload_hash": payload_hash,
+            }
+        return jsonify(payload), 400
 
     if (
         bot is None

@@ -8,6 +8,8 @@
 
 import logging
 
+from utils.transcript_guard import evaluate_music_query
+
 logger = logging.getLogger('musicbot.voice_commands')
 
 
@@ -23,6 +25,8 @@ class VoiceCommandHandler:
         intent: str,
         entities: list,
         transcription: str,
+        *,
+        source: str = "voice",
     ) -> str:
         """
         Ejecuta la acción correspondiente al intent detectado.
@@ -48,11 +52,24 @@ class VoiceCommandHandler:
 
             # ── Reproducir canción ─────────────────────────────
             if intent == "play_song":
-                song_entity = next((e for e in entities if e["type"] == "song"), None)
-                query = song_entity["value"] if song_entity else transcription
+                song_entity = next((e for e in entities if isinstance(e, dict) and e.get("type") == "song"), None)
+                raw_query = song_entity.get("value") if song_entity is not None else None
+                query = raw_query.strip() if isinstance(raw_query, str) else ""
                 if not query:
                     return "🎵 ¿Qué canción quieres reproducir?"
-                return await self.music_player.play_song(query, user_id, guild_id=guild_id)
+                q_dec = evaluate_music_query(query, source=source)
+                if not q_dec.allowed:
+                    logger.warning(
+                        "Consulta musical rechazada por guarda P1.22 (code=music_query_rejected, "
+                        "source=%s, reason=%s, text_len=%d).",
+                        q_dec.profile,
+                        q_dec.reason,
+                        q_dec.metrics.get("text_len", 0),
+                    )
+                    return "⚠️ No pude procesar esa búsqueda musical. Intenta con un título o artista más corto y claro."
+                if source == "voice":
+                    return await self.music_player.play_song(query, user_id, guild_id=guild_id)
+                return await self.music_player.play_song(query, user_id, guild_id=guild_id, source=source)
 
             # ── Pausa ──────────────────────────────────────────
             elif intent == "pause":
