@@ -125,7 +125,8 @@ _BARE_PROVIDER_URL_RE = re.compile(
 )
 _BARE_CREDS_URL_RE = re.compile(
     r"(?:^|[\s<(\[\{\"'\x60«*_~|=&#?/])(?!(?:mailto|javascript|data):)"
-    r"[^\s@/:=;&#?]+:[^\s@/:=;&#?]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"
+    r"[^\s@/:<>()\[\]{}\"\'\x60«»|?#]+:[^\s@/:<>()\[\]{}\"\'\x60«»|?#]+@"
+    r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+"
     r"(?::\d+)?(?:/[^\s<>)\]\}\"'\x60»*|]*)?",
     re.IGNORECASE,
 )
@@ -340,8 +341,12 @@ def validate_music_url(text: str, *, max_len: int = MAX_MUSIC_URL_CHARS) -> tupl
     # para impedir URLs anidadas o credenciales incrustadas dentro de una URL musical válida.
     nested_seeds: list[str] = [path]
     if parts.query:
-        nested_seeds.append(parts.query)
-        for _k, v in parse_qsl(parts.query, keep_blank_values=True):
+        for chunk in parts.query.split("&"):
+            if chunk:
+                nested_seeds.append(chunk)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True):
+            if k:
+                nested_seeds.append(k)
             if v:
                 nested_seeds.append(v)
     if parts.fragment:
