@@ -257,6 +257,7 @@ class BarrierRequest:
     expected_transport_id: int
     expected_session_token: int
     apply_fn: Callable[[BarrierRequest, int], BarrierState]
+    expected_reader_gen: int = 0
     state: BarrierState = BarrierState.PENDING
     error_type: str | None = None
     timed_out: bool = False
@@ -383,7 +384,8 @@ class BarrierSocketReader(vs.SocketReader):
         max_pending_barriers: int = MAX_PENDING_BARRIERS,
     ) -> None:
         super().__init__(state, start_paused=start_paused)
-        # Orden acíclico estricto: _lifecycle_lock -> _barrier_lock (nunca mantener locks en
+        # Orden global acíclico: gate._reset_lock -> router._lock -> gate._lock ->
+        # reader._lifecycle_lock -> reader._barrier_lock (nunca mantener locks en
         # callbacks, operaciones de socket/select, join(), apply_fn ni resolución de barreras).
         self._lifecycle_lock = threading.Lock()
         # No reutilizar self._started (reservado internamente por threading.Thread).
@@ -391,6 +393,7 @@ class BarrierSocketReader(vs.SocketReader):
         self._reader_exited = False
         self._stop_requested = False
         self._explicitly_paused = bool(start_paused)
+        self._reader_gen = 0
         self._end.clear()
         if self._explicitly_paused:
             self._idle_paused = False
@@ -402,9 +405,10 @@ class BarrierSocketReader(vs.SocketReader):
         self._wake_r, self._wake_w = socket.socketpair()
         self._wake_r.setblocking(False)
         self._wake_w.setblocking(False)
-        # Lock hoja: solo protege la cola de solicitudes; nunca ejecuta callbacks ni apply_fn.
+        # Lock hoja: solo protege las colas de solicitudes; nunca ejecuta callbacks ni apply_fn.
         self._barrier_lock = threading.Lock()
         self._pending_barriers: deque[BarrierRequest] = deque()
+        self._inflight_barriers: list[BarrierRequest] = []
         self._max_barrier_drain_packets = max(1, int(max_barrier_drain_packets))
         self._max_pending_barriers = max(1, int(max_pending_barriers))
         self._wake_closed = False
@@ -439,8 +443,9 @@ class BarrierSocketReader(vs.SocketReader):
         with self._barrier_lock:
             pending = list(self._pending_barriers)
             self._pending_barriers.clear()
+            inflight = list(self._inflight_barriers)
         count = 0
-        for req in pending:
+        for req in pending + inflight:
             if req.try_resolve_from_pending(reason, error_type=error_type):
                 count += 1
         return count
@@ -473,6 +478,7 @@ class BarrierSocketReader(vs.SocketReader):
             ):
                 self._idle_paused = True
                 self._running.clear()
+                self._reader_gen += 1
                 became_idle = True
         if became_idle:
             self.fail_all_pending(BarrierState.FAILED, error_type="reader_paused")
@@ -500,6 +506,7 @@ class BarrierSocketReader(vs.SocketReader):
                 self._explicitly_paused = True
                 self._idle_paused = False
                 self._running.clear()
+                self._reader_gen += 1
         self.fail_all_pending(BarrierState.FAILED, error_type="reader_paused")
         self._signal_wakeup()
 
@@ -509,12 +516,28 @@ class BarrierSocketReader(vs.SocketReader):
             self._explicitly_paused = False
             self._idle_paused = False
             self._end.set()
+            self._reader_gen += 1
             if self._reader_exited:
                 self._running.clear()
             else:
                 self._running.set()
         self.fail_all_pending(BarrierState.FAILED, error_type="reader_stopped")
         self._signal_wakeup()
+
+    def _check_barrier_gen_locked(self, expected_reader_gen: int) -> tuple[bool, str | None]:
+        if self._stop_requested or self._reader_exited or self._end.is_set():
+            return False, "reader_stopped"
+        if self._wake_closed:
+            return False, "reader_exited"
+        if self._explicitly_paused or self._idle_paused or not self._running.is_set():
+            return False, "reader_paused"
+        if expected_reader_gen != self._reader_gen:
+            return False, "reader_generation_changed"
+        return True, None
+
+    def is_barrier_generation_valid(self, expected_reader_gen: int) -> tuple[bool, str | None]:
+        with self._lifecycle_lock:
+            return self._check_barrier_gen_locked(expected_reader_gen)
 
     def _can_accept_barrier_locked(self) -> tuple[bool, str | None]:
         if self._stop_requested or self._reader_exited or self._end.is_set():
@@ -568,6 +591,7 @@ class BarrierSocketReader(vs.SocketReader):
                     expected_transport_id=expected_transport_id,
                     expected_session_token=expected_session_token,
                     apply_fn=apply_fn,
+                    expected_reader_gen=self._reader_gen,
                     _loop=loop,
                     _future=fut,
                 )
@@ -680,57 +704,80 @@ class BarrierSocketReader(vs.SocketReader):
                 return
             batch = list(self._pending_barriers)
             self._pending_barriers.clear()
+            self._inflight_barriers.extend(batch)
+        batch_ids = {r.req_id for r in batch}
+        try:
+            if not _is_udp_socket_connected(sock):
+                for req in batch:
+                    req.try_resolve_from_pending(BarrierState.FAILED, error_type="socket_not_connected")
+                return
 
-        if not _is_udp_socket_connected(sock):
-            for req in batch:
-                req.try_resolve_from_pending(BarrierState.FAILED, error_type="socket_not_connected")
-            return
-
-        drained = 0
-        drain_ok = True
-        drain_err: str | None = None
-        while True:
-            if drained >= self._max_barrier_drain_packets:
-                drain_ok = False
-                drain_err = "drain_cap_exceeded"
-                break
-            try:
-                data = sock.recv(2048)
-            except BlockingIOError:
-                break
-            except OSError as exc:
-                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            drained = 0
+            drain_ok = True
+            drain_err: str | None = None
+            while True:
+                if self._end.is_set():
+                    drain_ok = False
+                    drain_err = "reader_stopped"
                     break
-                drain_ok = False
-                drain_err = type(exc).__name__
-                break
-            drained += 1
-            self._dispatch_datagram(data)
+                if not self._running.is_set():
+                    drain_ok = False
+                    drain_err = "reader_paused"
+                    break
+                if drained >= self._max_barrier_drain_packets:
+                    drain_ok = False
+                    drain_err = "drain_cap_exceeded"
+                    break
+                try:
+                    data = sock.recv(2048)
+                except BlockingIOError:
+                    break
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        break
+                    drain_ok = False
+                    drain_err = type(exc).__name__
+                    break
+                drained += 1
+                self._dispatch_datagram(data)
 
-        # Punto formal de linealización t_cut: último recv() que devolvió EAGAIN/BlockingIOError.
-        t_cut_ns = time.monotonic_ns()
-        hook = self._after_eagain_hook
-        if hook is not None:
-            hook()
+            # Punto formal de linealización t_cut: último recv() que devolvió EAGAIN/BlockingIOError.
+            t_cut_ns = time.monotonic_ns()
+            hook = self._after_eagain_hook
+            if hook is not None:
+                hook()
 
-        if not drain_ok:
+            if not drain_ok:
+                for req in batch:
+                    req.try_resolve_from_pending(BarrierState.FAILED, error_type=drain_err)
+                return
+
             for req in batch:
-                req.try_resolve_from_pending(BarrierState.FAILED, error_type=drain_err)
-            return
-
-        for req in batch:
-            req.t_cut_ns = t_cut_ns
-            if not req.try_begin_committing():
-                continue
-            pre_hook = self._before_apply_hook
-            if pre_hook is not None:
-                pre_hook(req)
-            try:
-                target_state = req.apply_fn(req, t_cut_ns)
-            except Exception as exc:
-                req.finish_from_committing(BarrierState.FAILED, error_type=type(exc).__name__)
-            else:
-                req.finish_from_committing(target_state)
+                req.t_cut_ns = t_cut_ns
+                ok_gen, err_gen = self.is_barrier_generation_valid(req.expected_reader_gen)
+                if not ok_gen:
+                    req.try_resolve_from_pending(BarrierState.FAILED, error_type=err_gen)
+                    continue
+                if not req.try_begin_committing():
+                    continue
+                pre_hook = self._before_apply_hook
+                if pre_hook is not None:
+                    pre_hook(req)
+                ok_gen2, err_gen2 = self.is_barrier_generation_valid(req.expected_reader_gen)
+                if not ok_gen2:
+                    req.finish_from_committing(BarrierState.FAILED, error_type=err_gen2)
+                    continue
+                try:
+                    target_state = req.apply_fn(req, t_cut_ns)
+                except Exception as exc:
+                    req.finish_from_committing(BarrierState.FAILED, error_type=type(exc).__name__)
+                else:
+                    req.finish_from_committing(target_state)
+        finally:
+            with self._barrier_lock:
+                self._inflight_barriers = [
+                    r for r in self._inflight_barriers if r.req_id not in batch_ids
+                ]
 
     def _do_run(self) -> None:
         while not self._end.is_set():
@@ -805,6 +852,7 @@ class BarrierSocketReader(vs.SocketReader):
                 self._explicitly_paused = False
                 self._idle_paused = False
                 self._end.set()
+                self._reader_gen += 1
                 self._running.clear()
                 self._callbacks.clear()
                 self._wake_closed = True
@@ -1391,6 +1439,14 @@ class ConsentTransportGate:
                     or expected_control_gen <= 0
                 ):
                     return req.finish_from_committing(BarrierState.REVOKED, error_type="stale_generation")
+
+                # Revalidación atómica de generación del lector bajo gate._lock
+                # (orden acíclico: gate._lock -> reader._lifecycle_lock, sin I/O ni callbacks).
+                ok_reader, reader_err = self._reader.is_barrier_generation_valid(
+                    req.expected_reader_gen
+                )
+                if not ok_reader:
+                    return req.finish_from_committing(BarrierState.FAILED, error_type=reader_err)
 
                 # Validar, mutar y publicar COMMITTED atómicamente bajo gate._lock (P0.17-F/H).
                 new_cgen = self._bump_user_control_gen_locked(user_id)
