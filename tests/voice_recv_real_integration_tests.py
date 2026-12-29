@@ -429,6 +429,209 @@ class TestRealVoiceRecvPR65Integration(unittest.TestCase):
             vc._connection._socket_reader.join(timeout=1.0)
             fake_loop.close()
 
+    def test_T_P017_48_global_ssrc_cap_and_dirty_reset_bounds_on_real_wrapper(self):
+        import asyncio
+        import threading
+        from discord.ext.voice_recv import voice_client as vr_vc
+        from discord.utils import MISSING
+        from utils.voice_transport_gate import BarrierState
+
+        def _make_vc(max_ssrcs: int, *, with_udp: bool = False):
+            import socket
+
+            fake_guild = types.SimpleNamespace(get_member=lambda uid: types.SimpleNamespace(id=uid))
+            fake_channel = types.SimpleNamespace(guild=fake_guild)
+            fake_loop = asyncio.new_event_loop()
+            fake_client = types.SimpleNamespace(
+                _connection=types.SimpleNamespace(loop=fake_loop),
+                dispatch=lambda *_a, **_kw: None,
+            )
+            vc = vsm.VoiceRecvClientCls(fake_client, fake_channel)
+            gate = vc._connection._transport_gate
+            gate._max_tracked_ssrcs = max_ssrcs
+            socks: list[socket.socket] = []
+            if with_udp:
+                sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sender.bind(("127.0.0.1", 0))
+                recv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                recv_sock.bind(("127.0.0.1", 0))
+                recv_sock.connect(sender.getsockname())
+                sender.connect(recv_sock.getsockname())
+                sender.setblocking(False)
+                recv_sock.setblocking(False)
+                vc._connection.socket = recv_sock
+                vc._connection._socket_reader.resume()
+                socks = [sender, recv_sock]
+            ws_stub = types.SimpleNamespace(
+                _connection=vc._connection,
+                SPEAKING=5,
+                READY=2,
+                SESSION_DESCRIPTION=4,
+                CLIENT_DISCONNECT=13,
+            )
+            return vc, gate, ws_stub, fake_loop, socks
+
+        # 1) 601 distinct unauthorized users via real hook without AudioReader (cap=512).
+        vc, gate, ws_stub, fake_loop, _s1 = _make_vc(512)
+        try:
+            self.assertIs(vc._connection.hook, vr_vc.hook)
+            self.assertIs(vc._reader, MISSING)
+            for i in range(1, 602):
+                fake_loop.run_until_complete(
+                    vc._connection.hook(
+                        ws_stub, {"op": 5, "d": {"user_id": str(10_000 + i), "ssrc": i, "speaking": 1}}
+                    )
+                )
+            with gate._lock:
+                self.assertEqual(len(gate._allowed_users), 0)
+                self.assertLessEqual(len(gate._last_mapped_user_by_ssrc), 512)
+                self.assertLessEqual(len(gate._trackers), 512)
+                self.assertLessEqual(len(gate._ssrc_last_seen_seq), 512)
+                self.assertLessEqual(len(gate._dirty_decoder_ssrcs), 512)
+                self.assertLessEqual(len(vc._ssrc_to_id), 512)
+                self.assertLessEqual(len(vc._id_to_ssrc), 512)
+                self.assertEqual({v: k for k, v in vc._ssrc_to_id.items()}, vc._id_to_ssrc)
+
+            # 600 CLIENT_DISCONNECT without PacketRouter -> zero pending _dirty_decoder_ssrcs!
+            for i in range(1, 601):
+                fake_loop.run_until_complete(
+                    vc._connection.hook(ws_stub, {"op": 13, "d": {"user_id": str(10_000 + i)}})
+                )
+            with gate._lock:
+                self.assertEqual(len(gate._dirty_decoder_ssrcs), 0)
+                self.assertEqual(len(vc._ssrc_to_id), 1)
+                self.assertEqual(len(vc._id_to_ssrc), 1)
+                self.assertEqual({v: k for k, v in vc._ssrc_to_id.items()}, vc._id_to_ssrc)
+        finally:
+            vc._connection._socket_reader.stop()
+            vc._connection._socket_reader.join(timeout=1.0)
+            fake_loop.close()
+
+        # 2) 10 active authorized users survive 600 unauthorized SPEAKING + disconnects.
+        vc2, gate2, ws_stub2, fake_loop2, socks2 = _make_vc(512, with_udp=True)
+        try:
+            gate2.begin_session_sync(1)
+            for u in range(1, 11):
+                fake_loop2.run_until_complete(
+                    vc2._connection.hook(ws_stub2, {"op": 5, "d": {"user_id": str(u), "ssrc": u, "speaking": 1}})
+                )
+                self.assertIs(gate2.authorize_user(u, 100)[0], BarrierState.COMMITTED)
+            for i in range(100, 700):
+                fake_loop2.run_until_complete(
+                    vc2._connection.hook(
+                        ws_stub2, {"op": 5, "d": {"user_id": str(20_000 + i), "ssrc": i, "speaking": 1}}
+                    )
+                )
+            with gate2._lock:
+                self.assertLessEqual(len(vc2._ssrc_to_id), 512)
+                self.assertLessEqual(len(vc2._id_to_ssrc), 512)
+                self.assertEqual({v: k for k, v in vc2._ssrc_to_id.items()}, vc2._id_to_ssrc)
+                for u in range(1, 11):
+                    self.assertIn(u, gate2._allowed_users)
+                    self.assertEqual(vc2._ssrc_to_id.get(u), u)
+                    self.assertEqual(vc2._id_to_ssrc.get(u), u)
+        finally:
+            vc2._connection._socket_reader.stop()
+            vc2._connection._socket_reader.join(timeout=1.0)
+            for s in socks2:
+                s.close()
+            fake_loop2.close()
+
+        # 3) Saturation: 32 distinct active authorized users (cap=32); 33rd rejected fail-closed.
+        vc3, gate3, ws_stub3, fake_loop3, socks3 = _make_vc(32, with_udp=True)
+        try:
+            gate3.begin_session_sync(1)
+            for i in range(1, 33):
+                fake_loop3.run_until_complete(
+                    vc3._connection.hook(
+                        ws_stub3, {"op": 5, "d": {"user_id": str(100 + i), "ssrc": 500 + i, "speaking": 1}}
+                    )
+                )
+                self.assertIs(gate3.authorize_user(100 + i, 200)[0], BarrierState.COMMITTED)
+            fake_loop3.run_until_complete(
+                vc3._connection.hook(ws_stub3, {"op": 5, "d": {"user_id": "999", "ssrc": 999, "speaking": 1}})
+            )
+            with gate3._lock:
+                self.assertGreaterEqual(gate3.dropped_ssrc_cap_saturated, 1)
+                self.assertEqual(len(vc3._ssrc_to_id), 32)
+                self.assertEqual(len(vc3._id_to_ssrc), 32)
+                self.assertNotIn(999, vc3._ssrc_to_id)
+                self.assertNotIn(999, vc3._id_to_ssrc)
+                self.assertEqual({v: k for k, v in vc3._ssrc_to_id.items()}, vc3._id_to_ssrc)
+        finally:
+            vc3._connection._socket_reader.stop()
+            vc3._connection._socket_reader.join(timeout=1.0)
+            for s in socks3:
+                s.close()
+            fake_loop3.close()
+
+        # 4) With live PacketRouter: hook destroys decoder & clears _dirty_decoder_ssrcs;
+        #    direct _remove_ssrc on a live decoder resets it and clears _cached_id.
+        vc4, gate4, ws_stub4, fake_loop4, _s4 = _make_vc(32)
+        try:
+            resets: list[int] = []
+            destroyed: list[int] = []
+
+            class _FakeDec:
+                def __init__(self, ssrc: int, uid: int) -> None:
+                    self.ssrc = ssrc
+                    self._cached_id = uid
+
+                def reset(self) -> None:
+                    resets.append(self.ssrc)
+
+                def set_user_id(self, uid: int | None) -> None:
+                    self._cached_id = uid
+
+            dec = _FakeDec(777, 55)
+            dec2 = _FakeDec(778, 56)
+
+            class _FakeRouter:
+                _lock = threading.RLock()
+                decoders = {777: dec, 778: dec2}
+
+                def set_user_id(self, _ssrc: int, _uid: int) -> None:
+                    pass
+
+                def destroy_decoder(self, ssrc: int) -> None:
+                    destroyed.append(ssrc)
+                    self.decoders.pop(ssrc, None)
+
+            class _FakeTimer:
+                def drop_ssrc(self, _ssrc: int) -> None:
+                    pass
+
+            vc4._reader = types.SimpleNamespace(
+                packet_router=_FakeRouter(),
+                speaking_timer=_FakeTimer(),
+                event_router=types.SimpleNamespace(dispatch=lambda *_a, **_kw: None),
+            )
+            fake_loop4.run_until_complete(
+                vc4._connection.hook(ws_stub4, {"op": 5, "d": {"user_id": "55", "ssrc": 777, "speaking": 1}})
+            )
+            fake_loop4.run_until_complete(
+                vc4._connection.hook(ws_stub4, {"op": 13, "d": {"user_id": "55"}})
+            )
+            self.assertEqual(destroyed, [777])
+            self.assertEqual(gate4._dirty_decoder_ssrcs, {})
+            self.assertEqual(vc4._ssrc_to_id, {})
+            self.assertEqual(vc4._id_to_ssrc, {})
+
+            # Direct _remove_ssrc while decoder still exists in router resets it and clears _cached_id.
+            fake_loop4.run_until_complete(
+                vc4._connection.hook(ws_stub4, {"op": 5, "d": {"user_id": "56", "ssrc": 778, "speaking": 1}})
+            )
+            vc4._remove_ssrc(user_id=56)
+            self.assertEqual(resets, [778])
+            self.assertIsNone(dec2._cached_id)
+            self.assertEqual(gate4._dirty_decoder_ssrcs, {})
+            self.assertEqual(vc4._ssrc_to_id, {})
+            self.assertEqual(vc4._id_to_ssrc, {})
+        finally:
+            vc4._connection._socket_reader.stop()
+            vc4._connection._socket_reader.join(timeout=1.0)
+            fake_loop4.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

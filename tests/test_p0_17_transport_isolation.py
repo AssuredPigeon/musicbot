@@ -1822,59 +1822,223 @@ class TestP017TransportIsolation(unittest.TestCase):
                 vr._session_token = 1
                 self.assertTrue(await vr.authorize_user_async(11))
 
-                # Helper to push a valid utterance into the sink segmenter queue directly.
-                def _push_utt() -> None:
-                    from utils.audio_segmentation import SegmentedUtterance
+                def _feed_frames(uid: int, amp: int, active_frames: int, silence_frames: int, t0: float) -> float:
+                    active = struct.pack("<h", amp) * 1920  # 20ms stereo 48kHz int16 = 3,840 B
+                    silence = b"\x00" * 3840
+                    u = types.SimpleNamespace(id=uid)
+                    ts = t0
+                    for _ in range(active_frames):
+                        vr._sink.write(u, types.SimpleNamespace(pcm=active), now_ts=ts)
+                        ts += 0.02
+                    for _ in range(silence_frames):
+                        vr._sink.write(u, types.SimpleNamespace(pcm=silence), now_ts=ts)
+                        ts += 0.02
+                    return ts
 
-                    with vr._sink._lock:
-                        with vr._sink._segmenter._lock:
-                            gen = vr._sink._segmenter._generations.get(11, 0)
-                            st_u = vr._sink._segmenter._get_or_create_user_locked(11)
-                            pcm = bytearray(b"\x00\x20" * 1920)
-                            st_u.pending_utterances.append(
-                                SegmentedUtterance(
-                                    user_id=11,
-                                    generation=gen,
-                                    pcm_data=pcm,
-                                    close_reason="silence",
-                                    voiced_bytes=len(pcm),
-                                    duration_s=0.02,
-                                    created_at=time.monotonic(),
-                                )
-                            )
-                        vr._sink._signal_user_locked(11)
+                stt_calls = 0
 
-                # 1) Positive control on valid epoch -> returns 16k numpy array.
-                _push_utt()
-                arr_ok = await vr.capture_utterance_audio(11, max_wait_s=0.5)
-                self.assertIsInstance(arr_ok, np.ndarray)
-                self.assertGreater(arr_ok.size, 0)
+                async def _capture_with_stt_spy() -> np.ndarray | None:
+                    nonlocal stt_calls
+                    arr = await vr.capture_utterance_audio(11, max_wait_s=0.08)
+                    if arr is not None:
+                        stt_calls += 1
+                    return arr
 
-                # 2) bump_transport_epoch() discards queued/captured utterance (None) & invalidates _still_authorized.
-                _push_utt()
+                # 1) Feed old utterance (28 active frames 0x2000 + 45 silence) and leave queued.
+                ts = _feed_frames(11, 0x2000, 28, 45, 1.0)
+                old_bytes = vr._sink.get_buffer_size(11)
+                old_gen = vr._sink.get_user_generation(11)
+                self.assertGreaterEqual(old_bytes, 107_520)
+
+                # 2) bump_transport_epoch() blocks pre-reauth capture and purges stale PCM.
                 gate.bump_transport_epoch("reconnect")
-                arr_stale = await vr.capture_utterance_audio(11, max_wait_s=0.5)
-                self.assertIsNone(arr_stale)
+                self.assertIsNone(await _capture_with_stt_spy())
+                self.assertEqual(stt_calls, 0)
+                self.assertEqual(vr._sink.get_buffer_size(11), 0)
 
-                # 3) Re-auth on new transport epoch allows fresh capture again (positive control post-reauth).
+                # 3) Reauthorize WITHOUT any new audio -> MUST return None, 0 bytes, bumped gen, 0 STT!
                 self.assertTrue(await vr.authorize_user_async(11))
-                _push_utt()
-                arr_reauth = await vr.capture_utterance_audio(11, max_wait_s=0.5)
-                self.assertIsInstance(arr_reauth, np.ndarray)
-                self.assertGreater(arr_reauth.size, 0)
+                self.assertEqual(vr._sink.get_buffer_size(11), 0)
+                self.assertGreater(vr._sink.get_user_generation(11), old_gen)
+                self.assertIsNone(await _capture_with_stt_spy())
+                self.assertEqual(stt_calls, 0)
 
-                # 4) Transport epoch bumped while awaiting DSP also zeroes and discards output.
-                _push_utt()
-                orig_dsp = "modules.voice_receiver.run_dsp_with_buffer_ownership"
+                # 4) Even when bump_transport_epoch() is followed IMMEDIATELY by reauth (skipping pre-reauth capture),
+                #    authorize_user_async() itself MUST wipe stale utterance and bump gen!
+                ts = _feed_frames(11, 0x2000, 28, 45, ts + 1.0)
+                gen_before_direct = vr._sink.get_user_generation(11)
+                self.assertGreaterEqual(vr._sink.get_buffer_size(11), 107_520)
+                gate.bump_transport_epoch("reconnect_direct")
+                self.assertTrue(await vr.authorize_user_async(11))
+                self.assertEqual(vr._sink.get_buffer_size(11), 0)
+                self.assertGreater(vr._sink.get_user_generation(11), gen_before_direct)
+                self.assertIsNone(await _capture_with_stt_spy())
+                self.assertEqual(stt_calls, 0)
 
-                async def _dsp_then_reconnect(buf, fn, **_kw):
+                # 5) Now inject DISTINGUISHABLE new PCM (16 active frames 0x4000 + 45 silence) and verify ONLY new arrives.
+                _feed_frames(11, 0x4000, 16, 45, ts + 2.0)
+                arr_new = await _capture_with_stt_spy()
+                self.assertIsInstance(arr_new, np.ndarray)
+                self.assertEqual(stt_calls, 1)
+                # Old 28-frame 0x2000 utterance would be ~8,960 samples @ ~0.25 abs mean;
+                # New 16-frame 0x4000 utterance is ~5,120 samples @ ~0.50 abs mean!
+                self.assertLess(arr_new.size, 7_000)
+                self.assertGreater(arr_new.size, 4_000)
+                self.assertGreater(float(np.mean(np.abs(arr_new))), 0.40)
+
+                vr._sink.cleanup()
+
+            asyncio.run(_run())
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_47_listen_partial_preroll_other_user_idempotency_and_music_player(self):
+        import numpy as np
+        from modules.music_player import MusicPlayer
+
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11, 2002: 22})
+        try:
+            async def _run() -> None:
+                vsm = VoiceSessionManager()
+                fake_vc = types.SimpleNamespace(
+                    _connection=types.SimpleNamespace(_transport_gate=gate, _socket_reader=reader),
+                    is_connected=lambda: True,
+                    is_playing=lambda: False,
+                    is_paused=lambda: False,
+                    listen=lambda _s: None,
+                    stop_listening=lambda: None,
+                    is_listening=lambda: False,
+                    channel=types.SimpleNamespace(id=555),
+                    guild=types.SimpleNamespace(id=777),
+                )
+                vsm.voice_clients[777] = fake_vc
+
+                vr = VoiceReceiver(voice_client=fake_vc, guild_id=777, session_manager=vsm)
+                vr._sink = DiscordAudioSink(
+                    allowed_users={11, 22}, endpointing_config=VOICE_COMMANDS_ENDPOINTING_CONFIG
+                )
+                vr._state = "ACTIVE"
+                vr._session_token = 1
+                self.assertTrue(await vr.authorize_user_async(11))
+                self.assertTrue(await vr.authorize_user_async(22))
+
+                def _write_frames(uid: int, amp: int, count: int, t0: float) -> float:
+                    pcm = struct.pack("<h", amp) * 1920
+                    u = types.SimpleNamespace(id=uid)
+                    ts = t0
+                    for _ in range(count):
+                        vr._sink.write(u, types.SimpleNamespace(pcm=pcm), now_ts=ts)
+                        ts += 0.02
+                    return ts
+
+                # 1) Partial unclosed utterance + pre-roll for user 11 cleared on epoch change & reauth.
+                ts = _write_frames(11, 0x2000, 10, 1.0)
+                self.assertGreater(vr._sink.get_buffer_size(11), 0)
+                gen11_before = vr._sink.get_user_generation(11)
+                gate.bump_transport_epoch("reconnect_partial")
+                self.assertTrue(await vr.authorize_user_async(11))
+                self.assertEqual(vr._sink.get_buffer_size(11), 0)
+                self.assertGreater(vr._sink.get_user_generation(11), gen11_before)
+                self.assertIsNone(await vr.capture_utterance_audio(11, max_wait_s=0.05))
+
+                # 2) Other authorized user 22 keeps its fresh buffers intact when 11 reauthorizes from stale epoch!
+                self.assertTrue(await vr.authorize_user_async(22))
+                ts = _write_frames(22, 0x3000, 20, ts + 1.0)
+                ts = _write_frames(22, 0x0000, 45, ts)
+                bytes22_before = vr._sink.get_buffer_size(22)
+                self.assertGreater(bytes22_before, 0)
+                # Force 11 out of sync on transport epoch without touching 22.
+                vr._user_transport_epochs[11] = gate.get_transport_id() - 1
+                self.assertTrue(await vr.authorize_user_async(11))
+                self.assertEqual(vr._sink.get_buffer_size(22), bytes22_before)
+                arr22 = await vr.capture_utterance_audio(22, max_wait_s=0.08)
+                self.assertIsInstance(arr22, np.ndarray)
+                self.assertGreater(arr22.size, 5_000)
+
+                # 3) Idempotency without reconnect: 0 new barriers, same generation, buffered frames preserved.
+                ts = _write_frames(11, 0x2000, 5, ts + 1.0)
+                bytes11_keep = vr._sink.get_buffer_size(11)
+                gen11_keep = vr._sink.get_user_generation(11)
+                fences_keep = gate.fences_submitted
+                self.assertTrue(await vr.authorize_user_async(11))
+                self.assertEqual(gate.fences_submitted, fences_keep)
+                self.assertEqual(vr._sink.get_user_generation(11), gen11_keep)
+                self.assertEqual(vr._sink.get_buffer_size(11), bytes11_keep)
+
+                # 4) Window between COMMITTED and logical update: second bump_transport_epoch or sink replacement fails closed.
+                orig_auth = vsm.authorize_voice_user
+                gate.bump_transport_epoch("setup_race_test")
+
+                async def _auth_then_bump(*a, **kw):
+                    st_res = await orig_auth(*a, **kw)
+                    gate.bump_transport_epoch("race_after_committed")
+                    return st_res
+
+                with patch.object(vsm, "authorize_voice_user", side_effect=_auth_then_bump):
+                    self.assertFalse(await vr.authorize_user_async(11))
+                self.assertNotIn(11, vr._allowed_users)
+
+                # Sink replacement race between COMMITTED and logical commit.
+                orig_sink = vr._sink
+                gate.bump_transport_epoch("setup_sink_swap_race")
+
+                async def _auth_then_swap_sink(*a, **kw):
+                    st_res = await orig_auth(*a, **kw)
+                    vr._sink = None
+                    return st_res
+
+                with patch.object(vsm, "authorize_voice_user", side_effect=_auth_then_swap_sink):
+                    self.assertFalse(await vr.authorize_user_async(11))
+                self.assertFalse(gate.is_user_authorized_on_current_transport(11))
+                vr._sink = orig_sink
+
+                # 5) Mid-DSP reconnect zeroes output and discards cleanly (P1.18 compatible).
+                self.assertTrue(await vr.authorize_user_async(11))
+                ts = _write_frames(11, 0x4000, 16, ts + 1.0)
+                ts = _write_frames(11, 0x0000, 45, ts)
+                zeroed_ref: list[np.ndarray] = []
+
+                async def _dsp_then_bump(buf, fn, **_kw):
                     out = fn(buf)
-                    gate.bump_transport_epoch("mid_dsp_reconnect")
+                    zeroed_ref.append(out)
+                    gate.bump_transport_epoch("mid_dsp_bump")
                     return out
 
-                with patch(orig_dsp, side_effect=_dsp_then_reconnect):
-                    arr_mid = await vr.capture_utterance_audio(11, max_wait_s=0.5)
-                self.assertIsNone(arr_mid)
+                with patch("modules.voice_receiver.run_dsp_with_buffer_ownership", side_effect=_dsp_then_bump):
+                    self.assertIsNone(await vr.capture_utterance_audio(11, max_wait_s=0.08))
+                self.assertEqual(len(zeroed_ref), 1)
+                self.assertTrue(np.all(zeroed_ref[0] == 0.0))
+
+                # 6) MusicPlayer lifecycle: _has_active_valid_listen_session detects epoch mismatch
+                #    and start_voice_command_mode reuses existing VoiceReceiver cleanly with 0 stale PCM.
+                fake_member = types.SimpleNamespace(id=11, voice=types.SimpleNamespace(channel=types.SimpleNamespace(id=555, guild=types.SimpleNamespace(id=777))))
+                fake_guild = types.SimpleNamespace(id=777, get_member=lambda uid: fake_member if uid == 11 else None)
+                bot = types.SimpleNamespace(get_guild=lambda gid: fake_guild if gid == 777 else None, guilds=[fake_guild])
+                mp = MusicPlayer(bot, session_manager=vsm)
+                mp.voice_clients[777] = fake_vc
+                mp.voice_receivers[777] = vr
+                vsm._active_owners[777] = "voice_commands"
+                vsm._active_tokens[777] = 1
+                self.assertTrue(await vr.authorize_user_async(11))
+                mp.voice_command_mode[777] = {11: True}
+                mp._voice_command_tasks[(777, 11)] = asyncio.create_task(asyncio.sleep(10))
+                self.assertTrue(mp._has_active_valid_listen_session(777, 11, 555))
+                ts = _write_frames(11, 0x2000, 24, ts + 1.0)
+                ts = _write_frames(11, 0x0000, 45, ts)
+                # Bump epoch -> session must be reported invalid and reauth via start_voice_command_mode clears old PCM.
+                gate.bump_transport_epoch("mp_reconnect")
+                self.assertFalse(mp._has_active_valid_listen_session(777, 11, 555))
+                mp._voice_command_tasks[(777, 11)].cancel()
+                with patch.object(mp, "join_voice_channel", return_value=True), patch(
+                    "modules.music_player.capture_and_process_voice", return_value=None
+                ):
+                    msg = await mp.start_voice_command_mode(11, guild_id=777, voice_channel=fake_vc.channel)
+                    self.assertIn("activado", msg)
+                    self.assertEqual(vr._sink.get_buffer_size(11), 0)
+                    old_loop_task = mp._voice_command_tasks.pop((777, 11), None)
+                    if old_loop_task is not None:
+                        old_loop_task.cancel()
+
                 vr._sink.cleanup()
 
             asyncio.run(_run())
