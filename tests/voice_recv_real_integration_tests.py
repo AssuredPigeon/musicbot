@@ -267,6 +267,86 @@ class TestRealVoiceRecvPR65Integration(unittest.TestCase):
             conn._socket_reader.join(timeout=1.0)
             stop_original_socket_reader(conn._orig_reader, timeout=0.5)
 
+    def test_T_P017_34_real_wrapped_voice_recv_client_preserves_hook_speaking_and_receive(self):
+        import asyncio
+        import socket
+        import struct
+        import threading
+        from discord.ext.voice_recv import voice_client as vr_vc
+        from utils.voice_transport_gate import BarrierState
+
+        # Instantiate real wrapped VoiceRecvClient subclass with real discord.py 2.7.1 + voice_recv@4da84133
+        fake_guild = types.SimpleNamespace(get_member=lambda uid: types.SimpleNamespace(id=uid))
+        fake_channel = types.SimpleNamespace(guild=fake_guild)
+        fake_loop = asyncio.new_event_loop()
+        fake_client = types.SimpleNamespace(
+            _connection=types.SimpleNamespace(loop=fake_loop),
+            dispatch=lambda *_a, **_kw: None,
+        )
+        vc = vsm.VoiceRecvClientCls(fake_client, fake_channel)
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender.bind(("127.0.0.1", 0))
+        recv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        recv_sock.bind(("127.0.0.1", 0))
+        recv_sock.connect(sender.getsockname())
+        sender.connect(recv_sock.getsockname())
+        sender.setblocking(False)
+        recv_sock.setblocking(False)
+        try:
+            # 1) Hook MUST be the exact real voice_recv hook (NOT None!)
+            self.assertIs(vc._connection.hook, vr_vc.hook)
+            # 2) Gate MUST share the live vc._ssrc_to_id dict
+            gate = vc._connection._transport_gate
+            self.assertIs(gate._ssrc_to_id, vc._ssrc_to_id)
+
+            # 3) Simulate Discord WebSocket SPEAKING event through the REAL hook
+            ws_stub = types.SimpleNamespace(_connection=vc._connection, SPEAKING=5, READY=2, SESSION_DESCRIPTION=4)
+            fake_loop.run_until_complete(
+                vc._connection.hook(ws_stub, {"op": 5, "d": {"user_id": "11", "ssrc": 1001, "speaking": 1}})
+            )
+            self.assertEqual(vc._ssrc_to_id, {1001: 11})
+
+            # 4) Attach real PacketRouter, authorize user 11, and confirm RTP packet reaches downstream listener
+            from discord.ext.voice_recv import router as vr_router
+
+            class _NoopSink:
+                def wants_opus(self) -> bool:
+                    return True
+
+                def write(self, _u, _d) -> None:
+                    pass
+
+                def cleanup(self) -> None:
+                    pass
+
+            class _NoopReader:
+                error = None
+
+                def _get_id_from_ssrc(self, ssrc: int):
+                    return vc._ssrc_to_id.get(ssrc)
+
+            real_router = vr_router.PacketRouter(_NoopSink(), _NoopReader())
+            vc._reader = types.SimpleNamespace(packet_router=real_router)
+            vc._connection.socket = recv_sock
+            vc._connection._socket_reader.resume()
+            gate.begin_session_sync(1)
+            got = []
+            got_ev = threading.Event()
+            gate.add_socket_listener(lambda d: (got.append(struct.unpack_from("!H", d, 2)[0]), got_ev.set()))
+            st, _g, _e = gate.authorize_user(11, 100, timeout=1.0)
+            self.assertIs(st, BarrierState.COMMITTED)
+            pkt = struct.pack("!BBHII", 0x80, 120, 42, 42 * 960, 1001) + b"\x01\x02\x03\x04"
+            sender.send(pkt)
+            self.assertTrue(got_ev.wait(timeout=1.5))
+            self.assertEqual(got, [42])
+            self.assertEqual(gate.dropped_unknown_ssrc, 0)
+        finally:
+            vc._connection._socket_reader.stop()
+            vc._connection._socket_reader.join(timeout=1.0)
+            sender.close()
+            recv_sock.close()
+            fake_loop.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -286,14 +286,53 @@ class TestP017TransportIsolation(unittest.TestCase):
             _stop_connected_gate(sender, recv_sock, reader)
 
     def test_T_P017_07_and_10_late_callbacks_and_zero_stt_writes(self):
-        sink = DiscordAudioSink(allowed_users={11}, endpointing_config=VOICE_COMMANDS_ENDPOINTING_CONFIG)
+        # Instrument real TranslatorSession pipeline (STT, DB, Discord send, TTS)
         stt_calls = 0
+        db_calls = 0
+        discord_msgs = 0
+        tts_calls = 0
+
+        async def _fake_send(*_a, **_kw):
+            nonlocal discord_msgs
+            discord_msgs += 1
+
+        async def _fake_save(*_a, **_kw):
+            nonlocal db_calls
+            db_calls += 1
+
+        def _fake_transcribe(*_a, **_kw):
+            nonlocal stt_calls
+            stt_calls += 1
+            return "hola", "es", 0.9
+
+        fake_ch = types.SimpleNamespace(send=_fake_send)
+        fake_bot = types.SimpleNamespace(get_channel=lambda _cid: fake_ch, get_guild=lambda _gid: None)
+        vsm = VoiceSessionManager()
+        session = TranslatorSession(777, fake_bot, session_manager=vsm)
+        session._listening_active = True
+        session._session_token = 1
+        session.add_user(11, text_channel_id=100)
+        old_gen = session.get_user_consent_generation(11)
+        session.remove_user(11)  # revoke old_gen
+        session._enqueue_tts = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("TTS called"))
+
         voice_pcm = b"\x00\x20" * 1920
+        sink = DiscordAudioSink(allowed_users={11}, endpointing_config=VOICE_COMMANDS_ENDPOINTING_CONFIG)
         sink.revoke_user(11)
         sink.write(types.SimpleNamespace(id=11), types.SimpleNamespace(pcm=voice_pcm), now_ts=1.0)
         self.assertEqual(sink.get_buffer_size(11), 0)
-        self.assertEqual(stt_calls, 0)
         sink.cleanup()
+
+        with (
+            patch("translator.manager.stt.transcribe", side_effect=_fake_transcribe),
+            patch("translator.manager.save_translation", side_effect=_fake_save),
+        ):
+            asyncio.run(session._on_speech(11, voice_pcm, consent_gen=old_gen))
+
+        self.assertEqual(stt_calls, 0)
+        self.assertEqual(db_calls, 0)
+        self.assertEqual(discord_msgs, 0)
+        self.assertEqual(tts_calls, 0)
 
         # Stale watermark packets dropped before downstream callback
         sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
@@ -1227,6 +1266,339 @@ class TestP017TransportIsolation(unittest.TestCase):
             asyncio.run(_run())
         finally:
             _stop_connected_gate(sender, recv_sock, reader)
+
+    # ── T-P017-34..41: Ronda 2 correctiva (E/F/G, P1.23, P1.24, P1.25, STT/DB/TTS spy) ──
+    def test_T_P017_34_wrapped_client_preserves_hook_speaking_and_receive(self):
+        from utils.voice_transport_gate import build_sewy_voice_recv_client_cls
+
+        events: list[tuple[int, int]] = []
+
+        async def _fake_hook(ws_self, msg):
+            if msg.get("op") == 5:
+                d = msg["d"]
+                vc_obj = ws_self._connection.voice_client
+                uid, ssrc = int(d["user_id"]), d["ssrc"]
+                vc_obj._add_ssrc(uid, ssrc)
+                events.append((uid, ssrc))
+
+        class _BaseFakeVRC:
+            def __init__(self, client, channel):
+                self.client = client
+                self.channel = channel
+                self._connection = self.create_connection_state()
+                self._ssrc_to_id = {}
+                self._id_to_ssrc = {}
+                self._reader = vs.MISSING
+
+            def create_connection_state(self):
+                return vs.VoiceConnectionState(self, hook=_fake_hook)
+
+            def _add_ssrc(self, user_id, ssrc):
+                self._ssrc_to_id[ssrc] = user_id
+                self._id_to_ssrc[user_id] = ssrc
+
+            def _remove_ssrc(self, *, user_id):
+                s = self._id_to_ssrc.pop(user_id, None)
+                if s is not None:
+                    self._ssrc_to_id.pop(s, None)
+
+        wrapped_cls = build_sewy_voice_recv_client_cls(_BaseFakeVRC)
+        vc = wrapped_cls(types.SimpleNamespace(), types.SimpleNamespace())
+        sender, recv_sock = make_connected_udp_pair()
+        try:
+            self.assertIs(vc._connection.hook, _fake_hook)
+            gate = vc._connection._transport_gate
+            self.assertIs(gate._ssrc_to_id, vc._ssrc_to_id)
+            vc._connection.socket = recv_sock
+            vc._reader = types.SimpleNamespace(packet_router=_FakeRouter())
+            vc._socket_reader = vc._connection._socket_reader
+            vc._socket_reader.resume()
+            gate.begin_session_sync(1)
+
+            ws_stub = types.SimpleNamespace(_connection=vc._connection)
+            asyncio.run(_fake_hook(ws_stub, {"op": 5, "d": {"user_id": "11", "ssrc": 1001, "speaking": 1}}))
+            self.assertEqual(vc._ssrc_to_id, {1001: 11})
+            self.assertEqual(events, [(11, 1001)])
+
+            got: list[int] = []
+            got_ev = threading.Event()
+            gate.add_socket_listener(lambda d: (got.append(parse_seq_ssrc(d)[0]), got_ev.set()))
+            self.assertIs(gate.authorize_user(11, 100)[0], BarrierState.COMMITTED)
+            sender.send(make_rtp_packet(7, ssrc=1001))
+            self.assertTrue(got_ev.wait(timeout=1.5))
+            self.assertEqual(got, [7])
+            self.assertEqual(gate.dropped_unknown_ssrc, 0)
+        finally:
+            vc._connection._socket_reader.stop()
+            vc._connection._socket_reader.join(timeout=1.0)
+            sender.close()
+            recv_sock.close()
+
+    def test_T_P017_35_timeout_after_apply_mutation_never_leaks_or_returns_committing_10x(self):
+        for _ in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            got: list[int] = []
+            gate.add_socket_listener(lambda d: got.append(parse_seq_ssrc(d)[0]))
+            try:
+                # Hold reader inside COMMITTING right BEFORE apply_fn acquires gate._lock.
+                in_comm = threading.Event()
+                rel_comm = threading.Event()
+                reader._before_apply_hook = lambda r: (
+                    (in_comm.set(), rel_comm.wait(timeout=1.5)) if r.kind == "authorize" else None
+                )
+                out: list[BarrierState] = []
+
+                def _run() -> None:
+                    st, _g, _e = gate.authorize_user(11, 100, timeout=0.06)
+                    out.append(st)
+
+                t = threading.Thread(target=_run, daemon=True)
+                t.start()
+                self.assertTrue(in_comm.wait(timeout=1.0))
+                t.join(timeout=1.0)
+                rel_comm.set()
+
+                # Must return terminal CANCELLED (NEVER COMMITTING or COMMITTED)!
+                self.assertEqual(out, [BarrierState.CANCELLED])
+                self.assertNotIn(11, gate._allowed_users)
+                sender.send(make_rtp_packet(1, ssrc=1001))
+                self.assertIs(gate.revoke_user(99), BarrierState.COMMITTED)
+                self.assertEqual(got, [])
+            finally:
+                rel_comm.set()
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_36_timeout_around_committed_bound_compensation_10x(self):
+        for _ in range(10):
+            sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+            try:
+                # Case A: req1 actually finishes COMMITTED right as timeout fires ->
+                # _compensate_timeout MUST revoke req1 and return CANCELLED (never COMMITTED!).
+                kind, cgen, tid, stok = gate.prepare_authorize(11, 100)
+                apply_fn = gate.make_authorize_apply_fn(11, 100, cgen, tid, stok)
+                req1 = reader.enqueue_barrier(
+                    kind=kind,
+                    user_id=11,
+                    expected_control_gen=cgen,
+                    expected_transport_id=tid,
+                    expected_session_token=stok,
+                    apply_fn=apply_fn,
+                )
+                self.assertTrue(req1.done_event.wait(timeout=1.0))
+                self.assertIs(req1.get_state(), BarrierState.COMMITTED)
+                self.assertIn(11, gate._allowed_users)
+                comp_state = gate._compensate_timeout(req1)
+                self.assertIs(comp_state, BarrierState.CANCELLED)
+                self.assertNotIn(11, gate._allowed_users)
+
+                # Case B: req2 succeeds; replaying stale req1 compensation MUST NOT revoke req2!
+                st2, _g2, _e2 = gate.authorize_user(11, 200)
+                self.assertIs(st2, BarrierState.COMMITTED)
+                self.assertIn(11, gate._allowed_users)
+                gate._compensate_timeout(req1)
+                self.assertIn(11, gate._allowed_users)
+                self.assertEqual(gate._user_text_channel.get(11), 200)
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_37_stale_reset_after_reassignment_never_restores_old_id_10x(self):
+        for _ in range(10):
+            router = _FakeRouter()
+            dec = _FakeDecoder(11)
+            router.decoders[1001] = dec
+            ssrc_map = {1001: 11}
+            sender, recv_sock, _st, reader, gate = _start_connected_gate(
+                ssrc_map, router_getter=lambda: router
+            )
+            try:
+                # 0) Establish initial mapping 1001 -> 11.
+                gate.notify_ssrc_mapping(11, 1001)
+                # 1) Create a stale reset ticket for old owner 11 (dirty_seq=1).
+                with gate._lock:
+                    old_dseq = gate._mark_dirty_locked(1001, 11)
+                # 2) Reassign SSRC 1001 -> 33 and execute new reset (dirty_seq=2).
+                gate.notify_ssrc_mapping(33, 1001)
+                self.assertEqual(dec._cached_id, 33)
+                self.assertEqual(gate._dirty_decoder_ssrcs, {})
+                # 3) Late completion of old reset MUST be skipped without touching decoder!
+                skips_before = gate.reset_skipped_stale
+                ok_stale = gate._flush_dirty_reset(1001, 11, old_dseq)
+                self.assertTrue(ok_stale)
+                self.assertGreater(gate.reset_skipped_stale, skips_before)
+                self.assertEqual(dec._cached_id, 33)
+                self.assertEqual(gate._ssrc_to_id.get(1001), 33)
+                self.assertEqual(gate._dirty_decoder_ssrcs, {})
+            finally:
+                _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_38_remove_socket_listener_bound_methods(self):
+        class _DummyReader:
+            def callback(self, _data: bytes) -> None:
+                pass
+
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        try:
+            r1 = _DummyReader()
+            r2 = _DummyReader()
+            # Separate bound method accesses are distinct Python objects (`is` is False).
+            self.assertIsNot(r1.callback, r1.callback)
+            gate.add_socket_listener(r1.callback)
+            gate.remove_socket_listener(r1.callback)
+            self.assertIsNone(gate._downstream_cb)
+
+            # Late removal of r1.callback MUST NOT remove r2.callback.
+            gate.add_socket_listener(r2.callback)
+            gate.remove_socket_listener(r1.callback)
+            self.assertIsNotNone(gate._downstream_cb)
+            self.assertIs(gate._downstream_cb.__self__, r2)
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_39_all_auxiliary_maps_bounded_and_active_saturation(self):
+        sender, recv_sock, _st, reader, gate = _start_connected_gate(
+            {}, max_tracked_ssrcs=32
+        )
+        try:
+            # 1) Register 1,000 inactive SSRCs via notify_ssrc_mapping().
+            for i in range(1, 1001):
+                gate.notify_ssrc_mapping(10_000 + i, i)
+            self.assertLessEqual(len(gate._trackers), 32)
+            self.assertLessEqual(len(gate._ssrc_last_seen_seq), 32)
+            self.assertLessEqual(len(gate._last_mapped_user_by_ssrc), 32)
+            self.assertLessEqual(len(gate._min_ext_seq_by_user_ssrc), 32)
+            self.assertLessEqual(len(gate._dirty_decoder_ssrcs), 32)
+
+            # 2) Saturate with 32 AUTHORIZED SSRCs -> active users MUST NOT be evicted!
+            gate.bump_transport_epoch("reset_test")
+            gate._ssrc_to_id.clear()
+            for i in range(1, 33):
+                gate._ssrc_to_id[i] = i
+                gate.notify_ssrc_mapping(i, i)
+                self.assertIs(gate.authorize_user(i, 100)[0], BarrierState.COMMITTED)
+            # Send unauthorized 33rd SSRC -> rejected fail-closed without evicting 1..32.
+            gate.notify_ssrc_mapping(9999, 9999)
+            self.assertGreaterEqual(gate.dropped_ssrc_cap_saturated, 1)
+            for i in range(1, 33):
+                self.assertIn(i, gate._allowed_users)
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_40_reconnect_desync_reconciled_in_listen_and_translate(self):
+        from modules.music_player import MusicPlayer
+
+        sender, recv_sock, _st, reader, gate = _start_connected_gate({1001: 11})
+        try:
+            fake_vc = types.SimpleNamespace(
+                _connection=types.SimpleNamespace(_transport_gate=gate),
+                is_connected=lambda: True,
+                channel=types.SimpleNamespace(id=555),
+                is_playing=lambda: False,
+                is_paused=lambda: False,
+                listen=lambda _s: None,
+                stop_listening=lambda: None,
+                is_listening=lambda: False,
+            )
+            vsm = VoiceSessionManager()
+            vsm.voice_clients[777] = fake_vc
+
+            # Translator reconciliation
+            bot = types.SimpleNamespace()
+            session = TranslatorSession(777, bot, session_manager=vsm)
+            session.voice_client = fake_vc
+            session._listening_active = True
+
+            async def _run() -> None:
+                self.assertTrue(await session.add_user_async(11, text_channel_id=100))
+                fences_before = gate.fences_submitted
+                # Normal idempotent re-auth (no reconnect): no new barrier (P0.13).
+                self.assertTrue(await session.add_user_async(11, text_channel_id=100))
+                self.assertEqual(gate.fences_submitted, fences_before)
+
+                # Reconnect clears gate authorizations (bump_transport_epoch).
+                gate.bump_transport_epoch("reconnect")
+                self.assertNotIn(11, gate._allowed_users)
+                # Same-destination re-entry MUST detect desync and emit a new barrier!
+                self.assertTrue(await session.add_user_async(11, text_channel_id=100))
+                self.assertGreater(gate.fences_submitted, fences_before)
+                self.assertIn(11, gate._allowed_users)
+
+                # MusicPlayer _has_active_valid_listen_session also detects desync.
+                mp = MusicPlayer(bot, session_manager=vsm)
+                mp.voice_clients[777] = fake_vc
+                vr = VoiceReceiver(voice_client=fake_vc, guild_id=777, session_manager=vsm)
+                vr._sink = DiscordAudioSink(allowed_users={11})
+                vr._state = "ACTIVE"
+                vr._session_token = 1
+                vr._allowed_users = {11}
+                mp.voice_receivers[777] = vr
+                mp.voice_command_mode[777] = {11: True}
+                mp._voice_command_tasks[(777, 11)] = asyncio.create_task(asyncio.sleep(10))
+                vsm._active_owners[777] = "voice_commands"
+                vsm._active_tokens[777] = 1
+                self.assertTrue(mp._has_active_valid_listen_session(777, 11, 555))
+                gate.bump_transport_epoch("reconnect")
+                self.assertFalse(mp._has_active_valid_listen_session(777, 11, 555))
+                mp._voice_command_tasks[(777, 11)].cancel()
+                vr._sink.cleanup()
+
+            asyncio.run(_run())
+        finally:
+            _stop_connected_gate(sender, recv_sock, reader)
+
+    def test_T_P017_41_instrumented_stt_db_discord_tts_zero_effects(self):
+        stt_calls = 0
+        db_calls = 0
+        discord_msgs = 0
+        tts_enqueued = 0
+        vc_play_calls = 0
+
+        async def _fake_send(*_a, **_kw):
+            nonlocal discord_msgs
+            discord_msgs += 1
+
+        async def _fake_save(*_a, **_kw):
+            nonlocal db_calls
+            db_calls += 1
+
+        def _fake_transcribe(*_a, **_kw):
+            nonlocal stt_calls
+            stt_calls += 1
+            return "texto", "es", 0.99
+
+        def _fake_enqueue(*_a, **_kw):
+            nonlocal tts_enqueued
+            tts_enqueued += 1
+
+        def _fake_play(*_a, **_kw):
+            nonlocal vc_play_calls
+            vc_play_calls += 1
+
+        fake_vc = types.SimpleNamespace(play=_fake_play, is_connected=lambda: True)
+        fake_bot = types.SimpleNamespace(
+            get_channel=lambda _cid: types.SimpleNamespace(send=_fake_send),
+            get_guild=lambda _gid: None,
+        )
+        session = TranslatorSession(777, fake_bot, session_manager=VoiceSessionManager())
+        session.voice_client = fake_vc
+        session._listening_active = True
+        session._session_token = 5
+        session._enqueue_tts = _fake_enqueue
+        session.add_user(11, text_channel_id=100)
+        stale_gen = session.get_user_consent_generation(11)
+        session.remove_user(11)
+        session.add_user(11, text_channel_id=100)  # re-authorized on a NEW generation
+
+        with (
+            patch("translator.manager.stt.transcribe", side_effect=_fake_transcribe),
+            patch("translator.manager.save_translation", side_effect=_fake_save),
+        ):
+            asyncio.run(session._on_speech(11, b"\x00\x20" * 1920, consent_gen=stale_gen))
+
+        self.assertEqual(stt_calls, 0)
+        self.assertEqual(db_calls, 0)
+        self.assertEqual(discord_msgs, 0)
+        self.assertEqual(tts_enqueued, 0)
+        self.assertEqual(vc_play_calls, 0)
 
 
 if __name__ == "__main__":
