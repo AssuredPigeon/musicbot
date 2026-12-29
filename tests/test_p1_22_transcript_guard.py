@@ -315,7 +315,12 @@ class TestP122TranscriptGuard(unittest.TestCase):
         transcription_server.reset_request_ledger()
         loop = asyncio.new_event_loop()
         loop_ready = threading.Event()
-        t = threading.Thread(target=lambda: (asyncio.set_event_loop(loop), loop_ready.set(), loop.run_forever()), daemon=True)
+        def _run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            loop.call_soon(loop_ready.set)
+            loop.run_forever()
+
+        t = threading.Thread(target=_run_loop, daemon=True)
         t.start()
         self.assertTrue(loop_ready.wait(timeout=1.0))
 
@@ -359,7 +364,7 @@ class TestP122TranscriptGuard(unittest.TestCase):
                 # 2) Layer 2 rejection (passes Layer 1, rejected by R7 music query guard: >180 chars or >24 words)
                 long_music = (
                     "Reproduce Concierto para Violín y Orquesta en Re Mayor Opus Treinta y Cinco Primer Movimiento "
-                    "Allegro Moderato Interpretado por la Orquesta Filarmónica de Viena Remasterizada"
+                    "Allegro Moderato Interpretado por la Orquesta Filarmónica de Viena en Vivo en la Sala Dorada Remasterizada"
                 )
                 self.assertTrue(evaluate_transcript(long_music, profile="http", duration_s=None).allowed)
                 r2 = client.post(
