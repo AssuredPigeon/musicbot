@@ -139,8 +139,8 @@ jobs:
           if result.skipped:
               print(f"ERROR: Se omitieron {len(result.skipped)} pruebas.", file=sys.stderr)
               sys.exit(1)
-          if result.testsRun < 328:
-              print(f"ERROR: Se esperaban >= 328 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
+          if result.testsRun < 346:
+              print(f"ERROR: Se esperaban >= 346 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
               sys.exit(1)
           PY
 
@@ -279,8 +279,8 @@ jobs:
           if result.skipped:
               print(f"ERROR: Se omitieron {len(result.skipped)} pruebas.", file=sys.stderr)
               sys.exit(1)
-          if result.testsRun < 335:
-              print(f"ERROR: Se esperaban >= 335 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
+          if result.testsRun < 353:
+              print(f"ERROR: Se esperaban >= 353 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
               sys.exit(1)
           PY
 
@@ -419,7 +419,7 @@ jobs:
           if result.skipped:
               print(f"ERROR: Se omitieron {len(result.skipped)} pruebas.", file=sys.stderr)
               sys.exit(1)
-          if result.testsRun < 331:
-              print(f"ERROR: Se esperaban >= 331 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
+          if result.testsRun < 349:
+              print(f"ERROR: Se esperaban >= 349 pruebas, se ejecutaron {result.testsRun}.", file=sys.stderr)
               sys.exit(1)
           PY
