@@ -75,3 +75,25 @@ Discord enforces **DAVE (Discord Audio & Video End-to-End Encryption)** on voice
 - Revoking a user or ending a session invalidates in-flight job tokens before inference (including post-`load()` barrier), before TTS synthesis, and before SQLite persistence.
 - Opting out of history (`/translate history_optin enabled:False`) re-checks consent atomically inside SQLite at write time.
 - Exceptions raised inside `_on_speech()` are logged by exception class name only.
+
+---
+
+## Opt-In Diagnostic Telemetry (`utils/voice_telemetry.py` & `utils/help_diagnostics.py`)
+
+Both diagnostic facilities are **disabled by default** and introduce no functional change to authorization, revocation, VAD, DAVE, DSP, STT decoding, prompts, classification, or command dispatch:
+
+| Environment Variable | Default | Purpose |
+|---|---|---|
+| `VOICE_TELEMETRY_ENABLED` | `false` | Emits one structured `INFO` summary per utterance (`event=voice_utterance_telemetry`) and per user session end (`event=voice_session_telemetry`) covering transport, sink, segmentation, preprocessing, and STT timing deltas. |
+| `VOICE_HELP_DIAGNOSTICS_ENABLED` | `false` | Independent structural diagnostics (`event=voice_help_diagnostic`) reporting `parser_stage`, `char_len`, `token_count`, decoder numeric metadata (`avg_logprob`, `no_speech_prob`, `compression_ratio`), closed-vocabulary booleans (`has_help_stem`, `has_bot_token`, `has_music_stem`, `has_negation_token`), and bucketed signals (`prompt_overlap_bucket`, `help_edit_dist_bucket`). |
+
+### Privacy & Lifecycle Guarantees
+- **No sensitive payloads:** Logs never include literal transcripts, fragments, queries, URLs, audio bytes, transcript hashes, `user_id`, `ssrc`, or raw packet payloads. Correlation uses ephemeral per-session counters (`session_token`, `participant_slot`, `consent_gen`, `utterance_idx`).
+- **Non-destructive deltas:** Cumulative counters on `ConsentTransportGate` are never reset destructively; session and utterance windows are derived from immutable monotonic snapshots separating attributed user traffic, other authorized traffic, unattributed unknown-SSRC drops, and global unauthorized drops.
+- **No hot-path logging & bounded memory:** No log writes occur per packet. Per-user diagnostic records live strictly in memory, are scoped to active sessions, and are cleared immediately upon revocation or session cleanup. Telemetry failures are isolated and never affect pipeline output.
+
+### Known Observability Limits
+- **RTP-to-PCM correspondence:** `rtp_to_pcm_cb_diff` compares forwarded transport packets against `DiscordAudioSink.write()` callbacks. It highlights observable discrepancies but cannot pinpoint drops inside external jitter buffering, DAVE decryption, or Opus decoding on its own.
+- **Inferred vs. observed DTX:** `dtx_observed_available` is `false` because upstream receive dependencies do not expose raw DTX comfort-noise signaling separately from inter-packet timing gaps (`temporal_gap_count` / `dtx_inferred_gap_count`).
+- **Pre-roll & onset:** `pre_roll_bytes_used == 0` is normal after silence under DTX. Confirmation frames in `AudioSegmenter.onset_buf` are preserved inside the emitted utterance rather than discarded, and `noise_spikes_rejected` can increment when incomplete onset frames are moved into `pre_roll` rather than dropped.
+- **Non-attributable drops:** Global counters such as `dropped_unknown_ssrc` or `dropped_unauthorized` indicate drops occurred in the window, not necessarily that they belonged to the evaluated utterance.
