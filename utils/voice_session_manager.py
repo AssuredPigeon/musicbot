@@ -883,6 +883,7 @@ class VoiceSessionManager:
         *,
         transport_snapshots_out: dict[int, Any] | None = None,
         sink_snapshots_out: dict[int, Any] | None = None,
+        user_seg_stats_out: dict[int, dict[str, int]] | None = None,
     ) -> None:
         gate = VoiceSessionManager._get_transport_gate(voice_client)
         if gate is not None:
@@ -906,8 +907,11 @@ class VoiceSessionManager:
             try:
                 cleanup = getattr(sink, "cleanup", None)
                 if callable(cleanup):
-                    if sink_snapshots_out is not None:
-                        cleanup(snapshots_out=sink_snapshots_out)
+                    if sink_snapshots_out is not None or user_seg_stats_out is not None:
+                        cleanup(
+                            snapshots_out=sink_snapshots_out,
+                            user_seg_stats_out=user_seg_stats_out,
+                        )
                     else:
                         cleanup()
             except Exception as exc:
@@ -1082,6 +1086,7 @@ class VoiceSessionManager:
         *,
         transport_snapshots_out: dict[int, Any] | None = None,
         sink_snapshots_out: dict[int, Any] | None = None,
+        user_seg_stats_out: dict[int, dict[str, int]] | None = None,
     ) -> bool:
         self._bind_or_assert_loop_thread()
         if session_token is None or session_token != self._active_tokens.get(guild_id):
@@ -1097,6 +1102,7 @@ class VoiceSessionManager:
             sink,
             transport_snapshots_out=transport_snapshots_out,
             sink_snapshots_out=sink_snapshots_out,
+            user_seg_stats_out=user_seg_stats_out,
         )
         logger.info("[Guild %s] AudioSink '%s' liberado (token=%s).", guild_id, owner, session_token)
 

@@ -157,11 +157,31 @@ def compute_dict_delta(prev: dict[str, int] | None, curr: dict[str, int] | None)
     return out
 
 
+def _compute_dict_delta_checked(
+    prev: dict[str, int] | None,
+    curr: dict[str, int] | None,
+) -> tuple[dict[str, int], bool]:
+    """Calcula delta no destructivo detectando disminuciones (reinicio de contadores)."""
+    p = prev or {}
+    c = curr or {}
+    for k, pv in p.items():
+        if int(c.get(k, 0)) < int(pv):
+            return {}, True
+    out: dict[str, int] = {}
+    for k, cv in c.items():
+        d = int(cv) - int(p.get(k, 0))
+        if d > 0:
+            out[str(k)] = d
+    return out, False
+
+
 @dataclass(frozen=True, slots=True)
 class TransportMetricsSnapshot:
     """Instantánea inmutable y no destructiva de ConsentTransportGate (sin PII ni SSRC)."""
 
     captured_mono_s: float
+    transport_id: int = 0
+    session_token: int = 0
     # Contadores globales acumulativos (no atribuibles a un único usuario sin contexto)
     forwarded_packets: int = 0
     dropped_unknown_ssrc: int = 0
@@ -174,6 +194,7 @@ class TransportMetricsSnapshot:
     reset_skipped_stale: int = 0
     ssrc_reassignments: int = 0
     # Contadores atribuidos al usuario autorizado en su consent_gen vigente
+    user_present: bool = False
     user_consent_gen: int = 0
     user_auth_mono_s: float | None = None
     user_first_authorized_pkt_mono_s: float | None = None
@@ -188,10 +209,13 @@ class SinkMetricsSnapshot:
     """Instantánea inmutable y no destructiva de DiscordAudioSink (sin PII)."""
 
     captured_mono_s: float
+    sink_instance_id: int = 0
     dropped_no_user: int = 0
     dropped_cleaned_up: int = 0
     dropped_empty_pcm: int = 0
     dropped_unauthorized: int = 0
+    user_present: bool = False
+    user_generation: int = 0
     user_auth_mono_s: float | None = None
     user_first_pcm_mono_s: float | None = None
     user_pcm_callbacks: int = 0
@@ -250,20 +274,92 @@ class UtteranceSegmentationDiagnostics:
         }
 
 
+def _invalid_transport_delta(
+    status: str,
+    curr: TransportMetricsSnapshot | None,
+) -> dict[str, Any]:
+    first_auth_rel_ms: float | None = None
+    if (
+        curr is not None
+        and curr.user_auth_mono_s is not None
+        and curr.user_first_authorized_pkt_mono_s is not None
+    ):
+        first_auth_rel_ms = round(
+            max(0.0, (curr.user_first_authorized_pkt_mono_s - curr.user_auth_mono_s) * 1000.0),
+            3,
+        )
+    return {
+        "baseline_valid": False,
+        "delta_status": status,
+        "gate_user_fwd_pkts": None,
+        "gate_user_fwd_bytes": None,
+        "gate_other_auth_fwd_pkts": None,
+        "gate_unattr_unknown_ssrc_drops": None,
+        "gate_global_unauth_drops": None,
+        "gate_user_policy_drops": None,
+        "gate_global_policy_drops": None,
+        "gate_user_post_reset_drops": None,
+        "gate_global_post_reset_drops": None,
+        "gate_ssrc_cap_saturated_drops": None,
+        "gate_reset_attempts": None,
+        "gate_reset_completed": None,
+        "gate_reset_skipped_stale": None,
+        "gate_ssrc_reassignments": None,
+        "first_auth_pkt_rel_ms": first_auth_rel_ms,
+        "cumulative_global_fwd_pkts": curr.forwarded_packets if curr is not None else None,
+        "cumulative_user_fwd_pkts": (
+            curr.user_forwarded_packets if (curr is not None and curr.user_present) else None
+        ),
+    }
+
+
 def compute_transport_delta(
     prev: TransportMetricsSnapshot | None,
     curr: TransportMetricsSnapshot | None,
 ) -> dict[str, Any]:
-    """Calcula deltas no destructivos separando tráfico atribuido, ajeno y no atribuible."""
+    """Calcula deltas no destructivos sin asumir cero cuando falta baseline o cambia generación (P1.27)."""
     if curr is None:
-        return {}
-    p = prev
-    same_gen = p is not None and p.user_consent_gen == curr.user_consent_gen
+        return _invalid_transport_delta("missing_current", None)
+    if prev is None:
+        return _invalid_transport_delta("missing_baseline", curr)
+    if prev.transport_id != curr.transport_id:
+        return _invalid_transport_delta("transport_changed", curr)
+    if prev.session_token != curr.session_token:
+        return _invalid_transport_delta("session_changed", curr)
+    if prev.user_consent_gen != curr.user_consent_gen:
+        return _invalid_transport_delta("generation_changed", curr)
 
-    global_fwd = max(0, curr.forwarded_packets - (p.forwarded_packets if p else 0))
-    user_fwd = max(0, curr.user_forwarded_packets - (p.user_forwarded_packets if same_gen else 0))
-    user_fwd_bytes = max(0, curr.user_forwarded_bytes - (p.user_forwarded_bytes if same_gen else 0))
-    other_auth_fwd = max(0, global_fwd - user_fwd)
+    # Verificar monotonicidad de todos los contadores globales y por usuario.
+    scalar_pairs = (
+        (prev.forwarded_packets, curr.forwarded_packets),
+        (prev.dropped_unknown_ssrc, curr.dropped_unknown_ssrc),
+        (prev.dropped_unauthorized, curr.dropped_unauthorized),
+        (prev.dropped_post_reset_revalidation, curr.dropped_post_reset_revalidation),
+        (prev.dropped_ssrc_cap_saturated, curr.dropped_ssrc_cap_saturated),
+        (prev.reset_attempts, curr.reset_attempts),
+        (prev.reset_completed, curr.reset_completed),
+        (prev.reset_skipped_stale, curr.reset_skipped_stale),
+        (prev.ssrc_reassignments, curr.ssrc_reassignments),
+        (prev.user_forwarded_packets, curr.user_forwarded_packets),
+        (prev.user_forwarded_bytes, curr.user_forwarded_bytes),
+        (prev.user_dropped_post_reset, curr.user_dropped_post_reset),
+    )
+    if any(c < p for p, c in scalar_pairs):
+        return _invalid_transport_delta("counter_reset", curr)
+
+    user_policy_delta, user_pol_reset = _compute_dict_delta_checked(
+        prev.user_dropped_policy_counts, curr.user_dropped_policy_counts
+    )
+    global_policy_delta, global_pol_reset = _compute_dict_delta_checked(
+        prev.dropped_policy_counts, curr.dropped_policy_counts
+    )
+    if user_pol_reset or global_pol_reset:
+        return _invalid_transport_delta("counter_reset", curr)
+
+    global_fwd = curr.forwarded_packets - prev.forwarded_packets
+    user_fwd = curr.user_forwarded_packets - prev.user_forwarded_packets
+    user_fwd_bytes = curr.user_forwarded_bytes - prev.user_forwarded_bytes
+    other_auth_fwd: int | None = (global_fwd - user_fwd) if global_fwd >= user_fwd else None
 
     first_auth_rel_ms: float | None = None
     if curr.user_auth_mono_s is not None and curr.user_first_authorized_pkt_mono_s is not None:
@@ -273,43 +369,58 @@ def compute_transport_delta(
         )
 
     return {
+        "baseline_valid": True,
+        "delta_status": "ok",
         "gate_user_fwd_pkts": user_fwd,
         "gate_user_fwd_bytes": user_fwd_bytes,
         "gate_other_auth_fwd_pkts": other_auth_fwd,
-        "gate_unattr_unknown_ssrc_drops": max(
-            0, curr.dropped_unknown_ssrc - (p.dropped_unknown_ssrc if p else 0)
+        "gate_unattr_unknown_ssrc_drops": curr.dropped_unknown_ssrc - prev.dropped_unknown_ssrc,
+        "gate_global_unauth_drops": curr.dropped_unauthorized - prev.dropped_unauthorized,
+        "gate_user_policy_drops": user_policy_delta,
+        "gate_global_policy_drops": global_policy_delta,
+        "gate_user_post_reset_drops": curr.user_dropped_post_reset - prev.user_dropped_post_reset,
+        "gate_global_post_reset_drops": (
+            curr.dropped_post_reset_revalidation - prev.dropped_post_reset_revalidation
         ),
-        "gate_global_unauth_drops": max(
-            0, curr.dropped_unauthorized - (p.dropped_unauthorized if p else 0)
+        "gate_ssrc_cap_saturated_drops": (
+            curr.dropped_ssrc_cap_saturated - prev.dropped_ssrc_cap_saturated
         ),
-        "gate_user_policy_drops": compute_dict_delta(
-            p.user_dropped_policy_counts if same_gen else None,
-            curr.user_dropped_policy_counts,
-        ),
-        "gate_global_policy_drops": compute_dict_delta(
-            p.dropped_policy_counts if p else None,
-            curr.dropped_policy_counts,
-        ),
-        "gate_user_post_reset_drops": max(
-            0, curr.user_dropped_post_reset - (p.user_dropped_post_reset if same_gen else 0)
-        ),
-        "gate_global_post_reset_drops": max(
-            0,
-            curr.dropped_post_reset_revalidation
-            - (p.dropped_post_reset_revalidation if p else 0),
-        ),
-        "gate_ssrc_cap_saturated_drops": max(
-            0, curr.dropped_ssrc_cap_saturated - (p.dropped_ssrc_cap_saturated if p else 0)
-        ),
-        "gate_reset_attempts": max(0, curr.reset_attempts - (p.reset_attempts if p else 0)),
-        "gate_reset_completed": max(0, curr.reset_completed - (p.reset_completed if p else 0)),
-        "gate_reset_skipped_stale": max(
-            0, curr.reset_skipped_stale - (p.reset_skipped_stale if p else 0)
-        ),
-        "gate_ssrc_reassignments": max(
-            0, curr.ssrc_reassignments - (p.ssrc_reassignments if p else 0)
-        ),
+        "gate_reset_attempts": curr.reset_attempts - prev.reset_attempts,
+        "gate_reset_completed": curr.reset_completed - prev.reset_completed,
+        "gate_reset_skipped_stale": curr.reset_skipped_stale - prev.reset_skipped_stale,
+        "gate_ssrc_reassignments": curr.ssrc_reassignments - prev.ssrc_reassignments,
         "first_auth_pkt_rel_ms": first_auth_rel_ms,
+        "cumulative_global_fwd_pkts": curr.forwarded_packets,
+        "cumulative_user_fwd_pkts": curr.user_forwarded_packets if curr.user_present else None,
+    }
+
+
+def _invalid_sink_delta(
+    status: str,
+    curr: SinkMetricsSnapshot | None,
+) -> dict[str, Any]:
+    first_pcm_rel_ms: float | None = None
+    if (
+        curr is not None
+        and curr.user_auth_mono_s is not None
+        and curr.user_first_pcm_mono_s is not None
+    ):
+        first_pcm_rel_ms = round(
+            max(0.0, (curr.user_first_pcm_mono_s - curr.user_auth_mono_s) * 1000.0),
+            3,
+        )
+    return {
+        "baseline_valid": False,
+        "delta_status": status,
+        "sink_pcm_callbacks": None,
+        "sink_pcm_bytes": None,
+        "sink_pcm_duration_ms": None,
+        "rtp_to_pcm_cb_diff": None,
+        "first_pcm_rel_ms": first_pcm_rel_ms,
+        "sink_defensive_drops": None,
+        "cumulative_user_pcm_callbacks": (
+            curr.user_pcm_callbacks if (curr is not None and curr.user_present) else None
+        ),
     }
 
 
@@ -318,14 +429,32 @@ def compute_sink_delta(
     curr: SinkMetricsSnapshot | None,
     *,
     gate_user_fwd_pkts: int | None = None,
+    transport_baseline_valid: bool = True,
     bytes_per_ms: float = DEFAULT_PCM_BYTES_PER_MS,
 ) -> dict[str, Any]:
-    """Calcula deltas no destructivos de entrega PCM en el sink y descartes defensivos."""
+    """Calcula deltas no destructivos de entrega PCM validando baseline, sink y generación (P1.27)."""
     if curr is None:
-        return {}
-    p = prev
-    pcm_cb = max(0, curr.user_pcm_callbacks - (p.user_pcm_callbacks if p else 0))
-    pcm_bytes = max(0, curr.user_pcm_bytes - (p.user_pcm_bytes if p else 0))
+        return _invalid_sink_delta("missing_current", None)
+    if prev is None:
+        return _invalid_sink_delta("missing_baseline", curr)
+    if prev.sink_instance_id != curr.sink_instance_id:
+        return _invalid_sink_delta("sink_changed", curr)
+    if prev.user_generation != curr.user_generation:
+        return _invalid_sink_delta("generation_changed", curr)
+
+    scalar_pairs = (
+        (prev.dropped_no_user, curr.dropped_no_user),
+        (prev.dropped_cleaned_up, curr.dropped_cleaned_up),
+        (prev.dropped_empty_pcm, curr.dropped_empty_pcm),
+        (prev.dropped_unauthorized, curr.dropped_unauthorized),
+        (prev.user_pcm_callbacks, curr.user_pcm_callbacks),
+        (prev.user_pcm_bytes, curr.user_pcm_bytes),
+    )
+    if any(c < p for p, c in scalar_pairs):
+        return _invalid_sink_delta("counter_reset", curr)
+
+    pcm_cb = curr.user_pcm_callbacks - prev.user_pcm_callbacks
+    pcm_bytes = curr.user_pcm_bytes - prev.user_pcm_bytes
     pcm_dur_ms = round(pcm_bytes / bytes_per_ms, 3) if bytes_per_ms > 0 else 0.0
 
     first_pcm_rel_ms: float | None = None
@@ -336,20 +465,27 @@ def compute_sink_delta(
         )
 
     def_drops = {
-        "no_user": max(0, curr.dropped_no_user - (p.dropped_no_user if p else 0)),
-        "cleaned_up": max(0, curr.dropped_cleaned_up - (p.dropped_cleaned_up if p else 0)),
-        "empty_pcm": max(0, curr.dropped_empty_pcm - (p.dropped_empty_pcm if p else 0)),
-        "unauthorized": max(0, curr.dropped_unauthorized - (p.dropped_unauthorized if p else 0)),
+        "no_user": curr.dropped_no_user - prev.dropped_no_user,
+        "cleaned_up": curr.dropped_cleaned_up - prev.dropped_cleaned_up,
+        "empty_pcm": curr.dropped_empty_pcm - prev.dropped_empty_pcm,
+        "unauthorized": curr.dropped_unauthorized - prev.dropped_unauthorized,
     }
-    rtp_to_pcm_cb_diff = (gate_user_fwd_pkts - pcm_cb) if gate_user_fwd_pkts is not None else None
+    rtp_to_pcm_cb_diff: int | None = (
+        (gate_user_fwd_pkts - pcm_cb)
+        if (transport_baseline_valid and gate_user_fwd_pkts is not None)
+        else None
+    )
 
     return {
+        "baseline_valid": True,
+        "delta_status": "ok",
         "sink_pcm_callbacks": pcm_cb,
         "sink_pcm_bytes": pcm_bytes,
         "sink_pcm_duration_ms": pcm_dur_ms,
         "rtp_to_pcm_cb_diff": rtp_to_pcm_cb_diff,
         "first_pcm_rel_ms": first_pcm_rel_ms,
         "sink_defensive_drops": def_drops,
+        "cumulative_user_pcm_callbacks": curr.user_pcm_callbacks if curr.user_present else None,
     }
 
 
@@ -367,6 +503,7 @@ class UtteranceTelemetryContext:
     preprocess_ms: float = 0.0
     stt_input_samples: int = 0
     stt_input_duration_ms: float = 0.0
+    measurement_window: dict[str, Any] = field(default_factory=dict)
 
 
 def build_utterance_telemetry_record(
@@ -387,6 +524,7 @@ def build_utterance_telemetry_record(
         "consent_gen": int(ctx.consent_gen),
         "utterance_idx": int(ctx.utterance_idx),
         "is_first_utterance": ctx.utterance_idx == 1,
+        "measurement_window": dict(ctx.measurement_window),
         "transport": dict(ctx.transport_delta),
         "sink": dict(ctx.sink_delta),
         "segmentation": ctx.segmentation.to_dict() if ctx.segmentation is not None else None,
@@ -450,28 +588,51 @@ def emit_session_telemetry(
     transport_end: TransportMetricsSnapshot | None = None,
     sink_start: SinkMetricsSnapshot | None = None,
     sink_end: SinkMetricsSnapshot | None = None,
+    user_segmenter_totals: dict[str, int] | None = None,
+    global_segmenter_totals: dict[str, Any] | None = None,
     segmenter_stats: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Emite un resumen estructurado al finalizar/revocar una sesión de usuario (fail-safe)."""
     try:
         t_delta = compute_transport_delta(transport_start, transport_end)
+        t_valid = bool(t_delta.get("baseline_valid"))
         s_delta = compute_sink_delta(
             sink_start,
             sink_end,
-            gate_user_fwd_pkts=t_delta.get("gate_user_fwd_pkts") if t_delta else None,
+            gate_user_fwd_pkts=t_delta.get("gate_user_fwd_pkts") if t_valid else None,
+            transport_baseline_valid=t_valid,
         )
-        seg_summary: dict[str, Any] | None = None
-        if isinstance(segmenter_stats, dict):
-            seg_summary = {
-                "voiced_packets": int(segmenter_stats.get("voiced_packets", 0)),
-                "silent_packets": int(segmenter_stats.get("silent_packets", 0)),
-                "dtx_gap_count": int(segmenter_stats.get("dtx_gap_count", 0)),
-                "noise_spikes_rejected": int(segmenter_stats.get("noise_spikes_rejected", 0)),
-                "false_triggers_dropped": int(segmenter_stats.get("false_triggers_dropped", 0)),
-                "emitted_utterances": int(segmenter_stats.get("emitted_utterances", 0)),
-                "dropped_bytes": int(segmenter_stats.get("dropped_bytes", 0)),
+        user_seg_summary: dict[str, int] | None = None
+        if isinstance(user_segmenter_totals, dict):
+            user_seg_summary = {
+                "voiced_packets": int(user_segmenter_totals.get("voiced_packets", 0)),
+                "silent_packets": int(user_segmenter_totals.get("silent_packets", 0)),
+                "dtx_gap_count": int(user_segmenter_totals.get("dtx_gap_count", 0)),
+                "noise_spikes_rejected": int(user_segmenter_totals.get("noise_spikes_rejected", 0)),
+                "false_triggers_dropped": int(user_segmenter_totals.get("false_triggers_dropped", 0)),
+                "emitted_utterances": int(user_segmenter_totals.get("emitted_utterances", 0)),
+                "dropped_bytes": int(user_segmenter_totals.get("dropped_bytes", 0)),
                 "dropped_utterances_overload": int(
-                    segmenter_stats.get("dropped_utterances_overload", 0)
+                    user_segmenter_totals.get("dropped_utterances_overload", 0)
+                ),
+            }
+        raw_global = (
+            global_segmenter_totals
+            if isinstance(global_segmenter_totals, dict)
+            else (segmenter_stats if isinstance(segmenter_stats, dict) else None)
+        )
+        global_seg_summary: dict[str, int] | None = None
+        if raw_global is not None:
+            global_seg_summary = {
+                "voiced_packets": int(raw_global.get("voiced_packets", 0)),
+                "silent_packets": int(raw_global.get("silent_packets", 0)),
+                "dtx_gap_count": int(raw_global.get("dtx_gap_count", 0)),
+                "noise_spikes_rejected": int(raw_global.get("noise_spikes_rejected", 0)),
+                "false_triggers_dropped": int(raw_global.get("false_triggers_dropped", 0)),
+                "emitted_utterances": int(raw_global.get("emitted_utterances", 0)),
+                "dropped_bytes": int(raw_global.get("dropped_bytes", 0)),
+                "dropped_utterances_overload": int(
+                    raw_global.get("dropped_utterances_overload", 0)
                 ),
             }
         record = {
@@ -483,7 +644,8 @@ def emit_session_telemetry(
             "close_reason": str(close_reason),
             "transport": t_delta,
             "sink": s_delta,
-            "segmenter_totals": seg_summary,
+            "user_segmenter_totals": user_seg_summary,
+            "global_segmenter_totals": global_seg_summary,
         }
         telemetry_logger.info(
             "event=voice_session_telemetry %s",
@@ -512,7 +674,8 @@ def schedule_session_telemetry(
     transport_end: TransportMetricsSnapshot | None = None,
     sink_start: SinkMetricsSnapshot | None = None,
     sink_end: SinkMetricsSnapshot | None = None,
-    segmenter_stats: dict[str, Any] | None = None,
+    user_segmenter_totals: dict[str, int] | None = None,
+    global_segmenter_totals: dict[str, Any] | None = None,
 ) -> bool:
     """Encola de forma no bloqueante la emisión de telemetría de sesión (sin referencias vivas ni PII)."""
     try:
@@ -521,7 +684,8 @@ def schedule_session_telemetry(
         cgen = int(consent_gen)
         ucnt = int(utterance_count)
         reason = str(close_reason)
-        seg_copy = dict(segmenter_stats) if isinstance(segmenter_stats, dict) else None
+        user_seg_copy = dict(user_segmenter_totals) if isinstance(user_segmenter_totals, dict) else None
+        global_seg_copy = dict(global_segmenter_totals) if isinstance(global_segmenter_totals, dict) else None
         return _DISPATCHER.enqueue(
             lambda: emit_session_telemetry(
                 session_token=tok,
@@ -533,7 +697,8 @@ def schedule_session_telemetry(
                 transport_end=transport_end,
                 sink_start=sink_start,
                 sink_end=sink_end,
-                segmenter_stats=seg_copy,
+                user_segmenter_totals=user_seg_copy,
+                global_segmenter_totals=global_seg_copy,
             )
         )
     except Exception:

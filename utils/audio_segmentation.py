@@ -206,6 +206,14 @@ class _UserSegmentState:
         "diag_preroll_bytes_used",
         "diag_noise_spikes_rejected",
         "diag_false_triggers_dropped",
+        "user_voiced_packets",
+        "user_silent_packets",
+        "user_dtx_gap_count",
+        "user_noise_spikes_rejected",
+        "user_false_triggers_dropped",
+        "user_emitted_utterances",
+        "user_dropped_bytes",
+        "user_dropped_utterances_overload",
     )
 
     def __init__(self, pre_roll_maxlen: int) -> None:
@@ -236,6 +244,14 @@ class _UserSegmentState:
         self.diag_preroll_bytes_used: int = 0
         self.diag_noise_spikes_rejected: int = 0
         self.diag_false_triggers_dropped: int = 0
+        self.user_voiced_packets: int = 0
+        self.user_silent_packets: int = 0
+        self.user_dtx_gap_count: int = 0
+        self.user_noise_spikes_rejected: int = 0
+        self.user_false_triggers_dropped: int = 0
+        self.user_emitted_utterances: int = 0
+        self.user_dropped_bytes: int = 0
+        self.user_dropped_utterances_overload: int = 0
 
     def reset_diag_counters(self, *, clear_user_deltas: bool = False) -> None:
         self.diag_utt_start_mono_s = 0.0
@@ -366,6 +382,9 @@ class AudioSegmenter:
                 total -= n
                 self.dropped_bytes += n
                 self.dropped_utterances_overload += 1
+                if self._diagnostics_enabled:
+                    st.user_dropped_bytes += n
+                    st.user_dropped_utterances_overload += 1
 
         # 1. Descartar primero pre-roll más antiguo
         while total > cap and st.pre_roll:
@@ -374,6 +393,8 @@ class AudioSegmenter:
             zero_bytearray(old_ba)
             total -= n
             self.dropped_bytes += n
+            if self._diagnostics_enabled:
+                st.user_dropped_bytes += n
 
         # 2. Luego descartar paquetes activos más antiguos manteniendo voiced_bytes consistente
         while total > cap and st.active_packets:
@@ -385,6 +406,8 @@ class AudioSegmenter:
                 st.voiced_bytes = max(0, st.voiced_bytes - n)
             total -= n
             self.dropped_bytes += n
+            if self._diagnostics_enabled:
+                st.user_dropped_bytes += n
 
         # 3. Luego descartar onset más antiguo si aún excede
         while total > cap and st.onset_buf:
@@ -393,6 +416,8 @@ class AudioSegmenter:
             zero_bytearray(old_ba)
             total -= n
             self.dropped_bytes += n
+            if self._diagnostics_enabled:
+                st.user_dropped_bytes += n
 
         # 4. Finalmente silencio final en cola si aún excede
         while total > cap and st.trailing_silence:
@@ -402,6 +427,8 @@ class AudioSegmenter:
             st.active_bytes = max(0, st.active_bytes - n)
             total -= n
             self.dropped_bytes += n
+            if self._diagnostics_enabled:
+                st.user_dropped_bytes += n
 
         # Invariante explícita: voiced_bytes nunca supera active_bytes ni es negativo
         if st.voiced_bytes > st.active_bytes:
@@ -421,17 +448,25 @@ class AudioSegmenter:
                 old.wipe()
                 self.dropped_bytes += old_len
                 self.dropped_utterances_overload += 1
+                if self._diagnostics_enabled:
+                    st.user_dropped_bytes += old_len
+                    st.user_dropped_utterances_overload += 1
 
             while (self._buffered_bytes_for_state_locked(st) + utt_len) > cap and st.pre_roll:
                 _ts, old_ba = st.pre_roll.popleft()
                 n = len(old_ba)
                 zero_bytearray(old_ba)
                 self.dropped_bytes += n
+                if self._diagnostics_enabled:
+                    st.user_dropped_bytes += n
 
             if (self._buffered_bytes_for_state_locked(st) + utt_len) > cap:
                 utt.wipe()
                 self.dropped_bytes += utt_len
                 self.dropped_utterances_overload += 1
+                if self._diagnostics_enabled:
+                    st.user_dropped_bytes += utt_len
+                    st.user_dropped_utterances_overload += 1
                 return None
         else:
             if (
@@ -441,10 +476,15 @@ class AudioSegmenter:
                 utt.wipe()
                 self.dropped_bytes += utt_len
                 self.dropped_utterances_overload += 1
+                if self._diagnostics_enabled:
+                    st.user_dropped_bytes += utt_len
+                    st.user_dropped_utterances_overload += 1
                 return None
 
         st.pending_utterances.append(utt)
         self.emitted_utterances += 1
+        if self._diagnostics_enabled:
+            st.user_emitted_utterances += 1
         return utt
 
     def _finalize_locked(
@@ -472,6 +512,7 @@ class AudioSegmenter:
             st.silence_frames_count = 0
             if self._diagnostics_enabled:
                 st.diag_false_triggers_dropped += 1
+                st.user_false_triggers_dropped += 1
                 st.reset_diag_counters(clear_user_deltas=False)
             return None
 
@@ -580,6 +621,7 @@ class AudioSegmenter:
             if is_dtx_gap:
                 self.dtx_gap_count += 1
                 if self._diagnostics_enabled:
+                    st.user_dtx_gap_count += 1
                     gap_ms = max(0.0, (now - st.last_pkt_ts) * 1000.0)
                     st.diag_temporal_gaps += 1
                     st.diag_dtx_inferred_gaps += 1
@@ -591,6 +633,7 @@ class AudioSegmenter:
                     if self._diagnostics_enabled:
                         st.diag_onset_discarded_dtx_frames += len(st.onset_buf)
                         st.diag_noise_spikes_rejected += 1
+                        st.user_noise_spikes_rejected += 1
                     self.noise_spikes_rejected += 1
                     _zero_and_clear_items(st.onset_buf)
             st.last_pkt_ts = now
@@ -599,8 +642,12 @@ class AudioSegmenter:
                 self.energy_max = energy
             if is_voiced:
                 self.voiced_packets += 1
+                if self._diagnostics_enabled:
+                    st.user_voiced_packets += 1
             else:
                 self.silent_packets += 1
+                if self._diagnostics_enabled:
+                    st.user_silent_packets += 1
 
             # Truncar paquete individual si por sí solo excede el límite de buffer por usuario
             chunk = bytearray(pcm_slice)
@@ -615,8 +662,12 @@ class AudioSegmenter:
                 else:
                     zero_bytearray(chunk)
                     self.dropped_bytes += excess
+                    if self._diagnostics_enabled:
+                        st.user_dropped_bytes += excess
                     return emitted
                 self.dropped_bytes += excess
+                if self._diagnostics_enabled:
+                    st.user_dropped_bytes += excess
 
             if not st.in_speech:
                 if is_voiced:
@@ -652,6 +703,7 @@ class AudioSegmenter:
                         if self._diagnostics_enabled:
                             st.diag_onset_moved_preroll_frames += len(st.onset_buf)
                             st.diag_noise_spikes_rejected += 1
+                            st.user_noise_spikes_rejected += 1
                         self.noise_spikes_rejected += 1
                         for ots, oba in st.onset_buf:
                             self._append_pre_roll_locked(st, ots, oba)
@@ -874,13 +926,41 @@ class AudioSegmenter:
                 if self._buffered_bytes_for_state_locked(st) > 0 or bool(st.pending_utterances)
             }
 
-    def revoke_user(self, user_id: int) -> int:
+    @staticmethod
+    def _build_user_stats_locked(st: _UserSegmentState) -> dict[str, int]:
+        return {
+            "voiced_packets": st.user_voiced_packets,
+            "silent_packets": st.user_silent_packets,
+            "dtx_gap_count": st.user_dtx_gap_count,
+            "noise_spikes_rejected": st.user_noise_spikes_rejected,
+            "false_triggers_dropped": st.user_false_triggers_dropped,
+            "emitted_utterances": st.user_emitted_utterances,
+            "dropped_bytes": st.user_dropped_bytes,
+            "dropped_utterances_overload": st.user_dropped_utterances_overload,
+        }
+
+    def get_user_stats(self, user_id: int) -> dict[str, int] | None:
+        """Devuelve totales acumulados estrictamente del usuario indicado (sin contaminación cruzada)."""
+        with self._lock:
+            st = self._users.get(user_id)
+            if st is None or not self._diagnostics_enabled:
+                return None
+            return self._build_user_stats_locked(st)
+
+    def revoke_user(
+        self,
+        user_id: int,
+        *,
+        stats_out: list[dict[str, int]] | None = None,
+    ) -> int:
         """Incrementa la generación del usuario y pone en 0x00 todo su audio pendiente y activo."""
         with self._lock:
             new_gen = self._generations.get(user_id, 0) + 1
             self._generations[user_id] = new_gen
             st = self._users.pop(user_id, None)
             if st is not None:
+                if stats_out is not None and self._diagnostics_enabled:
+                    stats_out.append(self._build_user_stats_locked(st))
                 _zero_and_clear_items(st.pre_roll)
                 _zero_and_clear_items(st.onset_buf)
                 _zero_and_clear_items(st.active_packets)
@@ -895,12 +975,18 @@ class AudioSegmenter:
                 st.silence_frames_count = 0
             return new_gen
 
-    def clear_all(self) -> None:
+    def clear_all(
+        self,
+        *,
+        user_stats_out: dict[int, dict[str, int]] | None = None,
+    ) -> None:
         """Incrementa generaciones y borra con 0x00 todos los buffers de todos los usuarios."""
         with self._lock:
             for uid in list(self._users.keys()):
                 self._generations[uid] = self._generations.get(uid, 0) + 1
                 st = self._users.pop(uid)
+                if user_stats_out is not None and self._diagnostics_enabled:
+                    user_stats_out[uid] = self._build_user_stats_locked(st)
                 _zero_and_clear_items(st.pre_roll)
                 _zero_and_clear_items(st.onset_buf)
                 _zero_and_clear_items(st.active_packets)

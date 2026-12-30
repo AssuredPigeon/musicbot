@@ -1088,6 +1088,7 @@ class ConsentTransportGate:
         ud: _UserTransportDiag | None,
         *,
         override_cgen: int | None = None,
+        override_session_token: int | None = None,
     ) -> TransportMetricsSnapshot:
         if override_cgen is not None:
             cgen = int(override_cgen)
@@ -1097,8 +1098,11 @@ class ConsentTransportGate:
             cgen = self._user_consent_gen.get(user_id, 0)
         else:
             cgen = 0
+        stok = self._session_token if override_session_token is None else int(override_session_token)
         return TransportMetricsSnapshot(
             captured_mono_s=now_s,
+            transport_id=self._transport_id,
+            session_token=stok,
             forwarded_packets=self.forwarded_packets,
             dropped_unknown_ssrc=self.dropped_unknown_ssrc,
             dropped_unauthorized=self.dropped_unauthorized,
@@ -1109,6 +1113,7 @@ class ConsentTransportGate:
             reset_completed=self.reset_completed,
             reset_skipped_stale=self.reset_skipped_stale,
             ssrc_reassignments=self.ssrc_reassignments,
+            user_present=ud is not None,
             user_consent_gen=cgen,
             user_auth_mono_s=ud.auth_mono_s if ud is not None else None,
             user_first_authorized_pkt_mono_s=ud.first_authorized_pkt_mono_s if ud is not None else None,
@@ -1216,6 +1221,7 @@ class ConsentTransportGate:
         """Desactiva síncronamente la ruta RTP saliente (quiescencia inmediata)."""
         pending_resets: list[tuple[int, int | None, int]] = []
         with self._lock:
+            prev_session_token = self._session_token
             self._capture_active = False
             self._session_token += 1
             prev_users = list(self._allowed_users)
@@ -1239,7 +1245,11 @@ class ConsentTransportGate:
                 now_s = time.monotonic()
                 for uid, ud in popped_diag.items():
                     snapshots_out[uid] = self._build_snapshot_locked(
-                        now_s, uid, ud, override_cgen=ud.consent_gen
+                        now_s,
+                        uid,
+                        ud,
+                        override_cgen=ud.consent_gen,
+                        override_session_token=prev_session_token,
                     )
         self._reader.fail_all_pending(BarrierState.REVOKED, error_type="session_deactivated")
         for ssrc, exp_uid, dseq in pending_resets:

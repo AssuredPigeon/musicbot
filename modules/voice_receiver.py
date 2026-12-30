@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import os
 import tempfile
@@ -61,6 +62,8 @@ from utils.voice_telemetry import (
 )
 
 logger = logging.getLogger("musicbot.voice_receiver")
+
+_SINK_INSTANCE_SEQ = itertools.count(1)
 
 # PCM 48 kHz * 2 canales * 2 bytes (int16) = 192,000 bytes/s -> máx ~16s por usuario (~3 MB)
 DEFAULT_MAX_BUFFER_BYTES = 48_000 * 2 * 2 * 16
@@ -121,6 +124,7 @@ class DiscordAudioSink(AudioSinkBase):
         self._cleaned_up = False
         self._raw_generations: dict[int, int] = {}
 
+        self._sink_instance_id: int = next(_SINK_INSTANCE_SEQ)
         self._diagnostics_enabled: bool = (
             is_voice_telemetry_enabled()
             if diagnostics_enabled is None
@@ -183,12 +187,21 @@ class DiscordAudioSink(AudioSinkBase):
         user_id: int,
         *,
         snapshot_out: list[SinkMetricsSnapshot] | None = None,
+        user_seg_stats_out: list[dict[str, int]] | None = None,
     ) -> None:
         with self._lock:
             self._allowed_users.discard(user_id)
             popped_usd = self._user_sink_diag.pop(user_id, None)
+            prev_gen = (
+                self._segmenter.get_user_generation(user_id)
+                if self._segmenter is not None
+                else self._raw_generations.get(user_id, 0)
+            )
             if self._segmenter is not None:
-                self._segmenter.revoke_user(user_id)
+                self._segmenter.revoke_user(
+                    user_id,
+                    stats_out=user_seg_stats_out if (user_seg_stats_out is not None and self._diagnostics_enabled) else None,
+                )
             else:
                 self._raw_generations[user_id] = self._raw_generations.get(user_id, 0) + 1
             buf = self._buffers.pop(user_id, None)
@@ -196,7 +209,7 @@ class DiscordAudioSink(AudioSinkBase):
             self._signal_user_locked(user_id)
             if snapshot_out is not None and self._diagnostics_enabled:
                 snapshot_out.append(
-                    self._build_snapshot_locked(time.monotonic(), popped_usd)
+                    self._build_snapshot_locked(time.monotonic(), popped_usd, user_generation=prev_gen)
                 )
 
     def set_allowed_users(self, user_ids: set[int]) -> None:
@@ -259,13 +272,18 @@ class DiscordAudioSink(AudioSinkBase):
         self,
         now_s: float,
         usd: _UserSinkDiag | None,
+        *,
+        user_generation: int = 0,
     ) -> SinkMetricsSnapshot:
         return SinkMetricsSnapshot(
             captured_mono_s=now_s,
+            sink_instance_id=self._sink_instance_id,
             dropped_no_user=self._dropped_no_user,
             dropped_cleaned_up=self._dropped_cleaned_up,
             dropped_empty_pcm=self._dropped_empty_pcm,
             dropped_unauthorized=self._dropped_unauthorized,
+            user_present=usd is not None,
+            user_generation=int(user_generation),
             user_auth_mono_s=usd.auth_mono_s if usd is not None else None,
             user_first_pcm_mono_s=usd.first_pcm_mono_s if usd is not None else None,
             user_pcm_callbacks=usd.pcm_callbacks if usd is not None else 0,
@@ -277,7 +295,14 @@ class DiscordAudioSink(AudioSinkBase):
         now_s = time.monotonic()
         with self._lock:
             usd = self._user_sink_diag.get(user_id) if user_id is not None else None
-            return self._build_snapshot_locked(now_s, usd)
+            ugen = 0
+            if user_id is not None:
+                ugen = (
+                    self._segmenter.get_user_generation(user_id)
+                    if self._segmenter is not None
+                    else self._raw_generations.get(user_id, 0)
+                )
+            return self._build_snapshot_locked(now_s, usd, user_generation=ugen)
 
     def write(
         self,
@@ -451,6 +476,7 @@ class DiscordAudioSink(AudioSinkBase):
         self,
         *,
         snapshots_out: dict[int, SinkMetricsSnapshot] | None = None,
+        user_seg_stats_out: dict[int, dict[str, int]] | None = None,
     ) -> None:
         with self._lock:
             if self._cleaned_up:
@@ -459,8 +485,22 @@ class DiscordAudioSink(AudioSinkBase):
             self._allowed_users.clear()
             popped_diag = dict(self._user_sink_diag)
             self._user_sink_diag.clear()
+            prev_gens: dict[int, int] = {}
+            if snapshots_out is not None and self._diagnostics_enabled and popped_diag:
+                for uid in popped_diag:
+                    prev_gens[uid] = (
+                        self._segmenter.get_user_generation(uid)
+                        if self._segmenter is not None
+                        else self._raw_generations.get(uid, 0)
+                    )
             if self._segmenter is not None:
-                self._segmenter.clear_all()
+                self._segmenter.clear_all(
+                    user_stats_out=(
+                        user_seg_stats_out
+                        if (user_seg_stats_out is not None and self._diagnostics_enabled)
+                        else None
+                    )
+                )
             for uid in list(self._buffers.keys()):
                 buf = self._buffers.pop(uid, None)
                 zero_bytearray(buf)
@@ -469,7 +509,9 @@ class DiscordAudioSink(AudioSinkBase):
             if snapshots_out is not None and self._diagnostics_enabled and popped_diag:
                 now_s = time.monotonic()
                 for uid, usd in popped_diag.items():
-                    snapshots_out[uid] = self._build_snapshot_locked(now_s, usd)
+                    snapshots_out[uid] = self._build_snapshot_locked(
+                        now_s, usd, user_generation=prev_gens.get(uid, 0)
+                    )
 
     async def get_audio(self, user_id: int) -> bytes | None:
         """Retorna y limpia (0x00) el buffer acumulado de un usuario (modo raw)."""
@@ -526,6 +568,7 @@ class VoiceReceiver:
         self._endpointing_config: EndpointingConfig = (
             endpointing_config or VOICE_COMMANDS_ENDPOINTING_CONFIG
         )
+        self._sink_instance_id: int = next(_SINK_INSTANCE_SEQ)
         self._diagnostics_enabled: bool = (
             is_voice_telemetry_enabled()
             if diagnostics_enabled is None
@@ -594,7 +637,7 @@ class VoiceReceiver:
         *,
         t_end: TransportMetricsSnapshot | None,
         s_end: SinkMetricsSnapshot | None,
-        seg_stats: dict[str, Any] | None = None,
+        user_seg_stats: dict[str, int] | None = None,
     ) -> None:
         if not self._diagnostics_enabled or sess is None:
             return
@@ -609,7 +652,7 @@ class VoiceReceiver:
                 transport_end=t_end,
                 sink_start=sess.sink_start,
                 sink_end=s_end,
-                segmenter_stats=seg_stats,
+                user_segmenter_totals=user_seg_stats,
             )
         except Exception:
             pass
@@ -689,12 +732,14 @@ class VoiceReceiver:
         token_before = self._session_token
         t_end_reauth: TransportMetricsSnapshot | None = None
         s_out_reauth: list[SinkMetricsSnapshot] = []
+        seg_out_reauth: list[dict[str, int]] = []
         if prev_sess is not None and self._diagnostics_enabled:
             t_end_reauth = self._snapshot_transport_safe(user_id)
         if sink_before is not None:
             sink_before.revoke_user(
                 user_id,
                 snapshot_out=s_out_reauth if (prev_sess is not None and self._diagnostics_enabled) else None,
+                user_seg_stats_out=seg_out_reauth if (prev_sess is not None and self._diagnostics_enabled) else None,
             )
         if prev_sess is not None and self._diagnostics_enabled:
             self._dispatch_session_summary(
@@ -702,6 +747,7 @@ class VoiceReceiver:
                 "reauthorized",
                 t_end=t_end_reauth,
                 s_end=s_out_reauth[0] if s_out_reauth else None,
+                user_seg_stats=seg_out_reauth[0] if seg_out_reauth else None,
             )
 
         if has_vc:
@@ -745,6 +791,7 @@ class VoiceReceiver:
         want_snap = self._diagnostics_enabled and sess is not None
         t_out: list[TransportMetricsSnapshot] = []
         s_out: list[SinkMetricsSnapshot] = []
+        seg_out: list[dict[str, int]] = []
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
         if guild_id is not None and self.voice_client is not None:
             self._vsm.revoke_voice_user_sync(
@@ -757,6 +804,7 @@ class VoiceReceiver:
             self._sink.revoke_user(
                 user_id,
                 snapshot_out=s_out if want_snap else None,
+                user_seg_stats_out=seg_out if want_snap else None,
             )
         if want_snap:
             self._dispatch_session_summary(
@@ -764,6 +812,7 @@ class VoiceReceiver:
                 "revoked",
                 t_end=t_out[0] if t_out else None,
                 s_end=s_out[0] if s_out else None,
+                user_seg_stats=seg_out[0] if seg_out else None,
             )
 
     async def setup_receiver(
@@ -871,12 +920,16 @@ class VoiceReceiver:
         sessions = self._pop_all_telemetry_sessions()
         want_snap = self._diagnostics_enabled and bool(sessions)
         s_map: dict[int, SinkMetricsSnapshot] = {}
+        seg_map: dict[int, dict[str, int]] = {}
         self._state = "CANCELLED"
         self._session_token = None
         self._user_transport_epochs.clear()
         self._user_text_channels.clear()
         if self._sink:
-            self._sink.cleanup(snapshots_out=s_map if want_snap else None)
+            self._sink.cleanup(
+                snapshots_out=s_map if want_snap else None,
+                user_seg_stats_out=seg_map if want_snap else None,
+            )
             self._sink = None
         if callable(self._on_revoked):
             self._on_revoked()
@@ -887,6 +940,7 @@ class VoiceReceiver:
                     "sink_revoked",
                     t_end=None,
                     s_end=s_map.get(uid),
+                    user_seg_stats=seg_map.get(uid),
                 )
 
     async def cleanup(self):
@@ -895,6 +949,7 @@ class VoiceReceiver:
         want_snap = self._diagnostics_enabled and bool(sessions)
         t_map: dict[int, TransportMetricsSnapshot] = {}
         s_map: dict[int, SinkMetricsSnapshot] = {}
+        seg_map: dict[int, dict[str, int]] = {}
         self._state = "CANCELLED"
         self._allowed_users.clear()
         self._user_transport_epochs.clear()
@@ -909,11 +964,15 @@ class VoiceReceiver:
                 self.voice_client,
                 transport_snapshots_out=t_map if want_snap else None,
                 sink_snapshots_out=s_map if want_snap else None,
+                user_seg_stats_out=seg_map if want_snap else None,
             )
         elif self._sink:
             if self.voice_client and getattr(self.voice_client, "is_listening", lambda: False)():
                 self.voice_client.stop_listening()
-            self._sink.cleanup(snapshots_out=s_map if want_snap else None)
+            self._sink.cleanup(
+                snapshots_out=s_map if want_snap else None,
+                user_seg_stats_out=seg_map if want_snap else None,
+            )
         self._sink = None
         if want_snap:
             for uid, sess in sessions.items():
@@ -922,6 +981,7 @@ class VoiceReceiver:
                     "cleanup",
                     t_end=t_map.get(uid),
                     s_end=s_map.get(uid),
+                    user_seg_stats=seg_map.get(uid),
                 )
 
     async def start_recording(self, user_id: int) -> bool:
@@ -1013,6 +1073,20 @@ class VoiceReceiver:
                     _wipe_stale_sink_if_not_reauthorized()
                 return None
 
+            # P2.12: capturar instantáneas de transporte/PCM ANTES del await de DSP,
+            # lo más cerca posible del cierre/extracción de la emisión.
+            t_curr_pre: TransportMetricsSnapshot | None = None
+            s_curr_pre: SinkMetricsSnapshot | None = None
+            extraction_lag_ms: float | None = None
+            if self._diagnostics_enabled:
+                extracted_mono_s = time.monotonic()
+                t_curr_pre = self._snapshot_transport_safe(user_id)
+                s_curr_pre = self._snapshot_sink_safe(user_id)
+                if utt.diagnostics is not None and utt.diagnostics.utterance_close_mono_s > 0.0:
+                    extraction_lag_ms = max(
+                        0.0, (extracted_mono_s - utt.diagnostics.utterance_close_mono_s) * 1000.0
+                    )
+
             # Transferir propiedad exclusiva del bytearray al hilo DSP (P1.18):
             # utt.wipe() en finally jamás sobrescribirá un buffer aún leído en to_thread.
             pcm_owned = utt.pcm_data
@@ -1055,18 +1129,20 @@ class VoiceReceiver:
                         self._start_user_telemetry_session(user_id)
                         sess = self._user_telemetry_sessions.get(user_id)
                     if sess is not None:
-                        t_curr = self._snapshot_transport_safe(user_id)
-                        s_curr = self._snapshot_sink_safe(user_id)
-                        t_delta = compute_transport_delta(sess.transport_prev, t_curr)
+                        t_delta = compute_transport_delta(sess.transport_prev, t_curr_pre)
+                        t_valid = bool(t_delta.get("baseline_valid"))
                         s_delta = compute_sink_delta(
                             sess.sink_prev,
-                            s_curr,
+                            s_curr_pre,
                             gate_user_fwd_pkts=(
-                                t_delta.get("gate_user_fwd_pkts") if t_delta else None
+                                t_delta.get("gate_user_fwd_pkts") if t_valid else None
                             ),
+                            transport_baseline_valid=t_valid,
                         )
-                        sess.transport_prev = t_curr
-                        sess.sink_prev = s_curr
+                        # P1.27: siempre avanzar la referencia (incluso si es None) para no
+                        # arrastrar acumulados históricos entre ventanas tras un fallo intermedio.
+                        sess.transport_prev = t_curr_pre
+                        sess.sink_prev = s_curr_pre
                         sess.utterance_idx += 1
                         sample_count = int(audio_16k.size)
                         self._last_utterance_telemetry[user_id] = UtteranceTelemetryContext(
@@ -1080,6 +1156,15 @@ class VoiceReceiver:
                             preprocess_ms=preprocess_ms,
                             stt_input_samples=sample_count,
                             stt_input_duration_ms=(sample_count / float(self.whisper_sample_rate)) * 1000.0,
+                            measurement_window={
+                                "snapshot_point": "pre_dsp_post_extract",
+                                "extraction_lag_ms": (
+                                    round(extraction_lag_ms, 3)
+                                    if extraction_lag_ms is not None
+                                    else None
+                                ),
+                                "exact_rtp_pcm_alignment": False,
+                            },
                         )
                 except Exception:
                     self._last_utterance_telemetry.pop(user_id, None)
