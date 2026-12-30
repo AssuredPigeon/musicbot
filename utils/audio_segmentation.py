@@ -959,8 +959,6 @@ class AudioSegmenter:
             self._generations[user_id] = new_gen
             st = self._users.pop(user_id, None)
             if st is not None:
-                if stats_out is not None and self._diagnostics_enabled:
-                    stats_out.append(self._build_user_stats_locked(st))
                 _zero_and_clear_items(st.pre_roll)
                 _zero_and_clear_items(st.onset_buf)
                 _zero_and_clear_items(st.active_packets)
@@ -973,6 +971,11 @@ class AudioSegmenter:
                 st.in_speech = False
                 st.last_voice_ts = 0.0
                 st.silence_frames_count = 0
+                if stats_out is not None and self._diagnostics_enabled:
+                    try:
+                        stats_out.append(self._build_user_stats_locked(st))
+                    except Exception:
+                        pass
             return new_gen
 
     def clear_all(
@@ -985,8 +988,6 @@ class AudioSegmenter:
             for uid in list(self._users.keys()):
                 self._generations[uid] = self._generations.get(uid, 0) + 1
                 st = self._users.pop(uid)
-                if user_stats_out is not None and self._diagnostics_enabled:
-                    user_stats_out[uid] = self._build_user_stats_locked(st)
                 _zero_and_clear_items(st.pre_roll)
                 _zero_and_clear_items(st.onset_buf)
                 _zero_and_clear_items(st.active_packets)
@@ -994,6 +995,11 @@ class AudioSegmenter:
                 while st.pending_utterances:
                     utt = st.pending_utterances.popleft()
                     utt.wipe()
+                if user_stats_out is not None and self._diagnostics_enabled:
+                    try:
+                        user_stats_out[uid] = self._build_user_stats_locked(st)
+                    except Exception:
+                        pass
 
     def get_stats(self) -> dict[str, Any]:
         """Devuelve métricas agregadas sin ningún contenido de audio ni texto."""

@@ -27,19 +27,19 @@ _TELEMETRY_QUEUE_MAXSIZE = 256
 
 
 class _TelemetryDispatcher:
-    """Despachador daemon acotado y lazy para emitir telemetría sin bloquear revocaciones."""
+    """Despachador daemon acotado y lazy para emitir telemetría sin bloquear revocaciones ni el loop."""
 
     def __init__(self, maxsize: int = _TELEMETRY_QUEUE_MAXSIZE) -> None:
         self._maxsize = max(1, int(maxsize))
         self._lock = threading.Lock()
-        self._queue: queue.Queue[Callable[[], Any]] | None = None
+        self._queue: queue.Queue[tuple[str, str] | Callable[[], Any]] | None = None
         self._thread: threading.Thread | None = None
         self._enqueued: int = 0
         self._emitted: int = 0
         self._dropped_full: int = 0
         self._errors: int = 0
 
-    def _ensure_started_locked(self) -> queue.Queue[Callable[[], Any]]:
+    def _ensure_started_locked(self) -> queue.Queue[tuple[str, str] | Callable[[], Any]]:
         if self._queue is None:
             self._queue = queue.Queue(maxsize=self._maxsize)
         if self._thread is None or not self._thread.is_alive():
@@ -53,11 +53,15 @@ class _TelemetryDispatcher:
             t.start()
         return self._queue
 
-    def _run(self, q: queue.Queue[Callable[[], Any]]) -> None:
+    def _run(self, q: queue.Queue[tuple[str, str] | Callable[[], Any]]) -> None:
         while True:
-            task = q.get()
+            item = q.get()
             try:
-                task()
+                if isinstance(item, tuple):
+                    event_name, payload_json = item
+                    telemetry_logger.info("event=%s %s", event_name, payload_json)
+                else:
+                    item()
                 with self._lock:
                     self._emitted += 1
             except Exception as exc:
@@ -83,6 +87,22 @@ class _TelemetryDispatcher:
             except queue.Full:
                 self._dropped_full += 1
                 return False
+
+    def enqueue_event(self, event_name: str, payload_json: str) -> bool:
+        with self._lock:
+            q = self._ensure_started_locked()
+            try:
+                q.put_nowait((str(event_name), str(payload_json)))
+                self._enqueued += 1
+                return True
+            except queue.Full:
+                self._dropped_full += 1
+                return False
+
+    def record_caller_error(self) -> None:
+        """Incrementa contador de errores en O(1) sin adquirir ningún lock de logging.Handler."""
+        with self._lock:
+            self._errors += 1
 
     def flush(self, timeout: float = 1.0) -> bool:
         with self._lock:
@@ -125,6 +145,21 @@ def get_telemetry_dispatcher_stats() -> dict[str, int]:
     return _DISPATCHER.stats()
 
 
+def record_telemetry_caller_error() -> None:
+    """Registra un error de construcción/encolado sin tocar ningún lock de logging.Handler."""
+    _DISPATCHER.record_caller_error()
+
+
+def enqueue_telemetry_event(event_name: str, record: dict[str, Any]) -> bool:
+    """Serializa un diccionario plano y lo encola en el despachador daemon (no bloqueante)."""
+    try:
+        payload_json = json.dumps(record, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+        return _DISPATCHER.enqueue_event(event_name, payload_json)
+    except Exception:
+        _DISPATCHER.record_caller_error()
+        return False
+
+
 def is_voice_telemetry_enabled() -> bool:
     """Lee VOICE_TELEMETRY_ENABLED de config de forma fail-safe (default False)."""
     try:
@@ -132,6 +167,7 @@ def is_voice_telemetry_enabled() -> bool:
 
         return bool(getattr(config, "VOICE_TELEMETRY_ENABLED", False))
     except Exception:
+        _DISPATCHER.record_caller_error()
         return False
 
 
@@ -550,7 +586,7 @@ def emit_utterance_telemetry(
     stt_total_ms: float | None = None,
     intent: str = "none",
 ) -> dict[str, Any] | None:
-    """Emite una línea JSON estructurada por emisión (fail-safe; jamás altera el flujo funcional)."""
+    """Encola una línea JSON estructurada por emisión (fail-safe; jamás bloquea el event loop)."""
     try:
         record = build_utterance_telemetry_record(
             ctx,
@@ -561,19 +597,10 @@ def emit_utterance_telemetry(
             stt_total_ms=stt_total_ms,
             intent=intent,
         )
-        telemetry_logger.info(
-            "event=voice_utterance_telemetry %s",
-            json.dumps(record, ensure_ascii=True, separators=(",", ":"), sort_keys=True),
-        )
+        enqueue_telemetry_event("voice_utterance_telemetry", record)
         return record
-    except Exception as exc:
-        try:
-            telemetry_logger.debug(
-                "Fallo emitiendo telemetría de emisión (%s).",
-                type(exc).__name__,
-            )
-        except Exception:
-            pass
+    except Exception:
+        _DISPATCHER.record_caller_error()
         return None
 
 
@@ -702,4 +729,5 @@ def schedule_session_telemetry(
             )
         )
     except Exception:
+        _DISPATCHER.record_caller_error()
         return False

@@ -1244,13 +1244,16 @@ class ConsentTransportGate:
             if snapshots_out is not None and self._diagnostics_enabled and popped_diag:
                 now_s = time.monotonic()
                 for uid, ud in popped_diag.items():
-                    snapshots_out[uid] = self._build_snapshot_locked(
-                        now_s,
-                        uid,
-                        ud,
-                        override_cgen=ud.consent_gen,
-                        override_session_token=prev_session_token,
-                    )
+                    try:
+                        snapshots_out[uid] = self._build_snapshot_locked(
+                            now_s,
+                            uid,
+                            ud,
+                            override_cgen=ud.consent_gen,
+                            override_session_token=prev_session_token,
+                        )
+                    except Exception:
+                        pass
         self._reader.fail_all_pending(BarrierState.REVOKED, error_type="session_deactivated")
         for ssrc, exp_uid, dseq in pending_resets:
             self._flush_dirty_reset(ssrc, exp_uid, dseq)
@@ -1582,14 +1585,17 @@ class ConsentTransportGate:
             pending_resets.append((ssrc, None, dseq))
         self._enforce_user_cap_locked(exclude_uid=user_id)
         if snapshot_out is not None and self._diagnostics_enabled:
-            snapshot_out.append(
-                self._build_snapshot_locked(
-                    time.monotonic(),
-                    user_id,
-                    popped_ud,
-                    override_cgen=popped_ud.consent_gen if popped_ud is not None else None,
+            try:
+                snapshot_out.append(
+                    self._build_snapshot_locked(
+                        time.monotonic(),
+                        user_id,
+                        popped_ud,
+                        override_cgen=popped_ud.consent_gen if popped_ud is not None else None,
+                    )
                 )
-            )
+            except Exception:
+                pass
         return pending_resets
 
     def make_authorize_apply_fn(

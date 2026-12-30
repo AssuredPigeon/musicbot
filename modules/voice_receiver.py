@@ -131,6 +131,10 @@ class DiscordAudioSink(AudioSinkBase):
             else bool(diagnostics_enabled)
         )
         self._user_sink_diag: dict[int, _UserSinkDiag] = {}
+        if self._diagnostics_enabled and self._allowed_users:
+            init_now_s = time.monotonic()
+            for uid in self._allowed_users:
+                self._user_sink_diag[uid] = _UserSinkDiag(init_now_s)
         self._dropped_no_user: int = 0
         self._dropped_cleaned_up: int = 0
         self._dropped_empty_pcm: int = 0
@@ -208,9 +212,12 @@ class DiscordAudioSink(AudioSinkBase):
             zero_bytearray(buf)
             self._signal_user_locked(user_id)
             if snapshot_out is not None and self._diagnostics_enabled:
-                snapshot_out.append(
-                    self._build_snapshot_locked(time.monotonic(), popped_usd, user_generation=prev_gen)
-                )
+                try:
+                    snapshot_out.append(
+                        self._build_snapshot_locked(time.monotonic(), popped_usd, user_generation=prev_gen)
+                    )
+                except Exception:
+                    pass
 
     def set_allowed_users(self, user_ids: set[int]) -> None:
         new_allowed = set(user_ids)
@@ -487,12 +494,15 @@ class DiscordAudioSink(AudioSinkBase):
             self._user_sink_diag.clear()
             prev_gens: dict[int, int] = {}
             if snapshots_out is not None and self._diagnostics_enabled and popped_diag:
-                for uid in popped_diag:
-                    prev_gens[uid] = (
-                        self._segmenter.get_user_generation(uid)
-                        if self._segmenter is not None
-                        else self._raw_generations.get(uid, 0)
-                    )
+                try:
+                    for uid in popped_diag:
+                        prev_gens[uid] = (
+                            self._segmenter.get_user_generation(uid)
+                            if self._segmenter is not None
+                            else self._raw_generations.get(uid, 0)
+                        )
+                except Exception:
+                    pass
             if self._segmenter is not None:
                 self._segmenter.clear_all(
                     user_stats_out=(
@@ -509,9 +519,12 @@ class DiscordAudioSink(AudioSinkBase):
             if snapshots_out is not None and self._diagnostics_enabled and popped_diag:
                 now_s = time.monotonic()
                 for uid, usd in popped_diag.items():
-                    snapshots_out[uid] = self._build_snapshot_locked(
-                        now_s, usd, user_generation=prev_gens.get(uid, 0)
-                    )
+                    try:
+                        snapshots_out[uid] = self._build_snapshot_locked(
+                            now_s, usd, user_generation=prev_gens.get(uid, 0)
+                        )
+                    except Exception:
+                        pass
 
     async def get_audio(self, user_id: int) -> bytes | None:
         """Retorna y limpia (0x00) el buffer acumulado de un usuario (modo raw)."""

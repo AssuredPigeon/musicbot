@@ -14,12 +14,11 @@
 
 from __future__ import annotations
 
-import json
 import math
 from typing import Any
 
 from modules.intent_processor import normalize_spanish_text
-from utils.voice_telemetry import telemetry_logger
+from utils.voice_telemetry import enqueue_telemetry_event, record_telemetry_caller_error
 
 _HELP_STEMS: tuple[str, ...] = (
     "ayud",
@@ -203,7 +202,7 @@ def emit_help_diagnostic(
     participant_slot: int | None = None,
     utterance_idx: int | None = None,
 ) -> dict[str, Any] | None:
-    """Emite una línea JSON estructural transitoria para diagnóstico de 'ayuda' (fail-safe)."""
+    """Encola una línea JSON estructural transitoria para diagnóstico de 'ayuda' (fail-safe, no bloqueante)."""
     try:
         summary = build_help_diagnostic_summary(
             text=text,
@@ -218,14 +217,8 @@ def emit_help_diagnostic(
             participant_slot=participant_slot,
             utterance_idx=utterance_idx,
         )
-        telemetry_logger.info(
-            "event=voice_help_diagnostic %s",
-            json.dumps(summary, ensure_ascii=True, separators=(",", ":"), sort_keys=True),
-        )
+        enqueue_telemetry_event("voice_help_diagnostic", summary)
         return summary
-    except Exception as exc:
-        telemetry_logger.debug(
-            "Fallo emitiendo diagnóstico estructural de ayuda (%s).",
-            type(exc).__name__,
-        )
+    except Exception:
+        record_telemetry_caller_error()
         return None
