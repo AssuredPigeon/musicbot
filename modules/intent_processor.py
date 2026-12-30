@@ -334,30 +334,25 @@ class IntentProcessor:
         candidate = without_suffix if without_suffix else text
         return _OUTER_SENTENCE_PUNCT_RE.sub("", candidate).strip()
 
-    async def process_text(self, text: str) -> dict:
-        """
-        Procesa el texto para detectar intenciones y entidades.
-
-        Returns:
-            dict: {"intent": str, "entities": list[dict]}
-        """
+    def _evaluate_text_with_stage(self, text: str) -> tuple[dict, str]:
+        """Evalúa intención/entidades devolviendo también la etapa exacta del parser."""
         try:
             if not isinstance(text, str):
-                return {"intent": "unknown", "entities": []}
+                return {"intent": "unknown", "entities": []}, "empty_input"
 
             display_text = _clean_display_text(text)
             if not display_text:
-                return {"intent": "unknown", "entities": []}
+                return {"intent": "unknown", "entities": []}, "empty_input"
 
             display_cmd = self._strip_courtesy_prefix(display_text)
             display_cmd = self._strip_courtesy_suffix(display_cmd)
             norm_cmd = normalize_spanish_text(display_cmd)
             if not norm_cmd:
-                return {"intent": "unknown", "entities": []}
+                return {"intent": "unknown", "entities": []}, "empty_after_normalize"
 
             if self._negation_guard.search(norm_cmd):
                 logger.debug("Frase negada ignorada por guarda (len=%d)", len(norm_cmd))
-                return {"intent": "unknown", "entities": []}
+                return {"intent": "unknown", "entities": []}, "negation_guard"
 
             # 0. Títulos explícitamente delimitados con "..." o «...» tras guarda de negación (P1.15).
             quoted_match = self._quoted_play_song_pattern.match(display_cmd)
@@ -365,15 +360,15 @@ class IntentProcessor:
                 quoted_raw = quoted_match.group(1) if quoted_match.group(1) is not None else quoted_match.group(2)
                 song_raw = quoted_raw.strip()
                 if not song_raw or not normalize_spanish_text(song_raw):
-                    return {"intent": "unknown", "entities": []}
+                    return {"intent": "unknown", "entities": []}, "quoted_play_song_empty"
                 return {
                     "intent": "play_song",
                     "entities": [{"type": "song", "value": song_raw}],
-                }
+                }, "matched_quoted_play_song"
 
             if self._trailing_cancel_guard.search(norm_cmd):
                 logger.debug("Frase cancelada ignorada por guarda (len=%d)", len(norm_cmd))
-                return {"intent": "unknown", "entities": []}
+                return {"intent": "unknown", "entities": []}, "trailing_cancel_guard"
 
             # 1. Volumen: cualquier coincidencia estructural falla cerrado si el nivel es inválido (P1.13).
             vol_input = _SPACES_RE.sub(" ", _strip_accents_preserve_enye(display_cmd)).strip()
@@ -381,21 +376,21 @@ class IntentProcessor:
             if vol_match:
                 raw_level = vol_match.group(1)
                 if raw_level is None:
-                    return {"intent": "volume", "entities": []}
+                    return {"intent": "volume", "entities": []}, "volume_missing_level"
                 parsed_level = parse_spanish_number(raw_level)
                 if parsed_level is None:
-                    return {"intent": "unknown", "entities": []}
+                    return {"intent": "unknown", "entities": []}, "volume_invalid_level"
                 return {
                     "intent": "volume",
                     "entities": [{"type": "volume_level", "value": parsed_level}],
-                }
+                }, "matched_volume"
 
             # 2. Resto de comandos de control (pause, resume, skip, stop, queue, help)
             for intent_name, patterns in self._control_intents:
                 for pattern in patterns:
                     if pattern.match(norm_cmd):
                         logger.debug("Intención detectada: %s", intent_name)
-                        return {"intent": intent_name, "entities": []}
+                        return {"intent": intent_name, "entities": []}, f"matched_{intent_name}"
 
             # 3. Reproducción musical preservando título/artista y negaciones embebidas (P1.15)
             for pattern in self._play_song_patterns:
@@ -405,14 +400,28 @@ class IntentProcessor:
                 song_raw = _EDGE_PUNCT_RE.sub("", match.group(1)).strip()
                 song_norm = normalize_spanish_text(song_raw)
                 if song_norm in _EMPTY_OR_NEGATIVE_TARGETS:
-                    return {"intent": "unknown", "entities": []}
+                    return {"intent": "unknown", "entities": []}, "play_song_empty_target"
                 return {
                     "intent": "play_song",
                     "entities": [{"type": "song", "value": song_raw}],
-                }
+                }, "matched_play_song"
 
-            return {"intent": "unknown", "entities": []}
+            return {"intent": "unknown", "entities": []}, "no_pattern_match"
 
         except Exception as e:
             logger.error("Error procesando texto para detección de intenciones (%s).", type(e).__name__)
-            return {"intent": "error", "entities": []}
+            return {"intent": "error", "entities": []}, "error"
+
+    def classify_with_diagnostics(self, text: str) -> tuple[dict, str]:
+        """Clasificación síncrona con etapa controlada del parser (sin texto literal)."""
+        return self._evaluate_text_with_stage(text)
+
+    async def process_text(self, text: str) -> dict:
+        """
+        Procesa el texto para detectar intenciones y entidades.
+
+        Returns:
+            dict: {"intent": str, "entities": list[dict]}
+        """
+        result, _stage = self._evaluate_text_with_stage(text)
+        return result

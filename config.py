@@ -70,6 +70,8 @@ STT_DOWNLOAD_ROOT = os.getenv('STT_DOWNLOAD_ROOT', '').strip() or None
 
 # ─── Telemetría diagnóstica de voz (opcional, desactivada por defecto) ───────
 VOICE_TELEMETRY_ENABLED = os.getenv('VOICE_TELEMETRY_ENABLED', 'false').strip().lower() == 'true'
+# Diagnóstico estructural independiente para el reconocimiento de 'ayuda' (lab opt-in, sin texto ni PII)
+VOICE_HELP_DIAGNOSTICS_ENABLED = os.getenv('VOICE_HELP_DIAGNOSTICS_ENABLED', 'false').strip().lower() == 'true'
 
 # Configuración de base de datos
 DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///musicbot.db') #direccion de la base de datos

@@ -25,6 +25,7 @@ from utils.audio_utils import save_audio_to_file, zero_numpy_array
 from utils.stt_queue import STTStatus, stt_queue_manager
 from utils.transcript_guard import evaluate_transcript
 from utils.voice_telemetry import UtteranceTelemetryContext, emit_utterance_telemetry
+from utils.help_diagnostics import emit_help_diagnostic, is_help_diagnostics_enabled
 from modules.intent_processor import IntentProcessor
 
 logger = logging.getLogger('musicbot.voice')
@@ -291,6 +292,9 @@ async def process_audio_array(
     stt_load_ms: float | None = None
     stt_inf_ms: float | None = None
     stt_total_ms: float | None = None
+    stt_avg_logprob: float | None = None
+    stt_no_speech_prob: float | None = None
+    stt_compression_ratio: float | None = None
     try:
         if is_cancelled_cb is not None and is_cancelled_cb():
             return None
@@ -326,6 +330,9 @@ async def process_audio_array(
             stt_load_ms = max(0.0, float(result.model_load_s) * 1000.0)
             stt_inf_ms = max(0.0, float(result.inference_s) * 1000.0)
             stt_total_ms = max(0.0, float(result.total_s) * 1000.0)
+            stt_avg_logprob = result.avg_logprob
+            stt_no_speech_prob = result.no_speech_prob
+            stt_compression_ratio = result.compression_ratio
             if result.status == STTStatus.OK:
                 transcription = result.text
             else:
@@ -366,10 +373,28 @@ async def process_audio_array(
                     stt_total_ms=stt_total_ms,
                     intent="none",
                 )
+            if is_help_diagnostics_enabled():
+                emit_help_diagnostic(
+                    text=None,
+                    intent="none",
+                    parser_stage=(
+                        f"stt_{stt_status_label}"
+                        if stt_status_label not in ("ok", "api")
+                        else "invalid_transcription"
+                    ),
+                    prompt_text=_VOICE_COMMANDS_PROMPT,
+                    avg_logprob=stt_avg_logprob,
+                    no_speech_prob=stt_no_speech_prob,
+                    compression_ratio=stt_compression_ratio,
+                    stt_status=stt_status_label,
+                    session_token=telemetry_ctx.session_token if telemetry_ctx else None,
+                    participant_slot=telemetry_ctx.participant_slot if telemetry_ctx else None,
+                    utterance_idx=telemetry_ctx.utterance_idx if telemetry_ctx else None,
+                )
             return None
 
         logger.info("[Usuario %s] Transcripción recibida (len=%d).", user_id, len(transcription or ""))
-        intent_result = await intent_processor.process_text(transcription)
+        intent_result, parser_stage = intent_processor.classify_with_diagnostics(transcription)
         logger.info(
             "[Usuario %s] Intent: %s | Entidades: %d",
             user_id,
@@ -385,6 +410,20 @@ async def process_audio_array(
                 stt_inference_ms=stt_inf_ms,
                 stt_total_ms=stt_total_ms,
                 intent=intent_result["intent"],
+            )
+        if is_help_diagnostics_enabled():
+            emit_help_diagnostic(
+                text=transcription,
+                intent=intent_result["intent"],
+                parser_stage=parser_stage,
+                prompt_text=_VOICE_COMMANDS_PROMPT,
+                avg_logprob=stt_avg_logprob,
+                no_speech_prob=stt_no_speech_prob,
+                compression_ratio=stt_compression_ratio,
+                stt_status=stt_status_label,
+                session_token=telemetry_ctx.session_token if telemetry_ctx else None,
+                participant_slot=telemetry_ctx.participant_slot if telemetry_ctx else None,
+                utterance_idx=telemetry_ctx.utterance_idx if telemetry_ctx else None,
             )
         return {
             "transcription": transcription,
