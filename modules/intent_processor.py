@@ -255,21 +255,47 @@ class IntentProcessor:
             (
                 "queue",
                 [
+                    # Clásicas + formas enclíticas naturales (muéstrame, enséñame, dame) + lista de reproducción
                     re.compile(
-                        r"^(?:(?:muestra|mostrar|ver|lista|listar|enseña|enseñar|ensena|ensenar|dime)\s+(?:la\s+)?)?"
-                        r"(?:cola|queue|lista)(?:\s+de\s+reproduccion)?$"
+                        r"^(?:(?:muestra|mostrar|muestrame|ver|lista|listar|enseña|enseñar|enseñame|"
+                        r"ensena|ensenar|ensename|dime|dame)\s+(?:la\s+)?)?"
+                        r"(?:cola|queue|lista(?:\s+de\s+reproduccion)?)$"
                     ),
                     # Exigir referencia explícita a cola/lista para evitar falsos queue en "¿Qué hay?" (P2.2)
                     re.compile(
                         r"^(?:que|cuales)(?:\s+(?:canciones|temas|pistas))?\s+(?:hay|estan)\s+en\s+(?:la\s+)?(?:cola|lista)$"
+                    ),
+                    # Consultas naturales ancladas a sustantivo musical explícito (canciones/temas/pistas).
+                    # Expresiones ambiguas sin ancla ("qué tenemos para escuchar", "qué sigue") quedan excluidas.
+                    re.compile(
+                        r"^(?:que|cuales)\s+(?:canciones|temas|pistas)\s+"
+                        r"(?:hay|estan|siguen|vienen|tenemos|quedan)"
+                        r"(?:\s+(?:pendientes?|en\s+(?:la\s+)?(?:cola|lista)|para\s+escuchar|despues|luego|a\s+continuacion))?$"
+                    ),
+                    # Consulta explícita de solo lectura sobre la siguiente canción (-> queue, NUNCA skip).
+                    re.compile(
+                        r"^(?:cual\s+es\s+la\s+siguiente\s+(?:cancion|pista)|"
+                        r"que\s+(?:cancion|pista)\s+(?:sigue|viene)(?:\s+despues)?)$"
                     ),
                 ],
             ),
             (
                 "help",
                 [
-                    re.compile(r"^(?:ayuda|ayudar|help|comandos|instrucciones)(?:\s+del\s+bot)?$"),
-                    re.compile(r"^como\s+(?:funciona|usar|utilizar)(?:\s+el\s+bot)?$"),
+                    # Singular y plural (comando/comandos), ayuda, ayúdame, instrucciones
+                    re.compile(r"^(?:ayuda|ayudame|ayudar|help|comandos?|instrucciones)(?:\s+del\s+bot)?$"),
+                    # Solicitud explícita de ayuda, comandos o instrucciones
+                    re.compile(
+                        r"^(?:necesito|quiero|dame|muestrame|muestra|dime|ver|"
+                        r"enseñame|enseña|ensename|ensena)\s+(?:la\s+|los\s+|las\s+)?"
+                        r"(?:ayuda|comandos?|instrucciones)(?:\s+del\s+bot)?$"
+                    ),
+                    # Preguntas naturales de capacidades / comandos del bot
+                    re.compile(r"^que\s+comandos?\s+(?:tienes|hay|puedo\s+usar|existen)$"),
+                    re.compile(r"^que\s+puedo\s+(?:decir|pedir)(?:\s+(?:aqui|por\s+voz))?$"),
+                    re.compile(r"^que\s+puedo\s+hacer\s+(?:aqui|por\s+voz|con\s+el\s+bot)$"),
+                    re.compile(r"^que\s+puedes\s+hacer(?:\s+(?:tu|el\s+bot))?$"),
+                    re.compile(r"^como\s+(?:funciona|usar|utilizar|te\s+uso)(?:\s+(?:el\s+bot|esto))?$"),
                 ],
             ),
         ]
@@ -311,7 +337,8 @@ class IntentProcessor:
             r"(?:(?:\s+\w+){0,3}\s+"
             r"(?:reproduc\w*|reproduz\w*|pong\w*|pon|play|escuch\w*|toc\w*|paus\w*|salt\w*|skip|"
             r"cambi\w*|termin\w*|deten\w*|par\w*|sub\w*|baj\w*|ajust\w*|reanud\w*|"
-            r"continu\w*|sig\w*|apag\w*|nada|ningun\w*)\b|\s*$)"
+            r"continu\w*|sig\w*|apag\w*|nada|ningun\w*|"
+            r"enseñ\w*|ensen\w*|muestr\w*|mostr\w*|quier\w*|necesit\w*|digas?|dime|ayud\w*)\b|\s*$)"
         )
 
         # Guarda conservadora contra cancelaciones explícitas al final (P1.14).
