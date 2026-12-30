@@ -32,8 +32,13 @@ from utils.stt_queue import STTQueueManager
 from utils.transcript_guard import SegmentMetadata
 from utils.voice_session_manager import VoiceSessionManager
 from utils.voice_telemetry import (
+    SinkMetricsSnapshot,
+    TransportMetricsSnapshot,
     compute_sink_delta,
     compute_transport_delta,
+    emit_session_telemetry,
+    emit_utterance_telemetry,
+    flush_voice_telemetry,
     telemetry_logger,
 )
 from utils.voice_transport_gate import (
@@ -370,6 +375,7 @@ class TestVoiceDiagnosticTelemetry(unittest.TestCase):
 
             vr.revoke_user(42)
             await vr.cleanup()
+            self.assertTrue(flush_voice_telemetry(timeout=2.0))
 
             utt_events = self._handler.parsed_events("voice_utterance_telemetry")
             sess_events = self._handler.parsed_events("voice_session_telemetry")
@@ -379,11 +385,18 @@ class TestVoiceDiagnosticTelemetry(unittest.TestCase):
             self.assertTrue(ev["is_first_utterance"])
             self.assertEqual(ev["intent"], "pause")
             self.assertEqual(ev["stt_status"], "ok")
+            self.assertTrue(ev["transport"]["baseline_valid"])
+            self.assertEqual(ev["transport"]["delta_status"], "ok")
+            self.assertTrue(ev["sink"]["baseline_valid"])
+            self.assertEqual(ev["sink"]["delta_status"], "ok")
+            self.assertEqual(ev["measurement_window"]["snapshot_point"], "pre_dsp_post_extract")
             self.assertIsNotNone(ev["stt_queue_wait_ms"])
             self.assertIsNotNone(ev["stt_inference_ms"])
             self.assertIsNotNone(ev["stt_model_load_ms"])
             self.assertIsNotNone(ev["transport"]["first_auth_pkt_rel_ms"])
             self.assertIsNotNone(ev["sink"]["first_pcm_rel_ms"])
+            self.assertIsNotNone(sess_events[0]["user_segmenter_totals"])
+            self.assertIsNone(sess_events[0]["global_segmenter_totals"])
 
         asyncio.run(_run())
 
@@ -536,9 +549,11 @@ class TestVoiceDiagnosticTelemetry(unittest.TestCase):
             self.assertNotIn(55, vr._sink._user_sink_diag)
             self.assertNotIn(55, vr._user_telemetry_sessions)
             self.assertIsNone(vr.pop_last_utterance_telemetry(55))
+            self.assertTrue(flush_voice_telemetry(timeout=2.0))
             sess_events = self._handler.parsed_events("voice_session_telemetry")
             self.assertEqual(len(sess_events), 1)
             self.assertEqual(sess_events[0]["close_reason"], "revoked")
+            self.assertTrue(sess_events[0]["transport"]["baseline_valid"])
             self.assertEqual(sess_events[0]["transport"]["gate_user_fwd_pkts"], 3)
             await vr.cleanup()
 
@@ -806,6 +821,7 @@ class TestVoiceDiagnosticTelemetry(unittest.TestCase):
             await vr.cleanup()
 
         asyncio.run(_run())
+        self.assertTrue(flush_voice_telemetry(timeout=2.0))
         help_events = self._handler.parsed_events("voice_help_diagnostic")
         self.assertEqual(len(help_events), 1)
         self.assertEqual(help_events[0]["stt_status"], "ok")
@@ -877,6 +893,334 @@ class TestVoiceDiagnosticTelemetry(unittest.TestCase):
             self.assertEqual(len(vr._last_utterance_telemetry), 0)
 
         asyncio.run(_run())
+        self.assertTrue(flush_voice_telemetry(timeout=2.0))
+
+    def test_t_diag_19_p1_26_revocation_priority_under_blocked_logger(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _blocking_info(*args, **kwargs) -> None:
+            entered.set()
+            release.wait(timeout=3.0)
+
+        async def _run() -> None:
+            _r, _rt, ssrc_map, gate, vsm, vc = self._make_gate_and_vsm(diagnostics_enabled=True)
+            gate.add_socket_listener(lambda _d: None)
+            vr = VoiceReceiver(voice_client=vc, guild_id=100, session_manager=vsm, diagnostics_enabled=True)
+            await vr.setup_receiver()
+            self.assertTrue(await vr.authorize_user_async(10))
+            self.assertTrue(await vr.authorize_user_async(20))
+            ssrc_map[1010] = 10
+            ssrc_map[2020] = 20
+            gate._on_socket_datagram(_make_rtp(1, 1010))
+            gate._on_socket_datagram(_make_rtp(1, 2020))
+
+            with patch.object(telemetry_logger, "info", side_effect=_blocking_info):
+                # Revocación individual de usuario 10 NO debe esperar al logger bloqueado
+                vr.revoke_user(10)
+                self.assertTrue(entered.wait(timeout=2.0))
+                # Mientras el logger está bloqueado, usuario 10 ya está neutralizado y 20 sigue activo
+                self.assertNotIn(10, vr._allowed_users)
+                self.assertFalse(gate.is_user_authorized_on_current_transport(10))
+                self.assertNotIn(10, vr._sink.get_allowed_users())
+                self.assertIn(20, vr._allowed_users)
+                self.assertTrue(gate.is_user_authorized_on_current_transport(20))
+                self.assertIn(20, vr._sink.get_allowed_users())
+                release.set()
+                self.assertTrue(flush_voice_telemetry(timeout=2.0))
+            await vr.cleanup()
+            self.assertTrue(flush_voice_telemetry(timeout=2.0))
+
+        asyncio.run(_run())
+
+    def test_t_diag_20_p1_26_reauth_handle_revoked_and_cleanup_under_blocked_and_failing_logger(self) -> None:
+        async def _run() -> None:
+            for mode in ("blocked", "raising"):
+                entered = threading.Event()
+                release = threading.Event()
+
+                def _side_effect(*args, **kwargs):
+                    entered.set()
+                    if mode == "blocked":
+                        release.wait(timeout=3.0)
+                    else:
+                        raise RuntimeError("logger_failure_mode")
+
+                _r, _rt, ssrc_map, gate, vsm, vc = self._make_gate_and_vsm(diagnostics_enabled=True)
+                gate.add_socket_listener(lambda _d: None)
+                vr = VoiceReceiver(voice_client=vc, guild_id=100, session_manager=vsm, diagnostics_enabled=True)
+                await vr.setup_receiver()
+                self.assertTrue(await vr.authorize_user_async(33))
+                ssrc_map[3333] = 33
+                gate._on_socket_datagram(_make_rtp(1, 3333))
+
+                with patch.object(telemetry_logger, "info", side_effect=_side_effect):
+                    # 1) Reautorización (cambio de destino textual)
+                    self.assertTrue(await vr.authorize_user_async(33, text_channel_id=999))
+                    self.assertTrue(vr.is_ready)
+                    self.assertIn(33, vr._allowed_users)
+                    # 2) _handle_revoked()
+                    vr._handle_revoked()
+                    self.assertFalse(vr.is_ready)
+                    self.assertIsNone(vr._sink)
+                    self.assertEqual(len(vr._user_telemetry_sessions), 0)
+                    # 3) cleanup() en un receiver nuevo
+                    vr2 = VoiceReceiver(voice_client=vc, guild_id=100, session_manager=vsm, diagnostics_enabled=True)
+                    await vr2.setup_receiver()
+                    self.assertTrue(await vr2.authorize_user_async(34))
+                    await vr2.cleanup()
+                    self.assertFalse(vr2.is_ready)
+                    self.assertEqual(len(vr2._user_telemetry_sessions), 0)
+                    self.assertFalse(gate.is_user_authorized_on_current_transport(34))
+                    if mode == "blocked":
+                        self.assertTrue(entered.wait(timeout=2.0))
+                        release.set()
+                    self.assertTrue(flush_voice_telemetry(timeout=2.0))
+
+        asyncio.run(_run())
+
+    def test_t_diag_21_p1_27_missing_baseline_exact_reproduction(self) -> None:
+        curr = TransportMetricsSnapshot(
+            captured_mono_s=10.0,
+            transport_id=1,
+            session_token=1,
+            forwarded_packets=110,
+            dropped_unknown_ssrc=22,
+            user_present=True,
+            user_consent_gen=1,
+            user_forwarded_packets=3,
+            user_forwarded_bytes=600,
+        )
+        delta = compute_transport_delta(None, curr)
+        self.assertFalse(delta["baseline_valid"])
+        self.assertEqual(delta["delta_status"], "missing_baseline")
+        self.assertIsNone(delta["gate_user_fwd_pkts"])
+        self.assertIsNone(delta["gate_other_auth_fwd_pkts"])
+        self.assertIsNone(delta["gate_unattr_unknown_ssrc_drops"])
+        self.assertIsNone(delta["gate_global_unauth_drops"])
+        self.assertIsNone(delta["gate_user_policy_drops"])
+        self.assertIsNone(delta["gate_global_policy_drops"])
+        self.assertEqual(delta["cumulative_global_fwd_pkts"], 110)
+        self.assertEqual(delta["cumulative_user_fwd_pkts"], 3)
+
+    def test_t_diag_22_p1_27_generation_session_transport_sink_and_counter_resets(self) -> None:
+        t_prev = TransportMetricsSnapshot(
+            captured_mono_s=1.0,
+            transport_id=1,
+            session_token=1,
+            forwarded_packets=10,
+            dropped_policy_counts={"reject_duplicate": 2},
+            user_present=True,
+            user_consent_gen=1,
+            user_forwarded_packets=5,
+        )
+        cases = [
+            ("missing_current", None),
+            ("generation_changed", TransportMetricsSnapshot(captured_mono_s=2.0, transport_id=1, session_token=1, forwarded_packets=12, user_present=True, user_consent_gen=2, user_forwarded_packets=1)),
+            ("session_changed", TransportMetricsSnapshot(captured_mono_s=2.0, transport_id=1, session_token=2, forwarded_packets=12, user_present=True, user_consent_gen=1, user_forwarded_packets=6)),
+            ("transport_changed", TransportMetricsSnapshot(captured_mono_s=2.0, transport_id=2, session_token=1, forwarded_packets=12, user_present=True, user_consent_gen=1, user_forwarded_packets=6)),
+            ("counter_reset", TransportMetricsSnapshot(captured_mono_s=2.0, transport_id=1, session_token=1, forwarded_packets=9, user_present=True, user_consent_gen=1, user_forwarded_packets=5)),
+            ("counter_reset", TransportMetricsSnapshot(captured_mono_s=2.0, transport_id=1, session_token=1, forwarded_packets=12, dropped_policy_counts={"reject_duplicate": 1}, user_present=True, user_consent_gen=1, user_forwarded_packets=6)),
+        ]
+        for expected_status, curr in cases:
+            d = compute_transport_delta(t_prev, curr)
+            self.assertFalse(d["baseline_valid"])
+            self.assertEqual(d["delta_status"], expected_status)
+            self.assertIsNone(d["gate_user_fwd_pkts"])
+            self.assertIsNone(d["gate_other_auth_fwd_pkts"])
+
+        # Sink delta invalidation + rtp_to_pcm_cb_diff must be None when transport baseline is invalid
+        s_prev = SinkMetricsSnapshot(captured_mono_s=1.0, sink_instance_id=1, user_present=True, user_generation=0, user_pcm_callbacks=4, user_pcm_bytes=15360)
+        s_curr = SinkMetricsSnapshot(captured_mono_s=2.0, sink_instance_id=1, user_present=True, user_generation=0, user_pcm_callbacks=6, user_pcm_bytes=23040)
+        sd_invalid_t = compute_sink_delta(s_prev, s_curr, gate_user_fwd_pkts=2, transport_baseline_valid=False)
+        self.assertTrue(sd_invalid_t["baseline_valid"])
+        self.assertIsNone(sd_invalid_t["rtp_to_pcm_cb_diff"])
+
+        for exp, sc in (
+            ("missing_baseline", (None, s_curr)),
+            ("sink_changed", (s_prev, SinkMetricsSnapshot(captured_mono_s=2.0, sink_instance_id=2, user_present=True, user_generation=0, user_pcm_callbacks=6))),
+            ("generation_changed", (s_prev, SinkMetricsSnapshot(captured_mono_s=2.0, sink_instance_id=1, user_present=True, user_generation=1, user_pcm_callbacks=1))),
+            ("counter_reset", (s_prev, SinkMetricsSnapshot(captured_mono_s=2.0, sink_instance_id=1, user_present=True, user_generation=0, user_pcm_callbacks=2))),
+        ):
+            sd = compute_sink_delta(sc[0], sc[1], gate_user_fwd_pkts=5, transport_baseline_valid=True)
+            self.assertFalse(sd["baseline_valid"])
+            self.assertEqual(sd["delta_status"], exp)
+            self.assertIsNone(sd["sink_pcm_callbacks"])
+            self.assertIsNone(sd["rtp_to_pcm_cb_diff"])
+
+    def test_t_diag_23_p1_27_intermediate_snapshot_failure_and_recovery(self) -> None:
+        async def _run() -> None:
+            _r, _rt, ssrc_map, gate, vsm, vc = self._make_gate_and_vsm(diagnostics_enabled=True)
+            gate.add_socket_listener(lambda _d: None)
+            vr = VoiceReceiver(voice_client=vc, guild_id=100, session_manager=vsm, diagnostics_enabled=True)
+            await vr.setup_receiver()
+            self.assertTrue(await vr.authorize_user_async(61))
+            ssrc_map[6161] = 61
+
+            # Utterance 1: snapshot fails -> missing_current
+            for seq in range(1, 4):
+                gate._on_socket_datagram(_make_rtp(seq, 6161))
+            t = _feed_utterance_pcm(vr._sink, 61, start_ts=1.0, voiced_frames=16)
+            orig_snap = vr._snapshot_transport_safe
+            with patch.object(vr, "_snapshot_transport_safe", return_value=None):
+                self.assertIsNotNone(await vr.capture_utterance_audio(61, max_wait_s=1.0))
+            c1 = vr.pop_last_utterance_telemetry(61)
+            self.assertFalse(c1.transport_delta["baseline_valid"])
+            self.assertEqual(c1.transport_delta["delta_status"], "missing_current")
+
+            # Utterance 2: prev is None -> missing_baseline, re-anchors without dragging pkts 1..3
+            for seq in range(4, 6):
+                gate._on_socket_datagram(_make_rtp(seq, 6161))
+            t = _feed_utterance_pcm(vr._sink, 61, start_ts=t + 0.5, voiced_frames=16)
+            self.assertIsNotNone(await vr.capture_utterance_audio(61, max_wait_s=1.0))
+            c2 = vr.pop_last_utterance_telemetry(61)
+            self.assertFalse(c2.transport_delta["baseline_valid"])
+            self.assertEqual(c2.transport_delta["delta_status"], "missing_baseline")
+            self.assertIsNone(c2.transport_delta["gate_user_fwd_pkts"])
+            self.assertEqual(c2.transport_delta["cumulative_user_fwd_pkts"], 5)
+
+            # Utterance 3: recovered baseline -> ONLY its own 4 packets (6..9)
+            for seq in range(6, 10):
+                gate._on_socket_datagram(_make_rtp(seq, 6161))
+            _feed_utterance_pcm(vr._sink, 61, start_ts=t + 0.5, voiced_frames=16)
+            self.assertIsNotNone(await vr.capture_utterance_audio(61, max_wait_s=1.0))
+            c3 = vr.pop_last_utterance_telemetry(61)
+            self.assertTrue(c3.transport_delta["baseline_valid"])
+            self.assertEqual(c3.transport_delta["delta_status"], "ok")
+            self.assertEqual(c3.transport_delta["gate_user_fwd_pkts"], 4)
+            await vr.cleanup()
+            self.assertIsNotNone(orig_snap)
+
+        asyncio.run(_run())
+
+    def test_t_diag_24_p2_12_pre_dsp_snapshot_prevents_next_utterance_bleed(self) -> None:
+        async def _run() -> None:
+            _r, _rt, ssrc_map, gate, vsm, vc = self._make_gate_and_vsm(diagnostics_enabled=True)
+            gate.add_socket_listener(lambda _d: None)
+            vr = VoiceReceiver(voice_client=vc, guild_id=100, session_manager=vsm, diagnostics_enabled=True)
+            await vr.setup_receiver()
+            self.assertTrue(await vr.authorize_user_async(71))
+            ssrc_map[7171] = 71
+
+            # Utterance 1: 3 RTP packets
+            for seq in range(1, 4):
+                gate._on_socket_datagram(_make_rtp(seq, 7171))
+            t = _feed_utterance_pcm(vr._sink, 71, start_ts=1.0, voiced_frames=16)
+
+            dsp_entered = threading.Event()
+            dsp_release = threading.Event()
+
+            import modules.voice_receiver as vr_mod
+            real_run_dsp = vr_mod.run_dsp_with_buffer_ownership
+
+            async def _paused_dsp(buf, fn):
+                if not dsp_entered.is_set():
+                    dsp_entered.set()
+                    await asyncio.to_thread(dsp_release.wait, 3.0)
+                return await real_run_dsp(buf, fn)
+
+            async def _inject_utt2() -> None:
+                await asyncio.to_thread(dsp_entered.wait, 2.0)
+                # While utterance 1 is blocked inside DSP, utterance 2 arrives (5 RTP + PCM)
+                for seq in range(4, 9):
+                    gate._on_socket_datagram(_make_rtp(seq, 7171))
+                _feed_utterance_pcm(vr._sink, 71, start_ts=t + 0.5, voiced_frames=16)
+                dsp_release.set()
+
+            with patch.object(vr_mod, "run_dsp_with_buffer_ownership", side_effect=_paused_dsp):
+                task_utt1 = asyncio.create_task(vr.capture_utterance_audio(71, max_wait_s=2.0))
+                task_inj = asyncio.create_task(_inject_utt2())
+                a1 = await task_utt1
+                await task_inj
+            self.assertIsNotNone(a1)
+            c1 = vr.pop_last_utterance_telemetry(71)
+
+            a2 = await vr.capture_utterance_audio(71, max_wait_s=1.0)
+            self.assertIsNotNone(a2)
+            c2 = vr.pop_last_utterance_telemetry(71)
+
+            self.assertEqual(c1.measurement_window["snapshot_point"], "pre_dsp_post_extract")
+            self.assertFalse(c1.measurement_window["exact_rtp_pcm_alignment"])
+            self.assertEqual(c1.transport_delta["gate_user_fwd_pkts"], 3)
+            self.assertEqual(c2.transport_delta["gate_user_fwd_pkts"], 5)
+            await vr.cleanup()
+
+        asyncio.run(_run())
+
+    def test_t_diag_25_p2_12_interleaved_users_isolated_segmenter_totals(self) -> None:
+        async def _run() -> None:
+            _r, _rt, ssrc_map, gate, vsm, vc = self._make_gate_and_vsm(diagnostics_enabled=True)
+            gate.add_socket_listener(lambda _d: None)
+            vr = VoiceReceiver(voice_client=vc, guild_id=100, session_manager=vsm, diagnostics_enabled=True)
+            await vr.setup_receiver()
+            self.assertTrue(await vr.authorize_user_async(801))
+            self.assertTrue(await vr.authorize_user_async(802))
+            ssrc_map[8011] = 801
+            ssrc_map[8022] = 802
+
+            # User A: 1 clean utterance, 0 noise spikes
+            _feed_utterance_pcm(vr._sink, 801, start_ts=1.0, voiced_frames=16)
+            # User B: 2 noise spikes + 2 utterances
+            vr._sink.write(_DummyUser(802), _DummyPCMData(_make_pcm_frame(3000)), now_ts=1.0)
+            vr._sink.write(_DummyUser(802), _DummyPCMData(_make_pcm_frame(0)), now_ts=1.02)
+            vr._sink.write(_DummyUser(802), _DummyPCMData(_make_pcm_frame(3000)), now_ts=1.04)
+            vr._sink.write(_DummyUser(802), _DummyPCMData(_make_pcm_frame(0)), now_ts=1.06)
+            t_b = _feed_utterance_pcm(vr._sink, 802, start_ts=1.10, voiced_frames=16)
+            _feed_utterance_pcm(vr._sink, 802, start_ts=t_b + 0.5, voiced_frames=16)
+
+            vr.revoke_user(801)
+            vr.revoke_user(802)
+            self.assertTrue(flush_voice_telemetry(timeout=2.0))
+
+            sess_events = self._handler.parsed_events("voice_session_telemetry")
+            self.assertEqual(len(sess_events), 2)
+            by_slot = {ev["participant_slot"]: ev for ev in sess_events}
+            ev_a = by_slot[1]
+            ev_b = by_slot[2]
+            self.assertEqual(ev_a["user_segmenter_totals"]["emitted_utterances"], 1)
+            self.assertEqual(ev_a["user_segmenter_totals"]["noise_spikes_rejected"], 0)
+            self.assertEqual(ev_b["user_segmenter_totals"]["emitted_utterances"], 2)
+            self.assertEqual(ev_b["user_segmenter_totals"]["noise_spikes_rejected"], 2)
+            self.assertIsNone(ev_a["global_segmenter_totals"])
+            self.assertIsNone(ev_b["global_segmenter_totals"])
+            await vr.cleanup()
+
+        asyncio.run(_run())
+
+    def test_t_diag_26_privacy_error_paths_no_exception_canary_leak(self) -> None:
+        self.assertFalse(config.VOICE_TELEMETRY_ENABLED)
+        self.assertFalse(config.VOICE_HELP_DIAGNOSTICS_ENABLED)
+        exc_canary = "EXC_SECRET_CANARY_98765"
+
+        debug_handler = _ListHandler()
+        telemetry_logger.addHandler(debug_handler)
+        prev_lvl = telemetry_logger.level
+        telemetry_logger.setLevel(logging.DEBUG)
+        try:
+            with patch.object(telemetry_logger, "info", side_effect=ValueError(exc_canary)):
+                self.assertIsNone(
+                    emit_session_telemetry(
+                        session_token=1,
+                        participant_slot=1,
+                        consent_gen=1,
+                        utterance_count=0,
+                        close_reason="revoked",
+                    )
+                )
+                self.assertIsNone(
+                    emit_help_diagnostic(
+                        text="Ayuda",
+                        intent="help",
+                        parser_stage="matched_help",
+                        prompt_text=_VOICE_COMMANDS_PROMPT,
+                    )
+                )
+            joined = "\n".join(debug_handler.messages())
+            self.assertNotIn(exc_canary, joined)
+            self.assertIn("ValueError", joined)
+        finally:
+            telemetry_logger.removeHandler(debug_handler)
+            telemetry_logger.setLevel(prev_lvl)
 
 
 if __name__ == "__main__":
