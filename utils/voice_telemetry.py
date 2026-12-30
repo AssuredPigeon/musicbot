@@ -15,12 +15,114 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import logging
-from typing import Any
+import queue
+import threading
+from typing import Any, Callable
 
 telemetry_logger = logging.getLogger("musicbot.voice_telemetry")
 
 # PCM 48 kHz * 2 canales * 2 bytes int16 = 192,000 bytes/s -> 192.0 bytes/ms
 DEFAULT_PCM_BYTES_PER_MS = 192.0
+_TELEMETRY_QUEUE_MAXSIZE = 256
+
+
+class _TelemetryDispatcher:
+    """Despachador daemon acotado y lazy para emitir telemetría sin bloquear revocaciones."""
+
+    def __init__(self, maxsize: int = _TELEMETRY_QUEUE_MAXSIZE) -> None:
+        self._maxsize = max(1, int(maxsize))
+        self._lock = threading.Lock()
+        self._queue: queue.Queue[Callable[[], Any]] | None = None
+        self._thread: threading.Thread | None = None
+        self._enqueued: int = 0
+        self._emitted: int = 0
+        self._dropped_full: int = 0
+        self._errors: int = 0
+
+    def _ensure_started_locked(self) -> queue.Queue[Callable[[], Any]]:
+        if self._queue is None:
+            self._queue = queue.Queue(maxsize=self._maxsize)
+        if self._thread is None or not self._thread.is_alive():
+            t = threading.Thread(
+                target=self._run,
+                args=(self._queue,),
+                name="sewy-voice-telemetry",
+                daemon=True,
+            )
+            self._thread = t
+            t.start()
+        return self._queue
+
+    def _run(self, q: queue.Queue[Callable[[], Any]]) -> None:
+        while True:
+            task = q.get()
+            try:
+                task()
+                with self._lock:
+                    self._emitted += 1
+            except Exception as exc:
+                with self._lock:
+                    self._errors += 1
+                try:
+                    telemetry_logger.debug(
+                        "Fallo en worker de telemetría (%s).",
+                        type(exc).__name__,
+                    )
+                except Exception:
+                    pass
+            finally:
+                q.task_done()
+
+    def enqueue(self, fn: Callable[[], Any]) -> bool:
+        with self._lock:
+            q = self._ensure_started_locked()
+            try:
+                q.put_nowait(fn)
+                self._enqueued += 1
+                return True
+            except queue.Full:
+                self._dropped_full += 1
+                return False
+
+    def flush(self, timeout: float = 1.0) -> bool:
+        with self._lock:
+            q = self._queue
+        if q is None:
+            return True
+        import time
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            with q.all_tasks_done:
+                if q.unfinished_tasks == 0:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                q.all_tasks_done.wait(timeout=min(remaining, 0.05))
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "started": 1 if (self._thread is not None and self._thread.is_alive()) else 0,
+                "enqueued": self._enqueued,
+                "emitted": self._emitted,
+                "dropped_full": self._dropped_full,
+                "errors": self._errors,
+            }
+
+
+_DISPATCHER = _TelemetryDispatcher()
+
+
+def flush_voice_telemetry(timeout: float = 1.0) -> bool:
+    """Espera de forma acotada a que se emitan los eventos pendientes (no-op si nunca inició)."""
+    return _DISPATCHER.flush(timeout=timeout)
+
+
+def get_telemetry_dispatcher_stats() -> dict[str, int]:
+    """Estadísticas numéricas del despachador daemon de telemetría."""
+    return _DISPATCHER.stats()
 
 
 def is_voice_telemetry_enabled() -> bool:
@@ -327,10 +429,13 @@ def emit_utterance_telemetry(
         )
         return record
     except Exception as exc:
-        telemetry_logger.debug(
-            "Fallo emitiendo telemetría de emisión (%s).",
-            type(exc).__name__,
-        )
+        try:
+            telemetry_logger.debug(
+                "Fallo emitiendo telemetría de emisión (%s).",
+                type(exc).__name__,
+            )
+        except Exception:
+            pass
         return None
 
 
@@ -386,8 +491,50 @@ def emit_session_telemetry(
         )
         return record
     except Exception as exc:
-        telemetry_logger.debug(
-            "Fallo emitiendo telemetría de sesión (%s).",
-            type(exc).__name__,
-        )
+        try:
+            telemetry_logger.debug(
+                "Fallo emitiendo telemetría de sesión (%s).",
+                type(exc).__name__,
+            )
+        except Exception:
+            pass
         return None
+
+
+def schedule_session_telemetry(
+    *,
+    session_token: int,
+    participant_slot: int,
+    consent_gen: int,
+    utterance_count: int,
+    close_reason: str,
+    transport_start: TransportMetricsSnapshot | None = None,
+    transport_end: TransportMetricsSnapshot | None = None,
+    sink_start: SinkMetricsSnapshot | None = None,
+    sink_end: SinkMetricsSnapshot | None = None,
+    segmenter_stats: dict[str, Any] | None = None,
+) -> bool:
+    """Encola de forma no bloqueante la emisión de telemetría de sesión (sin referencias vivas ni PII)."""
+    try:
+        tok = int(session_token)
+        slot = int(participant_slot)
+        cgen = int(consent_gen)
+        ucnt = int(utterance_count)
+        reason = str(close_reason)
+        seg_copy = dict(segmenter_stats) if isinstance(segmenter_stats, dict) else None
+        return _DISPATCHER.enqueue(
+            lambda: emit_session_telemetry(
+                session_token=tok,
+                participant_slot=slot,
+                consent_gen=cgen,
+                utterance_count=ucnt,
+                close_reason=reason,
+                transport_start=transport_start,
+                transport_end=transport_end,
+                sink_start=sink_start,
+                sink_end=sink_end,
+                segmenter_stats=seg_copy,
+            )
+        )
+    except Exception:
+        return False

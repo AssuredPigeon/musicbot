@@ -1081,31 +1081,49 @@ class ConsentTransportGate:
             if not self._diagnostics_enabled:
                 self._user_diag.clear()
 
+    def _build_snapshot_locked(
+        self,
+        now_s: float,
+        user_id: int | None,
+        ud: _UserTransportDiag | None,
+        *,
+        override_cgen: int | None = None,
+    ) -> TransportMetricsSnapshot:
+        if override_cgen is not None:
+            cgen = int(override_cgen)
+        elif ud is not None:
+            cgen = ud.consent_gen
+        elif user_id is not None:
+            cgen = self._user_consent_gen.get(user_id, 0)
+        else:
+            cgen = 0
+        return TransportMetricsSnapshot(
+            captured_mono_s=now_s,
+            forwarded_packets=self.forwarded_packets,
+            dropped_unknown_ssrc=self.dropped_unknown_ssrc,
+            dropped_unauthorized=self.dropped_unauthorized,
+            dropped_policy_counts=dict(self.dropped_policy_counts),
+            dropped_post_reset_revalidation=self.dropped_post_reset_revalidation,
+            dropped_ssrc_cap_saturated=self.dropped_ssrc_cap_saturated,
+            reset_attempts=self.reset_attempts,
+            reset_completed=self.reset_completed,
+            reset_skipped_stale=self.reset_skipped_stale,
+            ssrc_reassignments=self.ssrc_reassignments,
+            user_consent_gen=cgen,
+            user_auth_mono_s=ud.auth_mono_s if ud is not None else None,
+            user_first_authorized_pkt_mono_s=ud.first_authorized_pkt_mono_s if ud is not None else None,
+            user_forwarded_packets=ud.forwarded_packets if ud is not None else 0,
+            user_forwarded_bytes=ud.forwarded_bytes if ud is not None else 0,
+            user_dropped_policy_counts=dict(ud.dropped_policy_counts) if ud is not None else {},
+            user_dropped_post_reset=ud.dropped_post_reset if ud is not None else 0,
+        )
+
     def snapshot_metrics(self, user_id: int | None = None) -> TransportMetricsSnapshot:
         """Devuelve una instantánea inmutable y no destructiva de contadores (sin PII ni SSRC)."""
         now_s = time.monotonic()
         with self._lock:
             ud = self._user_diag.get(user_id) if user_id is not None else None
-            return TransportMetricsSnapshot(
-                captured_mono_s=now_s,
-                forwarded_packets=self.forwarded_packets,
-                dropped_unknown_ssrc=self.dropped_unknown_ssrc,
-                dropped_unauthorized=self.dropped_unauthorized,
-                dropped_policy_counts=dict(self.dropped_policy_counts),
-                dropped_post_reset_revalidation=self.dropped_post_reset_revalidation,
-                dropped_ssrc_cap_saturated=self.dropped_ssrc_cap_saturated,
-                reset_attempts=self.reset_attempts,
-                reset_completed=self.reset_completed,
-                reset_skipped_stale=self.reset_skipped_stale,
-                ssrc_reassignments=self.ssrc_reassignments,
-                user_consent_gen=ud.consent_gen if ud is not None else self._user_consent_gen.get(user_id, 0) if user_id is not None else 0,
-                user_auth_mono_s=ud.auth_mono_s if ud is not None else None,
-                user_first_authorized_pkt_mono_s=ud.first_authorized_pkt_mono_s if ud is not None else None,
-                user_forwarded_packets=ud.forwarded_packets if ud is not None else 0,
-                user_forwarded_bytes=ud.forwarded_bytes if ud is not None else 0,
-                user_dropped_policy_counts=dict(ud.dropped_policy_counts) if ud is not None else {},
-                user_dropped_post_reset=ud.dropped_post_reset if ud is not None else 0,
-            )
+            return self._build_snapshot_locked(now_s, user_id, ud)
 
     def bind_ssrc_map(self, ssrc_to_id: dict[int, int]) -> None:
         """Vincula el diccionario vivo _ssrc_to_id de VoiceRecvClient (P0.17-E)."""
@@ -1190,7 +1208,11 @@ class ConsentTransportGate:
                 self._user_consent_gen[uid] = self._user_consent_gen.get(uid, 0) + 1
         self._reader.fail_all_pending(BarrierState.REVOKED, error_type="session_replaced")
 
-    def deactivate_session_sync(self) -> None:
+    def deactivate_session_sync(
+        self,
+        *,
+        snapshots_out: dict[int, TransportMetricsSnapshot] | None = None,
+    ) -> None:
         """Desactiva síncronamente la ruta RTP saliente (quiescencia inmediata)."""
         pending_resets: list[tuple[int, int | None, int]] = []
         with self._lock:
@@ -1201,6 +1223,7 @@ class ConsentTransportGate:
             self._user_text_channel.clear()
             self._user_active_auth_req_id.clear()
             self._user_active_auth_cgen.clear()
+            popped_diag = dict(self._user_diag)
             self._user_diag.clear()
             for uid in prev_users:
                 self._bump_user_control_gen_locked(uid)
@@ -1212,6 +1235,12 @@ class ConsentTransportGate:
                     )
                     dseq = self._mark_dirty_locked(ssrc, None)
                     pending_resets.append((ssrc, None, dseq))
+            if snapshots_out is not None and self._diagnostics_enabled and popped_diag:
+                now_s = time.monotonic()
+                for uid, ud in popped_diag.items():
+                    snapshots_out[uid] = self._build_snapshot_locked(
+                        now_s, uid, ud, override_cgen=ud.consent_gen
+                    )
         self._reader.fail_all_pending(BarrierState.REVOKED, error_type="session_deactivated")
         for ssrc, exp_uid, dseq in pending_resets:
             self._flush_dirty_reset(ssrc, exp_uid, dseq)
@@ -1518,7 +1547,12 @@ class ConsentTransportGate:
                 self._session_token,
             )
 
-    def _revoke_user_locked(self, user_id: int) -> list[tuple[int, int | None, int]]:
+    def _revoke_user_locked(
+        self,
+        user_id: int,
+        *,
+        snapshot_out: list[TransportMetricsSnapshot] | None = None,
+    ) -> list[tuple[int, int | None, int]]:
         self._bump_user_control_gen_locked(user_id)
         self._allowed_users.discard(user_id)
         if not self._allowed_users:
@@ -1526,7 +1560,7 @@ class ConsentTransportGate:
         self._user_text_channel.pop(user_id, None)
         self._user_active_auth_req_id.pop(user_id, None)
         self._user_active_auth_cgen.pop(user_id, None)
-        self._user_diag.pop(user_id, None)
+        popped_ud = self._user_diag.pop(user_id, None)
         self._user_consent_gen[user_id] = self._user_consent_gen.get(user_id, 0) + 1
         pending_resets: list[tuple[int, int | None, int]] = []
         for ssrc in self._snapshot_user_ssrcs_locked(user_id):
@@ -1537,6 +1571,15 @@ class ConsentTransportGate:
             dseq = self._mark_dirty_locked(ssrc, None)
             pending_resets.append((ssrc, None, dseq))
         self._enforce_user_cap_locked(exclude_uid=user_id)
+        if snapshot_out is not None and self._diagnostics_enabled:
+            snapshot_out.append(
+                self._build_snapshot_locked(
+                    time.monotonic(),
+                    user_id,
+                    popped_ud,
+                    override_cgen=popped_ud.consent_gen if popped_ud is not None else None,
+                )
+            )
         return pending_resets
 
     def make_authorize_apply_fn(
@@ -1757,10 +1800,15 @@ class ConsentTransportGate:
         finally:
             self._leave_pending_auth(user_id)
 
-    def revoke_user_sync(self, user_id: int) -> tuple[int, int, int]:
+    def revoke_user_sync(
+        self,
+        user_id: int,
+        *,
+        snapshot_out: list[TransportMetricsSnapshot] | None = None,
+    ) -> tuple[int, int, int]:
         """Revocación síncrona inmediata e independiente de Discord (preserva P0.6)."""
         with self._lock:
-            pending_resets = self._revoke_user_locked(user_id)
+            pending_resets = self._revoke_user_locked(user_id, snapshot_out=snapshot_out)
             exp_cgen = self._user_control_gen[user_id]
             exp_tid = self._transport_id
             exp_stok = self._session_token

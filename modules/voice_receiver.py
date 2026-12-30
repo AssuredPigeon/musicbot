@@ -56,8 +56,8 @@ from utils.voice_telemetry import (
     UtteranceTelemetryContext,
     compute_sink_delta,
     compute_transport_delta,
-    emit_session_telemetry,
     is_voice_telemetry_enabled,
+    schedule_session_telemetry,
 )
 
 logger = logging.getLogger("musicbot.voice_receiver")
@@ -178,10 +178,15 @@ class DiscordAudioSink(AudioSinkBase):
                 if self._diagnostics_enabled and user_id not in self._user_sink_diag:
                     self._user_sink_diag[user_id] = _UserSinkDiag(time.monotonic())
 
-    def revoke_user(self, user_id: int) -> None:
+    def revoke_user(
+        self,
+        user_id: int,
+        *,
+        snapshot_out: list[SinkMetricsSnapshot] | None = None,
+    ) -> None:
         with self._lock:
             self._allowed_users.discard(user_id)
-            self._user_sink_diag.pop(user_id, None)
+            popped_usd = self._user_sink_diag.pop(user_id, None)
             if self._segmenter is not None:
                 self._segmenter.revoke_user(user_id)
             else:
@@ -189,6 +194,10 @@ class DiscordAudioSink(AudioSinkBase):
             buf = self._buffers.pop(user_id, None)
             zero_bytearray(buf)
             self._signal_user_locked(user_id)
+            if snapshot_out is not None and self._diagnostics_enabled:
+                snapshot_out.append(
+                    self._build_snapshot_locked(time.monotonic(), popped_usd)
+                )
 
     def set_allowed_users(self, user_ids: set[int]) -> None:
         new_allowed = set(user_ids)
@@ -246,22 +255,29 @@ class DiscordAudioSink(AudioSinkBase):
             if self._segmenter is not None:
                 self._segmenter.set_diagnostics_enabled(self._diagnostics_enabled)
 
+    def _build_snapshot_locked(
+        self,
+        now_s: float,
+        usd: _UserSinkDiag | None,
+    ) -> SinkMetricsSnapshot:
+        return SinkMetricsSnapshot(
+            captured_mono_s=now_s,
+            dropped_no_user=self._dropped_no_user,
+            dropped_cleaned_up=self._dropped_cleaned_up,
+            dropped_empty_pcm=self._dropped_empty_pcm,
+            dropped_unauthorized=self._dropped_unauthorized,
+            user_auth_mono_s=usd.auth_mono_s if usd is not None else None,
+            user_first_pcm_mono_s=usd.first_pcm_mono_s if usd is not None else None,
+            user_pcm_callbacks=usd.pcm_callbacks if usd is not None else 0,
+            user_pcm_bytes=usd.pcm_bytes if usd is not None else 0,
+        )
+
     def snapshot_diagnostics(self, user_id: int | None = None) -> SinkMetricsSnapshot:
         """Instantánea inmutable y no destructiva de entrega PCM y descartes defensivos."""
         now_s = time.monotonic()
         with self._lock:
             usd = self._user_sink_diag.get(user_id) if user_id is not None else None
-            return SinkMetricsSnapshot(
-                captured_mono_s=now_s,
-                dropped_no_user=self._dropped_no_user,
-                dropped_cleaned_up=self._dropped_cleaned_up,
-                dropped_empty_pcm=self._dropped_empty_pcm,
-                dropped_unauthorized=self._dropped_unauthorized,
-                user_auth_mono_s=usd.auth_mono_s if usd is not None else None,
-                user_first_pcm_mono_s=usd.first_pcm_mono_s if usd is not None else None,
-                user_pcm_callbacks=usd.pcm_callbacks if usd is not None else 0,
-                user_pcm_bytes=usd.pcm_bytes if usd is not None else 0,
-            )
+            return self._build_snapshot_locked(now_s, usd)
 
     def write(
         self,
@@ -431,12 +447,17 @@ class DiscordAudioSink(AudioSinkBase):
     def wants_opus(self) -> bool:
         return False
 
-    def cleanup(self) -> None:
+    def cleanup(
+        self,
+        *,
+        snapshots_out: dict[int, SinkMetricsSnapshot] | None = None,
+    ) -> None:
         with self._lock:
             if self._cleaned_up:
                 return
             self._cleaned_up = True
             self._allowed_users.clear()
+            popped_diag = dict(self._user_sink_diag)
             self._user_sink_diag.clear()
             if self._segmenter is not None:
                 self._segmenter.clear_all()
@@ -445,6 +466,10 @@ class DiscordAudioSink(AudioSinkBase):
                 zero_bytearray(buf)
                 self._raw_generations[uid] = self._raw_generations.get(uid, 0) + 1
             self._signal_all_locked()
+            if snapshots_out is not None and self._diagnostics_enabled and popped_diag:
+                now_s = time.monotonic()
+                for uid, usd in popped_diag.items():
+                    snapshots_out[uid] = self._build_snapshot_locked(now_s, usd)
 
     async def get_audio(self, user_id: int) -> bytes | None:
         """Retorna y limpia (0x00) el buffer acumulado de un usuario (modo raw)."""
@@ -562,16 +587,19 @@ class VoiceReceiver:
         except Exception:
             pass
 
-    def _finalize_user_telemetry_session(self, user_id: int, close_reason: str) -> None:
-        sess = self._user_telemetry_sessions.pop(user_id, None)
-        self._last_utterance_telemetry.pop(user_id, None)
+    def _dispatch_session_summary(
+        self,
+        sess: _UserTelemetrySession | None,
+        close_reason: str,
+        *,
+        t_end: TransportMetricsSnapshot | None,
+        s_end: SinkMetricsSnapshot | None,
+        seg_stats: dict[str, Any] | None = None,
+    ) -> None:
         if not self._diagnostics_enabled or sess is None:
             return
         try:
-            t_end = self._snapshot_transport_safe(user_id)
-            s_end = self._snapshot_sink_safe(user_id)
-            seg_stats = self._sink.get_segmenter_stats() if self._sink is not None else None
-            emit_session_telemetry(
+            schedule_session_telemetry(
                 session_token=sess.session_token,
                 participant_slot=sess.participant_slot,
                 consent_gen=sess.consent_gen,
@@ -586,11 +614,12 @@ class VoiceReceiver:
         except Exception:
             pass
 
-    def _finalize_all_telemetry_sessions(self, close_reason: str) -> None:
-        for uid in list(self._user_telemetry_sessions.keys()):
-            self._finalize_user_telemetry_session(uid, close_reason)
+    def _pop_all_telemetry_sessions(self) -> dict[int, _UserTelemetrySession]:
+        sessions = dict(self._user_telemetry_sessions)
+        self._user_telemetry_sessions.clear()
         self._last_utterance_telemetry.clear()
         self._next_participant_slot = 0
+        return sessions
 
     @property
     def is_ready(self) -> bool:
@@ -651,14 +680,29 @@ class VoiceReceiver:
 
         # Invalidar y sobrescribir con 0x00 todo PCM previo/parcial/pre-roll del usuario afectado
         # ANTES de reabrir autorización en la barrera de transporte (P0.17-I residual).
-        if self._diagnostics_enabled and user_id in self._user_telemetry_sessions:
-            self._finalize_user_telemetry_session(user_id, "reauthorized")
+        # Revocación/neutralización SIEMPRE prioritaria antes de despachar telemetría (P1.26).
+        prev_sess = self._user_telemetry_sessions.pop(user_id, None)
+        self._last_utterance_telemetry.pop(user_id, None)
         self._allowed_users.discard(user_id)
         self._user_transport_epochs.pop(user_id, None)
         sink_before = self._sink
         token_before = self._session_token
+        t_end_reauth: TransportMetricsSnapshot | None = None
+        s_out_reauth: list[SinkMetricsSnapshot] = []
+        if prev_sess is not None and self._diagnostics_enabled:
+            t_end_reauth = self._snapshot_transport_safe(user_id)
         if sink_before is not None:
-            sink_before.revoke_user(user_id)
+            sink_before.revoke_user(
+                user_id,
+                snapshot_out=s_out_reauth if (prev_sess is not None and self._diagnostics_enabled) else None,
+            )
+        if prev_sess is not None and self._diagnostics_enabled:
+            self._dispatch_session_summary(
+                prev_sess,
+                "reauthorized",
+                t_end=t_end_reauth,
+                s_end=s_out_reauth[0] if s_out_reauth else None,
+            )
 
         if has_vc:
             state = await self._vsm.authorize_voice_user(
@@ -692,20 +736,35 @@ class VoiceReceiver:
         return True
 
     def revoke_user(self, user_id: int) -> None:
-        if self._diagnostics_enabled:
-            self._finalize_user_telemetry_session(user_id, "revoked")
-        else:
-            self._last_utterance_telemetry.pop(user_id, None)
+        # P1.26: neutralización lógica, de transporte y del sink SIEMPRE antes de emitir telemetría.
+        sess = self._user_telemetry_sessions.pop(user_id, None)
+        self._last_utterance_telemetry.pop(user_id, None)
         self._allowed_users.discard(user_id)
         self._user_transport_epochs.pop(user_id, None)
         self._user_text_channels.pop(user_id, None)
+        want_snap = self._diagnostics_enabled and sess is not None
+        t_out: list[TransportMetricsSnapshot] = []
+        s_out: list[SinkMetricsSnapshot] = []
         guild_id = self.guild_id or getattr(getattr(self.voice_client, "guild", None), "id", None)
         if guild_id is not None and self.voice_client is not None:
             self._vsm.revoke_voice_user_sync(
-                guild_id, user_id, voice_client=self.voice_client
+                guild_id,
+                user_id,
+                voice_client=self.voice_client,
+                snapshot_out=t_out if want_snap else None,
             )
         if self._sink is not None:
-            self._sink.revoke_user(user_id)
+            self._sink.revoke_user(
+                user_id,
+                snapshot_out=s_out if want_snap else None,
+            )
+        if want_snap:
+            self._dispatch_session_summary(
+                sess,
+                "revoked",
+                t_end=t_out[0] if t_out else None,
+                s_end=s_out[0] if s_out else None,
+            )
 
     async def setup_receiver(
         self,
@@ -809,20 +868,33 @@ class VoiceReceiver:
 
     def _handle_revoked(self):
         """Llamado por VoiceSessionManager si otra sesión (ej. /translate) toma el sink."""
-        self._finalize_all_telemetry_sessions("sink_revoked")
+        sessions = self._pop_all_telemetry_sessions()
+        want_snap = self._diagnostics_enabled and bool(sessions)
+        s_map: dict[int, SinkMetricsSnapshot] = {}
         self._state = "CANCELLED"
         self._session_token = None
         self._user_transport_epochs.clear()
         self._user_text_channels.clear()
         if self._sink:
-            self._sink.cleanup()
+            self._sink.cleanup(snapshots_out=s_map if want_snap else None)
             self._sink = None
         if callable(self._on_revoked):
             self._on_revoked()
+        if want_snap:
+            for uid, sess in sessions.items():
+                self._dispatch_session_summary(
+                    sess,
+                    "sink_revoked",
+                    t_end=None,
+                    s_end=s_map.get(uid),
+                )
 
     async def cleanup(self):
         """Detiene la captura y libera recursos de forma aislada e idempotente."""
-        self._finalize_all_telemetry_sessions("cleanup")
+        sessions = self._pop_all_telemetry_sessions()
+        want_snap = self._diagnostics_enabled and bool(sessions)
+        t_map: dict[int, TransportMetricsSnapshot] = {}
+        s_map: dict[int, SinkMetricsSnapshot] = {}
         self._state = "CANCELLED"
         self._allowed_users.clear()
         self._user_transport_epochs.clear()
@@ -831,12 +903,26 @@ class VoiceReceiver:
         if guild_id is not None and self._session_token is not None:
             token = self._session_token
             self._session_token = None
-            self._vsm.release_sink(guild_id, token, self.voice_client)
+            self._vsm.release_sink(
+                guild_id,
+                token,
+                self.voice_client,
+                transport_snapshots_out=t_map if want_snap else None,
+                sink_snapshots_out=s_map if want_snap else None,
+            )
         elif self._sink:
             if self.voice_client and getattr(self.voice_client, "is_listening", lambda: False)():
                 self.voice_client.stop_listening()
-            self._sink.cleanup()
+            self._sink.cleanup(snapshots_out=s_map if want_snap else None)
         self._sink = None
+        if want_snap:
+            for uid, sess in sessions.items():
+                self._dispatch_session_summary(
+                    sess,
+                    "cleanup",
+                    t_end=t_map.get(uid),
+                    s_end=s_map.get(uid),
+                )
 
     async def start_recording(self, user_id: int) -> bool:
         """Autoriza captura PCM para el usuario en el sink activo (con barrera P0.17)."""

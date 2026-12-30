@@ -852,11 +852,15 @@ class VoiceSessionManager:
         user_id: int,
         *,
         voice_client: Any = None,
+        snapshot_out: list[Any] | None = None,
     ) -> None:
         vc = voice_client if voice_client is not None else self.voice_clients.get(guild_id)
         gate = self._get_transport_gate(vc)
         if gate is not None:
-            gate.revoke_user_sync(user_id)
+            if snapshot_out is not None:
+                gate.revoke_user_sync(user_id, snapshot_out=snapshot_out)
+            else:
+                gate.revoke_user_sync(user_id)
 
     async def revoke_voice_user_async(
         self,
@@ -873,11 +877,20 @@ class VoiceSessionManager:
         return await gate.revoke_user_async(user_id, timeout=timeout)
 
     @staticmethod
-    def _safe_stop_and_cleanup(voice_client: Any, sink: Any) -> None:
+    def _safe_stop_and_cleanup(
+        voice_client: Any,
+        sink: Any,
+        *,
+        transport_snapshots_out: dict[int, Any] | None = None,
+        sink_snapshots_out: dict[int, Any] | None = None,
+    ) -> None:
         gate = VoiceSessionManager._get_transport_gate(voice_client)
         if gate is not None:
             try:
-                gate.deactivate_session_sync()
+                if transport_snapshots_out is not None:
+                    gate.deactivate_session_sync(snapshots_out=transport_snapshots_out)
+                else:
+                    gate.deactivate_session_sync()
             except Exception as exc:
                 logger.warning("Error desactivando ConsentTransportGate: %s", exc)
 
@@ -893,7 +906,10 @@ class VoiceSessionManager:
             try:
                 cleanup = getattr(sink, "cleanup", None)
                 if callable(cleanup):
-                    cleanup()
+                    if sink_snapshots_out is not None:
+                        cleanup(snapshots_out=sink_snapshots_out)
+                    else:
+                        cleanup()
             except Exception as exc:
                 logger.warning("Error limpiando AudioSink saliente: %s", exc)
 
@@ -1059,7 +1075,13 @@ class VoiceSessionManager:
             return token
 
     def release_sink(
-        self, guild_id: int, session_token: int | None, voice_client: Any = None
+        self,
+        guild_id: int,
+        session_token: int | None,
+        voice_client: Any = None,
+        *,
+        transport_snapshots_out: dict[int, Any] | None = None,
+        sink_snapshots_out: dict[int, Any] | None = None,
     ) -> bool:
         self._bind_or_assert_loop_thread()
         if session_token is None or session_token != self._active_tokens.get(guild_id):
@@ -1070,7 +1092,12 @@ class VoiceSessionManager:
         sink = self._active_sinks.pop(guild_id, None)
         self._revoke_callbacks.pop(guild_id, None)
 
-        self._safe_stop_and_cleanup(voice_client, sink)
+        self._safe_stop_and_cleanup(
+            voice_client,
+            sink,
+            transport_snapshots_out=transport_snapshots_out,
+            sink_snapshots_out=sink_snapshots_out,
+        )
         logger.info("[Guild %s] AudioSink '%s' liberado (token=%s).", guild_id, owner, session_token)
 
         if not self._active_owners.get(guild_id) and guild_id in self._deferred_disconnects and not self._closing:
