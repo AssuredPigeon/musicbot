@@ -197,6 +197,11 @@ class DiscordAudioSink(AudioSinkBase):
             for uid in list(self._user_sink_diag.keys()):
                 if uid not in new_allowed:
                     self._user_sink_diag.pop(uid, None)
+            if self._diagnostics_enabled and not self._cleaned_up:
+                now_s = time.monotonic()
+                for uid in new_allowed:
+                    if uid not in self._user_sink_diag:
+                        self._user_sink_diag[uid] = _UserSinkDiag(now_s)
             if self._segmenter is not None:
                 tracked = set(self._segmenter.active_user_ids()) | set(self._wait_events.keys())
                 for uid in tracked:

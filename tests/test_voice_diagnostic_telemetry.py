@@ -471,6 +471,10 @@ class TestVoiceDiagnosticTelemetry(unittest.TestCase):
             for seq in range(1, 8):
                 gate._on_socket_datagram(_make_rtp(seq, 502))
 
+            # Trigger a noise spike ONLY on User B before User A emits -> must not bleed into User A
+            vr._sink.write(_DummyUser(202), _DummyPCMData(_make_pcm_frame(3000)), now_ts=1.90)
+            vr._sink.write(_DummyUser(202), _DummyPCMData(_make_pcm_frame(0)), now_ts=1.92)
+
             _feed_utterance_pcm(vr._sink, 101, start_ts=2.0, voiced_frames=16)
             _feed_utterance_pcm(vr._sink, 202, start_ts=2.0, voiced_frames=16)
             await vr.capture_utterance_audio(101, max_wait_s=1.0)
@@ -482,6 +486,8 @@ class TestVoiceDiagnosticTelemetry(unittest.TestCase):
             self.assertEqual(c_a.transport_delta["gate_other_auth_fwd_pkts"], 7)
             self.assertEqual(c_b.transport_delta["gate_user_fwd_pkts"], 7)
             self.assertEqual(c_b.transport_delta["gate_other_auth_fwd_pkts"], 3)
+            self.assertEqual(c_a.segmentation.noise_spikes_rejected_delta, 0)
+            self.assertEqual(c_b.segmentation.noise_spikes_rejected_delta, 1)
             self.assertNotEqual(c_a.participant_slot, c_b.participant_slot)
             await vr.cleanup()
 
@@ -774,7 +780,8 @@ class TestVoiceDiagnosticTelemetry(unittest.TestCase):
             _r, _rt, ssrc_map, gate, vsm, vc = self._make_gate_and_vsm(diagnostics_enabled=True)
             gate.add_socket_listener(lambda _d: None)
             vr = VoiceReceiver(voice_client=vc, guild_id=100, session_manager=vsm, diagnostics_enabled=True)
-            arr = await self._run_basic_capture(vr, gate, ssrc_map, user_id=user_id, ssrc=ssrc)
+            # 160 frames = 3.2 s (~29 chars/s < 45) so P1.22 passes with STTStatus.OK
+            arr = await self._run_basic_capture(vr, gate, ssrc_map, user_id=user_id, ssrc=ssrc, voiced_frames=160)
             ctx = vr.pop_last_utterance_telemetry(user_id)
 
             backend = _FakeSTTBackend([
@@ -799,6 +806,10 @@ class TestVoiceDiagnosticTelemetry(unittest.TestCase):
             await vr.cleanup()
 
         asyncio.run(_run())
+        help_events = self._handler.parsed_events("voice_help_diagnostic")
+        self.assertEqual(len(help_events), 1)
+        self.assertEqual(help_events[0]["stt_status"], "ok")
+        self.assertEqual(help_events[0]["char_len"], len(full_text))
         self.assertGreaterEqual(len(self._handler.messages()), 3)
         joined = "\n".join(self._handler.messages())
         for forbidden in (

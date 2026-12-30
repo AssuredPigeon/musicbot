@@ -204,8 +204,8 @@ class _UserSegmentState:
         "diag_onset_moved_preroll_frames",
         "diag_preroll_frames_used",
         "diag_preroll_bytes_used",
-        "diag_noise_spikes_base",
-        "diag_false_triggers_base",
+        "diag_noise_spikes_rejected",
+        "diag_false_triggers_dropped",
     )
 
     def __init__(self, pre_roll_maxlen: int) -> None:
@@ -234,10 +234,10 @@ class _UserSegmentState:
         self.diag_onset_moved_preroll_frames: int = 0
         self.diag_preroll_frames_used: int = 0
         self.diag_preroll_bytes_used: int = 0
-        self.diag_noise_spikes_base: int = 0
-        self.diag_false_triggers_base: int = 0
+        self.diag_noise_spikes_rejected: int = 0
+        self.diag_false_triggers_dropped: int = 0
 
-    def reset_diag_counters(self) -> None:
+    def reset_diag_counters(self, *, clear_user_deltas: bool = False) -> None:
         self.diag_utt_start_mono_s = 0.0
         self.diag_voiced_frames = 0
         self.diag_silent_frames = 0
@@ -249,6 +249,9 @@ class _UserSegmentState:
         self.diag_onset_moved_preroll_frames = 0
         self.diag_preroll_frames_used = 0
         self.diag_preroll_bytes_used = 0
+        if clear_user_deltas:
+            self.diag_noise_spikes_rejected = 0
+            self.diag_false_triggers_dropped = 0
 
 
 def _zero_and_clear_items(items: Any) -> int:
@@ -304,15 +307,13 @@ class AudioSegmenter:
             self._diagnostics_enabled = bool(enabled)
             if not self._diagnostics_enabled:
                 for st in self._users.values():
-                    st.reset_diag_counters()
+                    st.reset_diag_counters(clear_user_deltas=True)
 
     def _get_or_create_user_locked(self, user_id: int) -> _UserSegmentState:
         st = self._users.get(user_id)
         if st is None:
             st = _UserSegmentState(self.config.pre_roll_frames)
             st.generation = self._generations.get(user_id, 0)
-            st.diag_noise_spikes_base = self.noise_spikes_rejected
-            st.diag_false_triggers_base = self.false_triggers_dropped
             self._users[user_id] = st
         return st
 
@@ -470,7 +471,8 @@ class AudioSegmenter:
             st.last_voice_ts = 0.0
             st.silence_frames_count = 0
             if self._diagnostics_enabled:
-                st.reset_diag_counters()
+                st.diag_false_triggers_dropped += 1
+                st.reset_diag_counters(clear_user_deltas=False)
             return None
 
         pcm = bytearray()
@@ -490,10 +492,8 @@ class AudioSegmenter:
         dur_s = len(pcm) / bps
         diag: UtteranceSegmentationDiagnostics | None = None
         if self._diagnostics_enabled:
-            noise_delta = max(0, self.noise_spikes_rejected - st.diag_noise_spikes_base)
-            false_delta = max(0, self.false_triggers_dropped - st.diag_false_triggers_base)
-            st.diag_noise_spikes_base = self.noise_spikes_rejected
-            st.diag_false_triggers_base = self.false_triggers_dropped
+            noise_delta = st.diag_noise_spikes_rejected
+            false_delta = st.diag_false_triggers_dropped
             pre_roll_ms_used = (st.diag_preroll_bytes_used / bps) * 1000.0 if bps > 0 else 0.0
             diag = UtteranceSegmentationDiagnostics(
                 voiced_frames=st.diag_voiced_frames,
@@ -519,7 +519,7 @@ class AudioSegmenter:
                 utterance_start_mono_s=st.diag_utt_start_mono_s,
                 utterance_close_mono_s=now,
             )
-            st.reset_diag_counters()
+            st.reset_diag_counters(clear_user_deltas=True)
 
         utt = SegmentedUtterance(
             user_id=user_id,
@@ -590,6 +590,7 @@ class AudioSegmenter:
                 if not st.in_speech and st.onset_buf:
                     if self._diagnostics_enabled:
                         st.diag_onset_discarded_dtx_frames += len(st.onset_buf)
+                        st.diag_noise_spikes_rejected += 1
                     self.noise_spikes_rejected += 1
                     _zero_and_clear_items(st.onset_buf)
             st.last_pkt_ts = now
@@ -650,6 +651,7 @@ class AudioSegmenter:
                     if st.onset_buf:
                         if self._diagnostics_enabled:
                             st.diag_onset_moved_preroll_frames += len(st.onset_buf)
+                            st.diag_noise_spikes_rejected += 1
                         self.noise_spikes_rejected += 1
                         for ots, oba in st.onset_buf:
                             self._append_pre_roll_locked(st, ots, oba)
@@ -771,15 +773,13 @@ class AudioSegmenter:
             st.silence_frames_count = 0
             if not pcm:
                 if self._diagnostics_enabled:
-                    st.reset_diag_counters()
+                    st.reset_diag_counters(clear_user_deltas=True)
                 return None
             bps = float(self.config.bytes_per_second)
             diag: UtteranceSegmentationDiagnostics | None = None
             if self._diagnostics_enabled:
-                noise_delta = max(0, self.noise_spikes_rejected - st.diag_noise_spikes_base)
-                false_delta = max(0, self.false_triggers_dropped - st.diag_false_triggers_base)
-                st.diag_noise_spikes_base = self.noise_spikes_rejected
-                st.diag_false_triggers_base = self.false_triggers_dropped
+                noise_delta = st.diag_noise_spikes_rejected
+                false_delta = st.diag_false_triggers_dropped
                 pre_roll_ms_used = (st.diag_preroll_bytes_used / bps) * 1000.0 if bps > 0 else 0.0
                 safe_v = voiced_bytes or len(pcm)
                 diag = UtteranceSegmentationDiagnostics(
@@ -806,7 +806,7 @@ class AudioSegmenter:
                     utterance_start_mono_s=st.diag_utt_start_mono_s,
                     utterance_close_mono_s=now,
                 )
-                st.reset_diag_counters()
+                st.reset_diag_counters(clear_user_deltas=True)
             return SegmentedUtterance(
                 user_id=user_id,
                 generation=st.generation,
