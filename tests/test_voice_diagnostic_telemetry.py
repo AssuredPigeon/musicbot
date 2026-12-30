@@ -730,7 +730,7 @@ class TestVoiceDiagnosticTelemetry(unittest.TestCase):
             ("No pauses la música.", "unknown", "negation_guard", False, "3_plus"),
             ("Pausa la música, olvídalo.", "unknown", "trailing_cancel_guard", False, "3_plus"),
             ("Volumen 150.", "unknown", "volume_invalid_level", False, "3_plus"),
-            ("Ayúdame.", "unknown", "no_pattern_match", True, "1_2"),
+            ("Ayúdame.", "help", "matched_help", True, "1_2"),
             ('Reproduce "Olvídalo".', "play_song", "matched_quoted_play_song", False, "3_plus"),
         ]
         for text, exp_intent, exp_stage, exp_help_stem, exp_dist in cases:

@@ -645,3 +645,221 @@ class TestBlockDIntentClassification(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(res["intent"], "error")
         self.assertNotIn(sentinel, "\n".join(captured))
+
+
+class TestBlockDEjeANaturalSpanishAndSafety(unittest.IsolatedAsyncioTestCase):
+    """Regresiones públicas del Eje A: variantes naturales de help/queue y protecciones."""
+
+    def setUp(self) -> None:
+        self.ip = IntentProcessor()
+
+    async def test_eje_a_natural_help_variants_and_unicode(self):
+        cases = [
+            "Ayuda",
+            "Ayúdame",
+            unicodedata.normalize("NFD", "Ayúdame"),
+            "comando",
+            "comandos",
+            "Comandos del bot",
+            "Instrucciones",
+            "Necesito ayuda",
+            "Quiero ayuda del bot",
+            "Dame los comandos",
+            "Muéstrame los comandos",
+            unicodedata.normalize("NFD", "Muéstrame los comandos"),
+            "Enséñame la ayuda",
+            unicodedata.normalize("NFD", "Enséñame la ayuda"),
+            "¿Qué comandos tienes?",
+            "¿Qué comando hay?",
+            "¿Qué comandos puedo usar?",
+            "¿Qué puedo decir?",
+            "¿Qué puedo pedir por voz?",
+            "¿Qué puedo hacer aquí?",
+            "¿Qué puedes hacer?",
+            "¿Cómo usar el bot?",
+            "¿Cómo te uso?",
+            "Oye, ayúdame por favor",
+        ]
+        for phrase in cases:
+            with self.subTest(phrase=phrase):
+                res, stage = self.ip.classify_with_diagnostics(phrase)
+                self.assertEqual(res["intent"], "help")
+                self.assertEqual(res["entities"], [])
+                self.assertEqual(stage, "matched_help")
+
+    async def test_eje_a_natural_queue_variants_and_unicode(self):
+        cases = [
+            "Muestra la cola",
+            "Muéstrame la cola",
+            unicodedata.normalize("NFD", "Muéstrame la cola"),
+            "Enséñame la lista",
+            unicodedata.normalize("NFD", "Enséñame la lista"),
+            "Muéstrame la lista de reproducción",
+            "Ver la cola",
+            "Dame la cola",
+            "¿Qué canciones siguen?",
+            "¿Qué canciones hay pendientes?",
+            "¿Qué canciones tenemos?",
+            "¿Qué canciones hay?",
+            "¿Cuáles pistas quedan pendientes?",
+            "¿Qué temas vienen después?",
+        ]
+        for phrase in cases:
+            with self.subTest(phrase=phrase):
+                res, stage = self.ip.classify_with_diagnostics(phrase)
+                self.assertEqual(res["intent"], "queue")
+                self.assertEqual(res["entities"], [])
+                self.assertEqual(stage, "matched_queue")
+
+    async def test_eje_a_next_song_query_strictly_separated_from_skip(self):
+        query_cases = [
+            "¿Cuál es la siguiente canción?",
+            "Cuál es la siguiente pista",
+            "¿Qué canción sigue?",
+            "¿Qué pista viene después?",
+        ]
+        skip_cases = [
+            "Siguiente canción",
+            "Salta",
+            "Cambia de canción",
+            "Pasa a la siguiente",
+        ]
+        mp_handler = AsyncMock()
+        mp_srv = AsyncMock()
+        handler = VoiceCommandHandler(bot=None, music_player=mp_handler)
+        srv_handler = VoiceCommandHandler(bot=None, music_player=mp_srv)
+        fake_player = MusicPlayer.__new__(MusicPlayer)
+        fake_player.skip = AsyncMock(return_value="skipped")
+        fake_player.get_queue = AsyncMock(return_value="queue_ok")
+        fake_player._notify_user = AsyncMock()
+
+        with (
+            patch.object(transcription_server, "intent_processor", self.ip),
+            patch.object(transcription_server, "voice_command_handler", srv_handler),
+        ):
+            for phrase in query_cases:
+                with self.subTest(query=phrase):
+                    res, stage = self.ip.classify_with_diagnostics(phrase)
+                    self.assertEqual(res["intent"], "queue")
+                    self.assertEqual(res["entities"], [])
+                    self.assertEqual(stage, "matched_queue")
+                    srv_res = await transcription_server._process_and_handle(
+                        1, 10, phrase, threading.Event(), threading.Lock(), {}
+                    )
+                    self.assertEqual(srv_res["status"], "executed")
+                    self.assertEqual(srv_res["intent"], "queue")
+                    await handler.handle_voice_command(
+                        1, 10, res["intent"], res["entities"], phrase
+                    )
+                    await fake_player._process_basic_voice_command(
+                        10, 1, res["intent"], res["entities"]
+                    )
+            self.assertEqual(mp_handler.skip.await_count, 0)
+            self.assertEqual(mp_srv.skip.await_count, 0)
+            self.assertEqual(fake_player.skip.await_count, 0)
+            self.assertEqual(fake_player.get_queue.await_count, len(query_cases))
+
+            for phrase in skip_cases:
+                with self.subTest(skip=phrase):
+                    res, stage = self.ip.classify_with_diagnostics(phrase)
+                    self.assertEqual(res["intent"], "skip")
+                    self.assertEqual(res["entities"], [])
+                    self.assertEqual(stage, "matched_skip")
+
+    async def test_eje_a_ambiguous_and_conversational_exclusions(self):
+        excluded_cases = [
+            "Qué sigue",
+            "¿Qué sigue?",
+            "Qué tenemos para escuchar",
+            "¿Qué hay?",
+            "¿Qué tenemos?",
+            "¿Qué puedo hacer?",
+            "¿Qué hora es?",
+            "Hola, ¿cómo estás?",
+            "Qué buen día hace hoy",
+        ]
+        for phrase in excluded_cases:
+            with self.subTest(excluded=phrase):
+                res, stage = self.ip.classify_with_diagnostics(phrase)
+                self.assertEqual(res["intent"], "unknown")
+                self.assertEqual(res["entities"], [])
+                self.assertEqual(stage, "no_pattern_match")
+
+    async def test_eje_a_expanded_negation_guards_for_queue_and_help(self):
+        negation_cases = [
+            ("No me enseñes la lista", "negation_guard"),
+            ("No muestres la cola", "negation_guard"),
+            ("No muestres los comandos", "negation_guard"),
+            ("No quiero ayuda", "negation_guard"),
+            ("No necesito ayuda", "negation_guard"),
+            ("No me digas la cola", "negation_guard"),
+            ("Pausa la música, mejor no", "trailing_cancel_guard"),
+            ("No pauses la música", "negation_guard"),
+        ]
+        mp = AsyncMock()
+        handler = VoiceCommandHandler(bot=None, music_player=mp)
+        for phrase, expected_stage in negation_cases:
+            with self.subTest(phrase=phrase):
+                res, stage = self.ip.classify_with_diagnostics(phrase)
+                self.assertEqual(res["intent"], "unknown")
+                self.assertEqual(res["entities"], [])
+                self.assertEqual(stage, expected_stage)
+                await handler.handle_voice_command(1, 10, res["intent"], res["entities"], phrase)
+        self.assertEqual(mp.play_song.await_count, 0)
+        self.assertEqual(mp.pause.await_count, 0)
+        self.assertEqual(mp.skip.await_count, 0)
+        self.assertEqual(mp.skip_song.await_count, 0)
+
+    async def test_eje_a_protected_music_titles_and_exact_entities(self):
+        title_cases = [
+            ("Pon la canción Enséñame", "enséñame"),
+            ("Pon la canción de la lista", "de la lista"),
+            ("Pon la canción Ayúdame", "ayúdame"),
+            ("Reproduce Comandos", "comandos"),
+            ("Pon la canción La Cola", "la cola"),
+            ("Reproduce Siguiente Canción", "siguiente canción"),
+            ("Pon la canción No Me Olvides", "no me olvides"),
+            ("Reproduce Qué Sigue", "qué sigue"),
+        ]
+        mp_handler = AsyncMock()
+        mp_srv = AsyncMock()
+        handler = VoiceCommandHandler(bot=None, music_player=mp_handler)
+        srv_handler = VoiceCommandHandler(bot=None, music_player=mp_srv)
+        fake_player = MusicPlayer.__new__(MusicPlayer)
+        fake_player.play_song = AsyncMock(return_value="playing")
+        fake_player._notify_user = AsyncMock()
+
+        with (
+            patch.object(transcription_server, "intent_processor", self.ip),
+            patch.object(transcription_server, "voice_command_handler", srv_handler),
+        ):
+            for phrase, expected_song in title_cases:
+                with self.subTest(phrase=phrase):
+                    res, stage = self.ip.classify_with_diagnostics(phrase)
+                    self.assertEqual(res["intent"], "play_song")
+                    self.assertEqual(res["entities"], [{"type": "song", "value": expected_song}])
+                    self.assertEqual(stage, "matched_play_song")
+                    srv_res = await transcription_server._process_and_handle(
+                        1, 10, phrase, threading.Event(), threading.Lock(), {}
+                    )
+                    self.assertEqual(srv_res["status"], "executed")
+                    self.assertEqual(srv_res["intent"], "play_song")
+                    await handler.handle_voice_command(
+                        1, 10, res["intent"], res["entities"], phrase
+                    )
+                    await fake_player._process_basic_voice_command(
+                        10, 1, res["intent"], res["entities"]
+                    )
+
+        self.assertEqual(
+            [c.args[0] for c in mp_handler.play_song.await_args_list],
+            [s for _, s in title_cases],
+        )
+        self.assertEqual(
+            [c.args[0] for c in mp_srv.play_song.await_args_list],
+            [s for _, s in title_cases],
+        )
+        self.assertEqual(
+            [c.args[0] for c in fake_player.play_song.await_args_list],
+            [s for _, s in title_cases],
+        )
