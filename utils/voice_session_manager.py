@@ -817,6 +817,35 @@ class VoiceSessionManager:
             return True
         return gate.is_user_authorized_on_current_transport(user_id)
 
+    def snapshot_voice_transport_metrics(
+        self,
+        guild_id: int,
+        *,
+        user_id: int | None = None,
+        voice_client: Any = None,
+    ) -> Any | None:
+        """Instantánea no destructiva de contadores de transporte (sin PII ni SSRC)."""
+        vc = voice_client if voice_client is not None else self.voice_clients.get(guild_id)
+        gate = self._get_transport_gate(vc)
+        if gate is None or not hasattr(gate, "snapshot_metrics"):
+            return None
+        return gate.snapshot_metrics(user_id)
+
+    def set_voice_transport_diagnostics_enabled(
+        self,
+        guild_id: int,
+        enabled: bool,
+        *,
+        voice_client: Any = None,
+    ) -> bool:
+        """Activa o desactiva el seguimiento diagnóstico por usuario en el gate vigente."""
+        vc = voice_client if voice_client is not None else self.voice_clients.get(guild_id)
+        gate = self._get_transport_gate(vc)
+        if gate is None or not hasattr(gate, "set_diagnostics_enabled"):
+            return False
+        gate.set_diagnostics_enabled(enabled)
+        return True
+
     def revoke_voice_user_sync(
         self,
         guild_id: int,

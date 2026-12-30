@@ -45,9 +45,41 @@ from utils.stt_backends import (
     resolve_stt_backend_name,
     sanitize_stt_error,
 )
-from utils.transcript_guard import evaluate_transcript
+from utils.transcript_guard import evaluate_transcript, safe_finite_float
 
 logger = logging.getLogger("musicbot.stt_queue")
+
+
+def _summarize_segment_metadata(
+    resp: STTBackendResponse,
+) -> tuple[float | None, float | None, float | None, int]:
+    """Resume metadatos numéricos de decodificador sin retener texto literal."""
+    seg_meta = getattr(resp, "segment_metadata", ()) or ()
+    seg_count = int(getattr(resp, "segments_count", 0) or len(seg_meta))
+    avg_lp = safe_finite_float(getattr(resp, "avg_logprob", None))
+    max_comp: float | None = None
+    nsp_num = 0.0
+    nsp_den = 0.0
+    nsp_vals: list[float] = []
+    for seg in seg_meta:
+        c = safe_finite_float(getattr(seg, "compression_ratio", None))
+        if c is not None and (max_comp is None or c > max_comp):
+            max_comp = c
+        nsp = safe_finite_float(getattr(seg, "no_speech_prob", None))
+        if nsp is not None:
+            w = float(max(0, int(getattr(seg, "text_len", 0) or 0)))
+            if w > 0.0:
+                nsp_num += nsp * w
+                nsp_den += w
+            nsp_vals.append(nsp)
+    weighted_nsp: float | None
+    if nsp_den > 0.0:
+        weighted_nsp = nsp_num / nsp_den
+    elif nsp_vals:
+        weighted_nsp = sum(nsp_vals) / len(nsp_vals)
+    else:
+        weighted_nsp = None
+    return avg_lp, weighted_nsp, max_comp, seg_count
 
 
 class STTStatus(str, Enum):
@@ -76,6 +108,10 @@ class STTResult:
     backend: str = ""
     language_probability: float | None = None
     anomaly_reason: str | None = None
+    avg_logprob: float | None = None
+    no_speech_prob: float | None = None
+    compression_ratio: float | None = None
+    segments_count: int = 0
 
 
 @dataclass
@@ -1045,6 +1081,7 @@ class STTQueueManager:
                 text = str(resp.text or "").strip()
                 lang = str(resp.language or job.language or "unknown")
                 cleaned = text.lower().strip(" .,!?")
+                meta_lp, meta_nsp, meta_comp, meta_segs = _summarize_segment_metadata(resp)
                 if not text or len(cleaned) < job.min_chars or cleaned in job.hallucination_set:
                     if not job.future.done():
                         job.future.set_result(
@@ -1060,6 +1097,10 @@ class STTQueueManager:
                                 total_s=total_s,
                                 backend=resp.backend_name,
                                 language_probability=resp.language_probability,
+                                avg_logprob=meta_lp,
+                                no_speech_prob=meta_nsp,
+                                compression_ratio=meta_comp,
+                                segments_count=meta_segs,
                             )
                         )
                     continue
@@ -1097,6 +1138,10 @@ class STTQueueManager:
                                     language_probability=resp.language_probability,
                                     error=STTErrorCode.ANOMALOUS_TRANSCRIPT.value,
                                     anomaly_reason=guard_dec.reason,
+                                    avg_logprob=meta_lp,
+                                    no_speech_prob=meta_nsp,
+                                    compression_ratio=meta_comp,
+                                    segments_count=meta_segs,
                                 )
                             )
                         continue
@@ -1116,6 +1161,10 @@ class STTQueueManager:
                             total_s=total_s,
                             backend=resp.backend_name,
                             language_probability=resp.language_probability,
+                            avg_logprob=meta_lp,
+                            no_speech_prob=meta_nsp,
+                            compression_ratio=meta_comp,
+                            segments_count=meta_segs,
                         )
                     )
 

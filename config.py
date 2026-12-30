@@ -68,6 +68,9 @@ STT_VAD_FILTER = os.getenv('STT_VAD_FILTER', 'false').strip().lower() == 'true'
 STT_LOCAL_FILES_ONLY = os.getenv('STT_LOCAL_FILES_ONLY', 'false').strip().lower() == 'true'
 STT_DOWNLOAD_ROOT = os.getenv('STT_DOWNLOAD_ROOT', '').strip() or None
 
+# ─── Telemetría diagnóstica de voz (opcional, desactivada por defecto) ───────
+VOICE_TELEMETRY_ENABLED = os.getenv('VOICE_TELEMETRY_ENABLED', 'false').strip().lower() == 'true'
+
 # Configuración de base de datos
 DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///musicbot.db') #direccion de la base de datos
 

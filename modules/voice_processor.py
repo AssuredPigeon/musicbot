@@ -24,6 +24,7 @@ import config
 from utils.audio_utils import save_audio_to_file, zero_numpy_array
 from utils.stt_queue import STTStatus, stt_queue_manager
 from utils.transcript_guard import evaluate_transcript
+from utils.voice_telemetry import UtteranceTelemetryContext, emit_utterance_telemetry
 from modules.intent_processor import IntentProcessor
 
 logger = logging.getLogger('musicbot.voice')
@@ -278,12 +279,18 @@ async def process_audio_array(
     *,
     language: str = "es",
     is_cancelled_cb: Callable[[], bool] | None = None,
+    telemetry_ctx: UtteranceTelemetryContext | None = None,
 ) -> dict | None:
     """
     Pipeline en RAM (sin archivos temporales cuando STT local está activo):
     float32 mono 16 kHz -> STTQueueManager -> intent + entities.
     """
     tmp_path: str | None = None
+    stt_status_label = "api"
+    stt_qwait_ms: float | None = None
+    stt_load_ms: float | None = None
+    stt_inf_ms: float | None = None
+    stt_total_ms: float | None = None
     try:
         if is_cancelled_cb is not None and is_cancelled_cb():
             return None
@@ -301,6 +308,7 @@ async def process_audio_array(
                 is_cancelled_cb=is_cancelled_cb,
                 audio_duration_s=duration_s,
             )
+            stt_status_label = "ok" if transcription else "empty_or_error"
         else:
             result = await stt_queue_manager.transcribe(
                 audio_array,
@@ -313,6 +321,11 @@ async def process_audio_array(
                 is_cancelled_cb=is_cancelled_cb,
                 guard_profile="voice",
             )
+            stt_status_label = result.status.value
+            stt_qwait_ms = max(0.0, float(result.queue_wait_s) * 1000.0)
+            stt_load_ms = max(0.0, float(result.model_load_s) * 1000.0)
+            stt_inf_ms = max(0.0, float(result.inference_s) * 1000.0)
+            stt_total_ms = max(0.0, float(result.total_s) * 1000.0)
             if result.status == STTStatus.OK:
                 transcription = result.text
             else:
@@ -343,6 +356,16 @@ async def process_audio_array(
 
         if not _is_valid_transcription(transcription, duration_s=duration_s):
             logger.info("Transcripción inválida o vacía para usuario %s.", user_id)
+            if telemetry_ctx is not None:
+                emit_utterance_telemetry(
+                    telemetry_ctx,
+                    stt_status=stt_status_label,
+                    stt_queue_wait_ms=stt_qwait_ms,
+                    stt_model_load_ms=stt_load_ms,
+                    stt_inference_ms=stt_inf_ms,
+                    stt_total_ms=stt_total_ms,
+                    intent="none",
+                )
             return None
 
         logger.info("[Usuario %s] Transcripción recibida (len=%d).", user_id, len(transcription or ""))
@@ -353,6 +376,16 @@ async def process_audio_array(
             intent_result["intent"],
             len(intent_result["entities"]),
         )
+        if telemetry_ctx is not None:
+            emit_utterance_telemetry(
+                telemetry_ctx,
+                stt_status=stt_status_label,
+                stt_queue_wait_ms=stt_qwait_ms,
+                stt_model_load_ms=stt_load_ms,
+                stt_inference_ms=stt_inf_ms,
+                stt_total_ms=stt_total_ms,
+                intent=intent_result["intent"],
+            )
         return {
             "transcription": transcription,
             "intent": intent_result["intent"],
@@ -383,8 +416,13 @@ async def capture_and_process_voice(
             audio_array = await capture_arr_fn(user_id, is_cancelled_cb=is_cancelled_cb)
             if audio_array is None:
                 return None
+            pop_tel_fn = getattr(voice_receiver, "pop_last_utterance_telemetry", None)
+            telemetry_ctx = pop_tel_fn(user_id) if callable(pop_tel_fn) else None
             result = await process_audio_array(
-                audio_array, user_id, is_cancelled_cb=is_cancelled_cb
+                audio_array,
+                user_id,
+                is_cancelled_cb=is_cancelled_cb,
+                telemetry_ctx=telemetry_ctx,
             )
             if not result:
                 return None

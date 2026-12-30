@@ -28,6 +28,8 @@ from typing import Any, Callable, Sequence
 
 import discord.voice_state as vs
 
+from utils.voice_telemetry import TransportMetricsSnapshot, is_voice_telemetry_enabled
+
 logger = logging.getLogger("musicbot.voice_transport_gate")
 
 RTP_SEQ_MOD = 1 << 16
@@ -973,6 +975,27 @@ def reset_ssrc_decoder_safe(
 # ──────────────────────────────────────────────────────────────
 
 
+class _UserTransportDiag:
+    __slots__ = (
+        "consent_gen",
+        "auth_mono_s",
+        "first_authorized_pkt_mono_s",
+        "forwarded_packets",
+        "forwarded_bytes",
+        "dropped_policy_counts",
+        "dropped_post_reset",
+    )
+
+    def __init__(self, consent_gen: int, auth_mono_s: float) -> None:
+        self.consent_gen = int(consent_gen)
+        self.auth_mono_s = float(auth_mono_s)
+        self.first_authorized_pkt_mono_s: float | None = None
+        self.forwarded_packets: int = 0
+        self.forwarded_bytes: int = 0
+        self.dropped_policy_counts: dict[str, int] = {}
+        self.dropped_post_reset: int = 0
+
+
 class ConsentTransportGate:
     """Único listener permanente de BarrierSocketReader.
 
@@ -990,6 +1013,7 @@ class ConsentTransportGate:
         max_tracked_ssrcs: int = MAX_TRACKED_SSRCS,
         max_tracked_users: int = MAX_TRACKED_USERS,
         session_token: int = 0,
+        diagnostics_enabled: bool | None = None,
     ) -> None:
         self._reader = reader
         self._ssrc_to_id: dict[int, int] = ssrc_to_id if ssrc_to_id is not None else {}
@@ -1041,7 +1065,47 @@ class ConsentTransportGate:
         self.evicted_users: int = 0
         self.ssrc_reassignments: int = 0
 
+        self._diagnostics_enabled: bool = (
+            is_voice_telemetry_enabled()
+            if diagnostics_enabled is None
+            else bool(diagnostics_enabled)
+        )
+        self._user_diag: dict[int, _UserTransportDiag] = {}
+
         self._reader.register(self._on_socket_datagram)
+
+    def set_diagnostics_enabled(self, enabled: bool) -> None:
+        """Habilita o deshabilita el seguimiento diagnóstico por usuario (limpia al desactivar)."""
+        with self._lock:
+            self._diagnostics_enabled = bool(enabled)
+            if not self._diagnostics_enabled:
+                self._user_diag.clear()
+
+    def snapshot_metrics(self, user_id: int | None = None) -> TransportMetricsSnapshot:
+        """Devuelve una instantánea inmutable y no destructiva de contadores (sin PII ni SSRC)."""
+        now_s = time.monotonic()
+        with self._lock:
+            ud = self._user_diag.get(user_id) if user_id is not None else None
+            return TransportMetricsSnapshot(
+                captured_mono_s=now_s,
+                forwarded_packets=self.forwarded_packets,
+                dropped_unknown_ssrc=self.dropped_unknown_ssrc,
+                dropped_unauthorized=self.dropped_unauthorized,
+                dropped_policy_counts=dict(self.dropped_policy_counts),
+                dropped_post_reset_revalidation=self.dropped_post_reset_revalidation,
+                dropped_ssrc_cap_saturated=self.dropped_ssrc_cap_saturated,
+                reset_attempts=self.reset_attempts,
+                reset_completed=self.reset_completed,
+                reset_skipped_stale=self.reset_skipped_stale,
+                ssrc_reassignments=self.ssrc_reassignments,
+                user_consent_gen=ud.consent_gen if ud is not None else self._user_consent_gen.get(user_id, 0) if user_id is not None else 0,
+                user_auth_mono_s=ud.auth_mono_s if ud is not None else None,
+                user_first_authorized_pkt_mono_s=ud.first_authorized_pkt_mono_s if ud is not None else None,
+                user_forwarded_packets=ud.forwarded_packets if ud is not None else 0,
+                user_forwarded_bytes=ud.forwarded_bytes if ud is not None else 0,
+                user_dropped_policy_counts=dict(ud.dropped_policy_counts) if ud is not None else {},
+                user_dropped_post_reset=ud.dropped_post_reset if ud is not None else 0,
+            )
 
     def bind_ssrc_map(self, ssrc_to_id: dict[int, int]) -> None:
         """Vincula el diccionario vivo _ssrc_to_id de VoiceRecvClient (P0.17-E)."""
@@ -1120,6 +1184,7 @@ class ConsentTransportGate:
             self._user_text_channel.clear()
             self._user_active_auth_req_id.clear()
             self._user_active_auth_cgen.clear()
+            self._user_diag.clear()
             for uid in prev_users:
                 self._bump_user_control_gen_locked(uid)
                 self._user_consent_gen[uid] = self._user_consent_gen.get(uid, 0) + 1
@@ -1136,6 +1201,7 @@ class ConsentTransportGate:
             self._user_text_channel.clear()
             self._user_active_auth_req_id.clear()
             self._user_active_auth_cgen.clear()
+            self._user_diag.clear()
             for uid in prev_users:
                 self._bump_user_control_gen_locked(uid)
                 self._user_consent_gen[uid] = self._user_consent_gen.get(uid, 0) + 1
@@ -1160,6 +1226,7 @@ class ConsentTransportGate:
             self._user_text_channel.clear()
             self._user_active_auth_req_id.clear()
             self._user_active_auth_cgen.clear()
+            self._user_diag.clear()
             for uid in prev_users:
                 self._bump_user_control_gen_locked(uid)
                 self._user_consent_gen[uid] = self._user_consent_gen.get(uid, 0) + 1
@@ -1459,6 +1526,7 @@ class ConsentTransportGate:
         self._user_text_channel.pop(user_id, None)
         self._user_active_auth_req_id.pop(user_id, None)
         self._user_active_auth_cgen.pop(user_id, None)
+        self._user_diag.pop(user_id, None)
         self._user_consent_gen[user_id] = self._user_consent_gen.get(user_id, 0) + 1
         pending_resets: list[tuple[int, int | None, int]] = []
         for ssrc in self._snapshot_user_ssrcs_locked(user_id):
@@ -1521,6 +1589,11 @@ class ConsentTransportGate:
                         self._user_consent_gen[user_id] = (
                             self._user_consent_gen.get(user_id, 0) + 1
                         )
+                        if self._diagnostics_enabled:
+                            self._user_diag[user_id] = _UserTransportDiag(
+                                self._user_consent_gen[user_id],
+                                time.monotonic(),
+                            )
 
                         for ssrc in self._snapshot_user_ssrcs_locked(user_id):
                             last_user = self._last_mapped_user_by_ssrc.get(ssrc)
@@ -1802,6 +1875,12 @@ class ConsentTransportGate:
                         self.dropped_policy_counts[reason] = (
                             self.dropped_policy_counts.get(reason, 0) + 1
                         )
+                        if self._diagnostics_enabled:
+                            ud = self._user_diag.get(user_id)
+                            if ud is not None:
+                                ud.dropped_policy_counts[reason] = (
+                                    ud.dropped_policy_counts.get(reason, 0) + 1
+                                )
                     else:
                         should_forward = True
                         downstream_cb = self._downstream_cb
@@ -1824,6 +1903,10 @@ class ConsentTransportGate:
             if not reset_ok:
                 with self._lock:
                     self.dropped_post_reset_revalidation += 1
+                    if self._diagnostics_enabled and snap_uid is not None:
+                        ud = self._user_diag.get(snap_uid)
+                        if ud is not None and ud.consent_gen == snap_cgen:
+                            ud.dropped_post_reset += 1
                 return
             with self._lock:
                 still_valid = (
@@ -1839,12 +1922,23 @@ class ConsentTransportGate:
                 )
                 if not still_valid:
                     self.dropped_post_reset_revalidation += 1
+                    if self._diagnostics_enabled and snap_uid is not None:
+                        ud = self._user_diag.get(snap_uid)
+                        if ud is not None and ud.consent_gen == snap_cgen:
+                            ud.dropped_post_reset += 1
                     return
                 downstream_cb = self._downstream_cb
 
         if downstream_cb is not None:
             with self._lock:
                 self.forwarded_packets += 1
+                if self._diagnostics_enabled and snap_uid is not None:
+                    ud = self._user_diag.get(snap_uid)
+                    if ud is not None and ud.consent_gen == snap_cgen:
+                        ud.forwarded_packets += 1
+                        ud.forwarded_bytes += len(data)
+                        if ud.first_authorized_pkt_mono_s is None:
+                            ud.first_authorized_pkt_mono_s = time.monotonic()
             downstream_cb(data)
 
 

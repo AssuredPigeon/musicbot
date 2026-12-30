@@ -22,6 +22,10 @@ from utils.audio_utils import (
     compute_frame_energy,
     zero_bytearray,
 )
+from utils.voice_telemetry import (
+    UtteranceSegmentationDiagnostics,
+    is_voice_telemetry_enabled,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -167,6 +171,7 @@ class SegmentedUtterance:
     voiced_bytes: int
     duration_s: float
     created_at: float
+    diagnostics: UtteranceSegmentationDiagnostics | None = None
 
     def wipe(self) -> None:
         """Sobrescribe best-effort el buffer mutable de la emisión con 0x00 y lo vacía."""
@@ -188,6 +193,19 @@ class _UserSegmentState:
         "last_voice_ts",
         "last_pkt_ts",
         "silence_frames_count",
+        "diag_utt_start_mono_s",
+        "diag_voiced_frames",
+        "diag_silent_frames",
+        "diag_temporal_gaps",
+        "diag_max_temporal_gap_ms",
+        "diag_dtx_inferred_gaps",
+        "diag_onset_confirmed_frames",
+        "diag_onset_discarded_dtx_frames",
+        "diag_onset_moved_preroll_frames",
+        "diag_preroll_frames_used",
+        "diag_preroll_bytes_used",
+        "diag_noise_spikes_base",
+        "diag_false_triggers_base",
     )
 
     def __init__(self, pre_roll_maxlen: int) -> None:
@@ -205,6 +223,32 @@ class _UserSegmentState:
         self.last_voice_ts: float = 0.0
         self.last_pkt_ts: float = 0.0
         self.silence_frames_count: int = 0
+        self.diag_utt_start_mono_s: float = 0.0
+        self.diag_voiced_frames: int = 0
+        self.diag_silent_frames: int = 0
+        self.diag_temporal_gaps: int = 0
+        self.diag_max_temporal_gap_ms: float = 0.0
+        self.diag_dtx_inferred_gaps: int = 0
+        self.diag_onset_confirmed_frames: int = 0
+        self.diag_onset_discarded_dtx_frames: int = 0
+        self.diag_onset_moved_preroll_frames: int = 0
+        self.diag_preroll_frames_used: int = 0
+        self.diag_preroll_bytes_used: int = 0
+        self.diag_noise_spikes_base: int = 0
+        self.diag_false_triggers_base: int = 0
+
+    def reset_diag_counters(self) -> None:
+        self.diag_utt_start_mono_s = 0.0
+        self.diag_voiced_frames = 0
+        self.diag_silent_frames = 0
+        self.diag_temporal_gaps = 0
+        self.diag_max_temporal_gap_ms = 0.0
+        self.diag_dtx_inferred_gaps = 0
+        self.diag_onset_confirmed_frames = 0
+        self.diag_onset_discarded_dtx_frames = 0
+        self.diag_onset_moved_preroll_frames = 0
+        self.diag_preroll_frames_used = 0
+        self.diag_preroll_bytes_used = 0
 
 
 def _zero_and_clear_items(items: Any) -> int:
@@ -228,11 +272,21 @@ class AudioSegmenter:
       - Sobrescritura best-effort con 0x00 al descartar, emitir, revocar o limpiar.
     """
 
-    def __init__(self, config: EndpointingConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: EndpointingConfig | None = None,
+        *,
+        diagnostics_enabled: bool | None = None,
+    ) -> None:
         self.config: EndpointingConfig = config or VOICE_COMMANDS_ENDPOINTING_CONFIG
         self._lock = threading.Lock()
         self._users: dict[int, _UserSegmentState] = {}
         self._generations: dict[int, int] = {}
+        self._diagnostics_enabled: bool = (
+            is_voice_telemetry_enabled()
+            if diagnostics_enabled is None
+            else bool(diagnostics_enabled)
+        )
 
         # Contadores observacionales sin contenido de audio ni transcripciones
         self.voiced_packets: int = 0
@@ -245,11 +299,20 @@ class AudioSegmenter:
         self.emitted_utterances: int = 0
         self.energy_max: float = 0.0
 
+    def set_diagnostics_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._diagnostics_enabled = bool(enabled)
+            if not self._diagnostics_enabled:
+                for st in self._users.values():
+                    st.reset_diag_counters()
+
     def _get_or_create_user_locked(self, user_id: int) -> _UserSegmentState:
         st = self._users.get(user_id)
         if st is None:
             st = _UserSegmentState(self.config.pre_roll_frames)
             st.generation = self._generations.get(user_id, 0)
+            st.diag_noise_spikes_base = self.noise_spikes_rejected
+            st.diag_false_triggers_base = self.false_triggers_dropped
             self._users[user_id] = st
         return st
 
@@ -390,6 +453,7 @@ class AudioSegmenter:
         reason: str,
         now: float,
     ) -> SegmentedUtterance | None:
+        trailing_discarded = len(st.trailing_silence)
         # Al cerrar emisión por silencio/DTX/duración, descartar la cola de silencio final con 0x00
         if st.trailing_silence:
             freed = _zero_and_clear_items(st.trailing_silence)
@@ -405,6 +469,8 @@ class AudioSegmenter:
             st.in_speech = False
             st.last_voice_ts = 0.0
             st.silence_frames_count = 0
+            if self._diagnostics_enabled:
+                st.reset_diag_counters()
             return None
 
         pcm = bytearray()
@@ -420,14 +486,50 @@ class AudioSegmenter:
         st.silence_frames_count = 0
 
         safe_voiced = min(voiced_bytes, len(pcm))
+        bps = float(self.config.bytes_per_second)
+        dur_s = len(pcm) / bps
+        diag: UtteranceSegmentationDiagnostics | None = None
+        if self._diagnostics_enabled:
+            noise_delta = max(0, self.noise_spikes_rejected - st.diag_noise_spikes_base)
+            false_delta = max(0, self.false_triggers_dropped - st.diag_false_triggers_base)
+            st.diag_noise_spikes_base = self.noise_spikes_rejected
+            st.diag_false_triggers_base = self.false_triggers_dropped
+            pre_roll_ms_used = (st.diag_preroll_bytes_used / bps) * 1000.0 if bps > 0 else 0.0
+            diag = UtteranceSegmentationDiagnostics(
+                voiced_frames=st.diag_voiced_frames,
+                silent_frames=st.diag_silent_frames,
+                trailing_silence_discarded_frames=trailing_discarded,
+                temporal_gap_count=st.diag_temporal_gaps,
+                max_temporal_gap_ms=st.diag_max_temporal_gap_ms,
+                dtx_inferred_gap_count=st.diag_dtx_inferred_gaps,
+                dtx_observed_available=False,
+                onset_confirmed_frames=st.diag_onset_confirmed_frames,
+                onset_discarded_dtx_frames=st.diag_onset_discarded_dtx_frames,
+                onset_moved_to_preroll_frames=st.diag_onset_moved_preroll_frames,
+                pre_roll_frames_used=st.diag_preroll_frames_used,
+                pre_roll_bytes_used=st.diag_preroll_bytes_used,
+                pre_roll_ms_used=pre_roll_ms_used,
+                noise_spikes_rejected_delta=noise_delta,
+                false_triggers_dropped_delta=false_delta,
+                close_reason=reason,
+                duration_s=dur_s,
+                voiced_s=safe_voiced / bps if bps > 0 else 0.0,
+                voiced_bytes=safe_voiced,
+                total_bytes=len(pcm),
+                utterance_start_mono_s=st.diag_utt_start_mono_s,
+                utterance_close_mono_s=now,
+            )
+            st.reset_diag_counters()
+
         utt = SegmentedUtterance(
             user_id=user_id,
             generation=st.generation,
             pcm_data=pcm,
             close_reason=reason,
             voiced_bytes=safe_voiced,
-            duration_s=len(pcm) / float(self.config.bytes_per_second),
+            duration_s=dur_s,
             created_at=now,
+            diagnostics=diag,
         )
         return self._enqueue_utterance_locked(st, utt)
 
@@ -477,9 +579,17 @@ class AudioSegmenter:
 
             if is_dtx_gap:
                 self.dtx_gap_count += 1
+                if self._diagnostics_enabled:
+                    gap_ms = max(0.0, (now - st.last_pkt_ts) * 1000.0)
+                    st.diag_temporal_gaps += 1
+                    st.diag_dtx_inferred_gaps += 1
+                    if gap_ms > st.diag_max_temporal_gap_ms:
+                        st.diag_max_temporal_gap_ms = gap_ms
                 self._prune_pre_roll_locked(st, now)
                 # Un onset incompleto antes del hueco DTX no debe mezclarse con voz nueva
                 if not st.in_speech and st.onset_buf:
+                    if self._diagnostics_enabled:
+                        st.diag_onset_discarded_dtx_frames += len(st.onset_buf)
                     self.noise_spikes_rejected += 1
                     _zero_and_clear_items(st.onset_buf)
             st.last_pkt_ts = now
@@ -514,6 +624,18 @@ class AudioSegmenter:
                         st.in_speech = True
                         st.silence_frames_count = 0
                         self._prune_pre_roll_locked(st, now)
+                        if self._diagnostics_enabled:
+                            pre_n = len(st.pre_roll)
+                            pre_bytes = sum(len(pba) for _, pba in st.pre_roll)
+                            onset_n = len(st.onset_buf)
+                            st.diag_utt_start_mono_s = (
+                                st.pre_roll[0][0] if pre_n > 0 else st.onset_buf[0][0]
+                            )
+                            st.diag_preroll_frames_used = pre_n
+                            st.diag_preroll_bytes_used = pre_bytes
+                            st.diag_onset_confirmed_frames = onset_n
+                            st.diag_silent_frames += pre_n
+                            st.diag_voiced_frames += onset_n
                         for pts, pba in st.pre_roll:
                             st.active_packets.append((pts, pba, False))
                             st.active_bytes += len(pba)
@@ -526,6 +648,8 @@ class AudioSegmenter:
                         st.last_voice_ts = now
                 else:
                     if st.onset_buf:
+                        if self._diagnostics_enabled:
+                            st.diag_onset_moved_preroll_frames += len(st.onset_buf)
                         self.noise_spikes_rejected += 1
                         for ots, oba in st.onset_buf:
                             self._append_pre_roll_locked(st, ots, oba)
@@ -542,6 +666,10 @@ class AudioSegmenter:
                         # El nuevo paquete inicia limpiamente la siguiente evaluación
                         if self.config.onset_min_frames == 1:
                             st.in_speech = True
+                            if self._diagnostics_enabled:
+                                st.diag_utt_start_mono_s = now
+                                st.diag_onset_confirmed_frames = 1
+                                st.diag_voiced_frames = 1
                             st.active_packets.append((now, chunk, True))
                             st.active_bytes += len(chunk)
                             st.voiced_bytes += len(chunk)
@@ -550,9 +678,13 @@ class AudioSegmenter:
                             st.onset_buf.append((now, chunk))
                     else:
                         if st.trailing_silence:
+                            if self._diagnostics_enabled:
+                                st.diag_silent_frames += len(st.trailing_silence)
                             for sts, sba in st.trailing_silence:
                                 st.active_packets.append((sts, sba, False))
                             st.trailing_silence.clear()
+                        if self._diagnostics_enabled:
+                            st.diag_voiced_frames += 1
                         st.active_packets.append((now, chunk, True))
                         st.active_bytes += len(chunk)
                         st.voiced_bytes += len(chunk)
@@ -638,15 +770,52 @@ class AudioSegmenter:
             st.last_voice_ts = 0.0
             st.silence_frames_count = 0
             if not pcm:
+                if self._diagnostics_enabled:
+                    st.reset_diag_counters()
                 return None
+            bps = float(self.config.bytes_per_second)
+            diag: UtteranceSegmentationDiagnostics | None = None
+            if self._diagnostics_enabled:
+                noise_delta = max(0, self.noise_spikes_rejected - st.diag_noise_spikes_base)
+                false_delta = max(0, self.false_triggers_dropped - st.diag_false_triggers_base)
+                st.diag_noise_spikes_base = self.noise_spikes_rejected
+                st.diag_false_triggers_base = self.false_triggers_dropped
+                pre_roll_ms_used = (st.diag_preroll_bytes_used / bps) * 1000.0 if bps > 0 else 0.0
+                safe_v = voiced_bytes or len(pcm)
+                diag = UtteranceSegmentationDiagnostics(
+                    voiced_frames=st.diag_voiced_frames,
+                    silent_frames=st.diag_silent_frames,
+                    trailing_silence_discarded_frames=0,
+                    temporal_gap_count=st.diag_temporal_gaps,
+                    max_temporal_gap_ms=st.diag_max_temporal_gap_ms,
+                    dtx_inferred_gap_count=st.diag_dtx_inferred_gaps,
+                    dtx_observed_available=False,
+                    onset_confirmed_frames=st.diag_onset_confirmed_frames,
+                    onset_discarded_dtx_frames=st.diag_onset_discarded_dtx_frames,
+                    onset_moved_to_preroll_frames=st.diag_onset_moved_preroll_frames,
+                    pre_roll_frames_used=st.diag_preroll_frames_used,
+                    pre_roll_bytes_used=st.diag_preroll_bytes_used,
+                    pre_roll_ms_used=pre_roll_ms_used,
+                    noise_spikes_rejected_delta=noise_delta,
+                    false_triggers_dropped_delta=false_delta,
+                    close_reason=reason,
+                    duration_s=len(pcm) / bps,
+                    voiced_s=safe_v / bps if bps > 0 else 0.0,
+                    voiced_bytes=safe_v,
+                    total_bytes=len(pcm),
+                    utterance_start_mono_s=st.diag_utt_start_mono_s,
+                    utterance_close_mono_s=now,
+                )
+                st.reset_diag_counters()
             return SegmentedUtterance(
                 user_id=user_id,
                 generation=st.generation,
                 pcm_data=pcm,
                 close_reason=reason,
                 voiced_bytes=voiced_bytes or len(pcm),
-                duration_s=len(pcm) / float(self.config.bytes_per_second),
+                duration_s=len(pcm) / bps,
                 created_at=now,
+                diagnostics=diag,
             )
 
     def pop_utterance(self, user_id: int) -> SegmentedUtterance | None:
