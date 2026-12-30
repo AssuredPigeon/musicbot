@@ -1144,13 +1144,17 @@ class VoiceReceiver:
                     if sess is not None:
                         t_delta = compute_transport_delta(sess.transport_prev, t_curr_pre)
                         t_valid = bool(t_delta.get("baseline_valid"))
+                        t_user_valid = bool(t_delta.get("user_attribution_valid"))
                         s_delta = compute_sink_delta(
                             sess.sink_prev,
                             s_curr_pre,
                             gate_user_fwd_pkts=(
-                                t_delta.get("gate_user_fwd_pkts") if t_valid else None
+                                t_delta.get("gate_user_fwd_pkts")
+                                if (t_valid and t_user_valid)
+                                else None
                             ),
                             transport_baseline_valid=t_valid,
+                            transport_user_attribution_valid=t_user_valid,
                         )
                         # P1.27: siempre avanzar la referencia (incluso si es None) para no
                         # arrastrar acumulados históricos entre ventanas tras un fallo intermedio.

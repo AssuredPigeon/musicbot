@@ -317,6 +317,7 @@ def _invalid_transport_delta(
     first_auth_rel_ms: float | None = None
     if (
         curr is not None
+        and curr.user_present
         and curr.user_auth_mono_s is not None
         and curr.user_first_authorized_pkt_mono_s is not None
     ):
@@ -327,6 +328,8 @@ def _invalid_transport_delta(
     return {
         "baseline_valid": False,
         "delta_status": status,
+        "user_attribution_valid": False,
+        "user_attribution_status": status,
         "gate_user_fwd_pkts": None,
         "gate_user_fwd_bytes": None,
         "gate_other_auth_fwd_pkts": None,
@@ -353,7 +356,7 @@ def compute_transport_delta(
     prev: TransportMetricsSnapshot | None,
     curr: TransportMetricsSnapshot | None,
 ) -> dict[str, Any]:
-    """Calcula deltas no destructivos sin asumir cero cuando falta baseline o cambia generación (P1.27)."""
+    """Calcula deltas no destructivos separando validez global y disponibilidad por usuario (P1.27)."""
     if curr is None:
         return _invalid_transport_delta("missing_current", None)
     if prev is None:
@@ -365,8 +368,8 @@ def compute_transport_delta(
     if prev.user_consent_gen != curr.user_consent_gen:
         return _invalid_transport_delta("generation_changed", curr)
 
-    # Verificar monotonicidad de todos los contadores globales y por usuario.
-    scalar_pairs = (
+    # Verificar monotonicidad de todos los contadores globales.
+    global_scalar_pairs = (
         (prev.forwarded_packets, curr.forwarded_packets),
         (prev.dropped_unknown_ssrc, curr.dropped_unknown_ssrc),
         (prev.dropped_unauthorized, curr.dropped_unauthorized),
@@ -376,29 +379,59 @@ def compute_transport_delta(
         (prev.reset_completed, curr.reset_completed),
         (prev.reset_skipped_stale, curr.reset_skipped_stale),
         (prev.ssrc_reassignments, curr.ssrc_reassignments),
-        (prev.user_forwarded_packets, curr.user_forwarded_packets),
-        (prev.user_forwarded_bytes, curr.user_forwarded_bytes),
-        (prev.user_dropped_post_reset, curr.user_dropped_post_reset),
     )
-    if any(c < p for p, c in scalar_pairs):
+    if any(c < p for p, c in global_scalar_pairs):
         return _invalid_transport_delta("counter_reset", curr)
 
-    user_policy_delta, user_pol_reset = _compute_dict_delta_checked(
-        prev.user_dropped_policy_counts, curr.user_dropped_policy_counts
-    )
     global_policy_delta, global_pol_reset = _compute_dict_delta_checked(
         prev.dropped_policy_counts, curr.dropped_policy_counts
     )
-    if user_pol_reset or global_pol_reset:
+    if global_pol_reset:
         return _invalid_transport_delta("counter_reset", curr)
 
-    global_fwd = curr.forwarded_packets - prev.forwarded_packets
-    user_fwd = curr.user_forwarded_packets - prev.user_forwarded_packets
-    user_fwd_bytes = curr.user_forwarded_bytes - prev.user_forwarded_bytes
-    other_auth_fwd: int | None = (global_fwd - user_fwd) if global_fwd >= user_fwd else None
+    # Separar disponibilidad de atribución individual respecto de la ventana global.
+    user_attribution_valid = False
+    user_attribution_status: str
+    user_fwd: int | None = None
+    user_fwd_bytes: int | None = None
+    other_auth_fwd: int | None = None
+    user_policy_delta: dict[str, int] | None = None
+    user_post_reset_delta: int | None = None
+
+    if not prev.user_present and not curr.user_present:
+        user_attribution_status = "user_absent_both"
+    elif not prev.user_present and curr.user_present:
+        user_attribution_status = "user_appeared"
+    elif prev.user_present and not curr.user_present:
+        user_attribution_status = "user_disappeared"
+    else:
+        user_scalar_pairs = (
+            (prev.user_forwarded_packets, curr.user_forwarded_packets),
+            (prev.user_forwarded_bytes, curr.user_forwarded_bytes),
+            (prev.user_dropped_post_reset, curr.user_dropped_post_reset),
+        )
+        if any(c < p for p, c in user_scalar_pairs):
+            return _invalid_transport_delta("counter_reset", curr)
+        user_pol_delta, user_pol_reset = _compute_dict_delta_checked(
+            prev.user_dropped_policy_counts, curr.user_dropped_policy_counts
+        )
+        if user_pol_reset:
+            return _invalid_transport_delta("counter_reset", curr)
+        global_fwd = curr.forwarded_packets - prev.forwarded_packets
+        user_fwd = curr.user_forwarded_packets - prev.user_forwarded_packets
+        user_fwd_bytes = curr.user_forwarded_bytes - prev.user_forwarded_bytes
+        other_auth_fwd = (global_fwd - user_fwd) if global_fwd >= user_fwd else None
+        user_policy_delta = user_pol_delta
+        user_post_reset_delta = curr.user_dropped_post_reset - prev.user_dropped_post_reset
+        user_attribution_valid = True
+        user_attribution_status = "ok"
 
     first_auth_rel_ms: float | None = None
-    if curr.user_auth_mono_s is not None and curr.user_first_authorized_pkt_mono_s is not None:
+    if (
+        curr.user_present
+        and curr.user_auth_mono_s is not None
+        and curr.user_first_authorized_pkt_mono_s is not None
+    ):
         first_auth_rel_ms = round(
             max(0.0, (curr.user_first_authorized_pkt_mono_s - curr.user_auth_mono_s) * 1000.0),
             3,
@@ -407,6 +440,8 @@ def compute_transport_delta(
     return {
         "baseline_valid": True,
         "delta_status": "ok",
+        "user_attribution_valid": user_attribution_valid,
+        "user_attribution_status": user_attribution_status,
         "gate_user_fwd_pkts": user_fwd,
         "gate_user_fwd_bytes": user_fwd_bytes,
         "gate_other_auth_fwd_pkts": other_auth_fwd,
@@ -414,7 +449,7 @@ def compute_transport_delta(
         "gate_global_unauth_drops": curr.dropped_unauthorized - prev.dropped_unauthorized,
         "gate_user_policy_drops": user_policy_delta,
         "gate_global_policy_drops": global_policy_delta,
-        "gate_user_post_reset_drops": curr.user_dropped_post_reset - prev.user_dropped_post_reset,
+        "gate_user_post_reset_drops": user_post_reset_delta,
         "gate_global_post_reset_drops": (
             curr.dropped_post_reset_revalidation - prev.dropped_post_reset_revalidation
         ),
@@ -438,6 +473,7 @@ def _invalid_sink_delta(
     first_pcm_rel_ms: float | None = None
     if (
         curr is not None
+        and curr.user_present
         and curr.user_auth_mono_s is not None
         and curr.user_first_pcm_mono_s is not None
     ):
@@ -448,6 +484,8 @@ def _invalid_sink_delta(
     return {
         "baseline_valid": False,
         "delta_status": status,
+        "user_attribution_valid": False,
+        "user_attribution_status": status,
         "sink_pcm_callbacks": None,
         "sink_pcm_bytes": None,
         "sink_pcm_duration_ms": None,
@@ -466,9 +504,10 @@ def compute_sink_delta(
     *,
     gate_user_fwd_pkts: int | None = None,
     transport_baseline_valid: bool = True,
+    transport_user_attribution_valid: bool = True,
     bytes_per_ms: float = DEFAULT_PCM_BYTES_PER_MS,
 ) -> dict[str, Any]:
-    """Calcula deltas no destructivos de entrega PCM validando baseline, sink y generación (P1.27)."""
+    """Calcula deltas no destructivos de entrega PCM separando validez global y por usuario (P1.27)."""
     if curr is None:
         return _invalid_sink_delta("missing_current", None)
     if prev is None:
@@ -478,23 +517,56 @@ def compute_sink_delta(
     if prev.user_generation != curr.user_generation:
         return _invalid_sink_delta("generation_changed", curr)
 
-    scalar_pairs = (
+    global_scalar_pairs = (
         (prev.dropped_no_user, curr.dropped_no_user),
         (prev.dropped_cleaned_up, curr.dropped_cleaned_up),
         (prev.dropped_empty_pcm, curr.dropped_empty_pcm),
         (prev.dropped_unauthorized, curr.dropped_unauthorized),
-        (prev.user_pcm_callbacks, curr.user_pcm_callbacks),
-        (prev.user_pcm_bytes, curr.user_pcm_bytes),
     )
-    if any(c < p for p, c in scalar_pairs):
+    if any(c < p for p, c in global_scalar_pairs):
         return _invalid_sink_delta("counter_reset", curr)
 
-    pcm_cb = curr.user_pcm_callbacks - prev.user_pcm_callbacks
-    pcm_bytes = curr.user_pcm_bytes - prev.user_pcm_bytes
-    pcm_dur_ms = round(pcm_bytes / bytes_per_ms, 3) if bytes_per_ms > 0 else 0.0
+    user_attribution_valid = False
+    user_attribution_status: str
+    pcm_cb: int | None = None
+    pcm_bytes: int | None = None
+    pcm_dur_ms: float | None = None
+    rtp_to_pcm_cb_diff: int | None = None
+
+    if not prev.user_present and not curr.user_present:
+        user_attribution_status = "user_absent_both"
+    elif not prev.user_present and curr.user_present:
+        user_attribution_status = "user_appeared"
+    elif prev.user_present and not curr.user_present:
+        user_attribution_status = "user_disappeared"
+    else:
+        user_scalar_pairs = (
+            (prev.user_pcm_callbacks, curr.user_pcm_callbacks),
+            (prev.user_pcm_bytes, curr.user_pcm_bytes),
+        )
+        if any(c < p for p, c in user_scalar_pairs):
+            return _invalid_sink_delta("counter_reset", curr)
+        pcm_cb = curr.user_pcm_callbacks - prev.user_pcm_callbacks
+        pcm_bytes = curr.user_pcm_bytes - prev.user_pcm_bytes
+        pcm_dur_ms = round(pcm_bytes / bytes_per_ms, 3) if bytes_per_ms > 0 else 0.0
+        rtp_to_pcm_cb_diff = (
+            (gate_user_fwd_pkts - pcm_cb)
+            if (
+                transport_baseline_valid
+                and transport_user_attribution_valid
+                and gate_user_fwd_pkts is not None
+            )
+            else None
+        )
+        user_attribution_valid = True
+        user_attribution_status = "ok"
 
     first_pcm_rel_ms: float | None = None
-    if curr.user_auth_mono_s is not None and curr.user_first_pcm_mono_s is not None:
+    if (
+        curr.user_present
+        and curr.user_auth_mono_s is not None
+        and curr.user_first_pcm_mono_s is not None
+    ):
         first_pcm_rel_ms = round(
             max(0.0, (curr.user_first_pcm_mono_s - curr.user_auth_mono_s) * 1000.0),
             3,
@@ -506,15 +578,12 @@ def compute_sink_delta(
         "empty_pcm": curr.dropped_empty_pcm - prev.dropped_empty_pcm,
         "unauthorized": curr.dropped_unauthorized - prev.dropped_unauthorized,
     }
-    rtp_to_pcm_cb_diff: int | None = (
-        (gate_user_fwd_pkts - pcm_cb)
-        if (transport_baseline_valid and gate_user_fwd_pkts is not None)
-        else None
-    )
 
     return {
         "baseline_valid": True,
         "delta_status": "ok",
+        "user_attribution_valid": user_attribution_valid,
+        "user_attribution_status": user_attribution_status,
         "sink_pcm_callbacks": pcm_cb,
         "sink_pcm_bytes": pcm_bytes,
         "sink_pcm_duration_ms": pcm_dur_ms,
@@ -623,11 +692,13 @@ def emit_session_telemetry(
     try:
         t_delta = compute_transport_delta(transport_start, transport_end)
         t_valid = bool(t_delta.get("baseline_valid"))
+        t_user_valid = bool(t_delta.get("user_attribution_valid"))
         s_delta = compute_sink_delta(
             sink_start,
             sink_end,
-            gate_user_fwd_pkts=t_delta.get("gate_user_fwd_pkts") if t_valid else None,
+            gate_user_fwd_pkts=t_delta.get("gate_user_fwd_pkts") if (t_valid and t_user_valid) else None,
             transport_baseline_valid=t_valid,
+            transport_user_attribution_valid=t_user_valid,
         )
         user_seg_summary: dict[str, int] | None = None
         if isinstance(user_segmenter_totals, dict):
